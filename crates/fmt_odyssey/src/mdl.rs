@@ -1533,7 +1533,7 @@ pub fn written_with_hooks(
             ..still(&hook.name, hook.position)
         }))
         .collect();
-    written_tree(name, "null", &nodes)
+    written_tree(name, "null", &nodes, None)
 }
 
 /// A node of a model `written_tree` lays out: its name (fewer than 32
@@ -1580,6 +1580,11 @@ pub struct WrittenSkin {
 /// tree's order. A bone's bind is the bone's rest place inverted, times the
 /// mesh's: translate × turn, as kjk reads it (`asset_odyssey::model`).
 ///
+/// `animation_root` is the node (an index into `nodes`) from which down the
+/// model takes the keys of its supermodel's clips. A body names the node
+/// over its bones (`cutscenedummy` on K1's bodies). With none, no node of
+/// the model takes clip keys.
+///
 /// Refused when a mesh has more than 65,535 vertices (a face numbers them
 /// with 16 bits), when its arrays differ in length, when a name does not
 /// fit or is not ASCII, when a node's parent does not come before it, when
@@ -1589,6 +1594,7 @@ pub fn written_tree(
     name: &str,
     supermodel: &str,
     nodes: &[WrittenNode],
+    animation_root: Option<usize>,
 ) -> Result<(Vec<u8>, Vec<u8>), FormatError> {
     const GEOMETRY: usize = 80;
     const MODEL: usize = 116;
@@ -1602,6 +1608,11 @@ pub fn written_tree(
     if supermodel.len() >= 32 || !supermodel.is_ascii() {
         return Err(unsupported(format!(
             "{supermodel:?} does not fit a supermodel's name"
+        )));
+    }
+    if animation_root.is_some_and(|root| root >= nodes.len()) {
+        return Err(unsupported(format!(
+            "{name}: its animation root names no node"
         )));
     }
     if nodes.is_empty() || nodes.len() >= usize::from(u16::MAX) {
@@ -2004,6 +2015,9 @@ pub fn written_tree(
     put_f32(&mut data, model + 48, radius);
     put_f32(&mut data, model + 52, 1.0);
     put_text(&mut data, model + 56, 32, supermodel);
+    if let Some(root) = animation_root {
+        put_u32(&mut data, model + 88, header_at[root] as u32);
+    }
     put_u32(&mut data, model + 96, mdx.len() as u32);
     put_u32(&mut data, model + 104, table_at as u32);
     put_u32(&mut data, model + 108, nodes.len() as u32);

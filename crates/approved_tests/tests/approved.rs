@@ -14602,7 +14602,9 @@ fn model_projects_round_trip() {
 /// nodes hang as written at their places (`rhand` at (0, 0.6, 1)), the
 /// mesh's joints are `bone_a` and `bone_b`, and each vertex keeps its bones
 /// and weights. Skinned with the file's binds at rest, every vertex stands
-/// where it was written, within 0.0001.
+/// where it was written, within 0.0001. The body's animation root is
+/// `bone_a`, so `bone_a`, `bone_b` and `rhand` take its supermodel's clip
+/// keys, and the root and the mesh do not.
 #[test]
 fn model_body_written() {
     use fmt_odyssey::mdl::{WrittenMesh, WrittenNode, WrittenSkin, written_tree};
@@ -14657,10 +14659,27 @@ fn model_body_written() {
         node("rhand", Some(2), [0.1, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
         mesh,
     ];
-    let (mdl, mdx) = written_tree("c_test", "s_test", &nodes).unwrap();
+    let (mdl, mdx) = written_tree("c_test", "s_test", &nodes, Some(1)).unwrap();
     let model = fmt_odyssey::mdl::Model::parse(&mdl, &mdx).unwrap();
     assert_eq!(model.supermodel.as_deref(), Some("s_test"));
     let read = asset_odyssey::model::ModelIr::from_model(&model);
+    // The animation root is `bone_a`: it and the nodes under it take the
+    // supermodel's clip keys, the root and the mesh do not.
+    let animated: Vec<(&str, bool)> = (read.nodes.iter())
+        .map(|node| (node.name.as_str(), node.animated))
+        .collect();
+    for (name, wanted) in [
+        ("c_test", false),
+        ("bone_a", true),
+        ("bone_b", true),
+        ("rhand", true),
+    ] {
+        assert!(animated.contains(&(name, wanted)), "{name}: {animated:?}");
+    }
+    assert!(
+        animated.iter().filter(|(_, on)| !on).count() == 2,
+        "{animated:?}"
+    );
 
     let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
     let index = |name: &str| {

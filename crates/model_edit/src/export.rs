@@ -268,7 +268,12 @@ pub fn files(
         Some(nodes) => {
             let mut nodes = nodes.clone();
             nodes[0].name = name.to_string();
-            fmt_odyssey::mdl::written_tree(name, &supermodel, &nodes)
+            fmt_odyssey::mdl::written_tree(
+                name,
+                &supermodel,
+                &nodes,
+                Some(animation_root(&imported.model)),
+            )
         }
         None => fmt_odyssey::mdl::written_with_hooks(name, &meshes, &hooks),
     };
@@ -353,6 +358,24 @@ pub fn write(
         written.push(path);
     }
     Ok(written)
+}
+
+/// The node of `model` a body's clips animate from down: the highest
+/// animated node (a bone, or a node over the bones), K1's `cutscenedummy`.
+/// The model's own node where there is no one such node.
+fn animation_root(model: &ModelIr) -> usize {
+    let tops: Vec<usize> = (model.nodes.iter().enumerate())
+        .filter(|(_, node)| node.animated)
+        .filter(|(_, node)| {
+            node.parent
+                .is_none_or(|parent| !model.nodes[parent].animated)
+        })
+        .map(|(index, _)| index)
+        .collect();
+    match tops.as_slice() {
+        [top] => *top,
+        _ => 0,
+    }
 }
 
 /// Whether `model` is a body: it has bones, and a mesh bound to them.

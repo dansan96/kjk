@@ -359,8 +359,10 @@ original games cannot load it.
 A model with a skeleton, rigged by hand in Blender on a KOTOR body
 ("Exporting to FBX"), is exported as a KOTOR body: its bones, weapon
 nodes, hooks and dummies in their tree at their rest places, each mesh
-bound to its bones with its weights, and the supermodel. kjk poses such a
-body by its bones' names, as it poses the game's own bodies. Exported as
+bound to its bones with its weights, and the supermodel. The exported body
+takes its supermodel's animations from its highest bone down
+(`cutscenedummy` on K1's bodies), as the game's own bodies do. kjk poses
+such a body by its bones' names, as it poses the game's own bodies. Exported as
 `n_sithsoldier`, a body rigged on K1's Sith trooper replaces every Sith
 trooper of K1.
 
@@ -444,10 +446,22 @@ new body is rigged by hand on KOTOR's own skeleton:
 1. Export the KOTOR body as FBX and import it into Blender.
 2. Import the new body, turn and scale it to stand where the KOTOR body
    stands, and delete the KOTOR body's meshes.
-3. Bind the new body to the armature, for example with Blender's
+3. Make the new body's arms lie along the armature's arm bones. Its hands
+   must lie on the hand bones (`rhand_g` and `lhand_g`), because a
+   character's weapon hangs on the hand bone. A body whose arms hang
+   lower than the bones holds its gun in the air. One way is to turn the
+   upper arm bones onto the new body's arms, bind the body there, then turn
+   the bones back and apply the armature to the mesh. Do not move the
+   bones themselves: the game's animations are made for them where they
+   are.
+4. Bind the new body to the armature, for example with Blender's
    automatic weights (Parent > With Automatic Weights), and fix the
-   weights where they need it.
-4. Export with Custom Properties ticked, and open the file in the viewer.
+   weights where they need it. An armor plate should follow one bone
+   alone. Automatic weights blend a forearm plate between the forearm and
+   the hand, and the plate then bulges at the wrist when the hand turns to
+   hold a gun. Weight such a plate to the forearm alone, and leave the
+   blending to the cloth and the glove.
+5. Export with Custom Properties ticked, and open the file in the viewer.
 
 When the viewer reads an FBX file with an armature, it keeps the bones
 under their names, with their parents and places. It also keeps every

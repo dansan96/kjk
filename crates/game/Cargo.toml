@@ -83,6 +83,7 @@ dlss = ["dep:bevy_internal"]
 # views' checks) that `launcher`'s verbs and the approved tests run; off,
 # the game alone. `launcher`'s own `probes` turns it on.
 probes = [
+    "editor_tools",
     "collision/probes",
     "collision_odyssey/probes",
     "net/probes",
@@ -92,6 +93,10 @@ probes = [
     "sim/probes",
     "ui/probes",
 ]
+# What the level editor's model viewer uses of the game and the player's
+# kjk does not: a body posed holding a gun without a running game
+# (`held_pose`). The probes pose their bodies with it too.
+editor_tools = []
 
 [lints]
 workspace = true

@@ -391,7 +391,10 @@ w), and the point of the file's model, in meters, that is its `origin`.
 The sizes and boxes are of the model as adjusted. `hooks` lists a model
 from a file's hooks, each with its `name` and its `point` as the model is
 shown.
-`layout` is `side` or `overlay`. `shown` is the box of everything shown.
+`layout` is `side` or `overlay`. `hold` is null, or says how a character
+holds the first model: its `stance` (`ready`, `aimed` or `firing`), its
+`grip` (`rifle` or `pistol`), the `body` model, and where the right hand
+is (`hand`, in meters). `shown` is the box of everything shown.
 `orbit` is the camera: the point it turns around (`target`), its angle
 around that point from the X axis (`yaw`) and its height angle (`pitch`),
 both in degrees, and its distance in meters. `catalog` counts the models
@@ -425,8 +428,20 @@ project (`docs/LEVEL-EDIT.md`, "Model projects"), and from then on each
 adjustment is saved in it at once. A model's `project` in `live.json`
 gives the project's `name` and `folder`, or is null. `compare project
 NAME` and `--models project NAME` show a project. Each frames the camera
-again, as a change of models does. A
-command that would leave no model from a file to fit, a scale of 0 or
+again, as a change of models does.
+
+`hold ready`, `hold aimed` and `hold firing` put the first model in
+Carth's right hand, posed as the game poses a character holding a gun:
+standing ready, aiming, or at a shot's kick. Add `rifle` or `pistol` for
+the grip. Without it, a model at least 0.45 m long is held as a rifle.
+`hold off` shows the model alone again. While he holds it, the camera
+turns around his right hand, and the hooks' markers are drawn where the
+hooks are in his hand. Check a gun's grip this way after setting its
+origin. From the side (`orbit 0 0`), the hand should close round the
+handle with the gun's body above it. The first `hold` reads Jedi
+Academy's skeleton and takes a few seconds.
+
+A command that would leave no model from a file to fit, a scale of 0 or
 less or past 1000, and an axis that is not x, y or z are refused. For a
 weapon, the origin is the grip, as the games hold their weapons by it.
 To fit a rifle that lies along X to K1's rifle, which lies along Y with

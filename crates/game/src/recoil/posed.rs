@@ -16,6 +16,7 @@ use sim::probe::check;
 use super::*;
 use crate::aim_pose_probes::{AIM_FROM, Ja, NEVER, run, standing};
 use crate::cast::BodyRig;
+use crate::held_pose::{aim, held_globals, placed, turn_local};
 use crate::weapons::GunShape;
 
 mod guns;
@@ -320,95 +321,7 @@ impl Scene {
     /// rest pose with `posed` over it, then each of `after`'s turns in the
     /// model's space, in order (`cast::turn_in_model`).
     fn globals(&self, posed: &Posed, after: &[(usize, Quat)]) -> Vec<(Vec3, Quat)> {
-        let rest = &self.body.rest;
-        let mut locals: Vec<(Vec3, Quat)> = rest.iter().map(|&(_, at, turn)| (at, turn)).collect();
-        for &(node, rotation) in &posed.rotations {
-            locals[node].1 = rotation;
-        }
-        if let Some((root, offset)) = posed.root {
-            locals[root].0 = rest[root].1 + self.body.animation_scale * offset;
-        }
-        let root = (Vec3::ZERO, Quat::IDENTITY);
-        for &(node, turn) in after {
-            turn_local(rest, &mut locals, root, (node, turn));
-        }
-        placed(rest, &locals, root)
-    }
-}
-
-/// A node's place and turn (position, rotation).
-type Place = (Vec3, Quat);
-/// A node's parent, and its place and turn in its parent's space at rest.
-type RestNode = (Option<usize>, Vec3, Quat);
-
-/// Each node's place in the model's space (position, rotation) with its
-/// parents in `rest` and its own place and turn in `locals`; a node with no
-/// parent stands on `root`.
-fn placed(
-    rest: &[(Option<usize>, Vec3, Quat)],
-    locals: &[(Vec3, Quat)],
-    root: (Vec3, Quat),
-) -> Vec<(Vec3, Quat)> {
-    let mut globals: Vec<Option<(Vec3, Quat)>> = vec![None; locals.len()];
-    fn of(
-        node: usize,
-        (rest, locals, root): (&[RestNode], &[Place], Place),
-        globals: &mut [Option<Place>],
-    ) -> Place {
-        if let Some(done) = globals[node] {
-            return done;
-        }
-        let (at, turn) = locals[node];
-        let (p_at, p_turn) = match rest[node].0 {
-            Some(parent) => of(parent, (rest, locals, root), globals),
-            None => root,
-        };
-        let done = (p_at + p_turn * at, p_turn * turn);
-        globals[node] = Some(done);
-        done
-    }
-    (0..locals.len())
-        .map(|node| of(node, (rest, locals, root), &mut globals))
-        .collect()
-}
-
-/// Turns node `node` by `turn` in the model's space (`cast::turn_in_model`)
-/// about its own place.
-fn turn_local(
-    rest: &[(Option<usize>, Vec3, Quat)],
-    locals: &mut [(Vec3, Quat)],
-    root: (Vec3, Quat),
-    (node, turn): (usize, Quat),
-) {
-    let above = rest[node]
-        .0
-        .map_or(root.1, |parent| placed(rest, locals, root)[parent].1);
-    locals[node].1 = (above.inverse() * turn * above * locals[node].1).normalize();
-}
-
-/// A gun held up toward `target`, pushed by `push`.
-fn aim(
-    side: Side,
-    shape: &GunShape,
-    (target, raise): (Vec3, f32),
-    push: Push,
-    support: Option<f32>,
-) -> Aim {
-    Aim {
-        side,
-        target,
-        muzzle: shape.muzzle,
-        barrel: shape.barrel,
-        up: shape.up,
-        support: support.map(|share| shape.foregrip(share)),
-        butt: support.map(|_| (shape.seat, raise)),
-        forward: 0.0,
-        kick: (push.up_deg.to_radians(), push.back_m),
-        shoulder: push.shoulder_deg.to_radians(),
-        chest: push.chest_deg.to_radians(),
-        weight: 1.0,
-        hold: None,
-        stow: None,
+        crate::held_pose::globals(&self.body, posed, after)
     }
 }
 
@@ -525,35 +438,13 @@ impl<'a> Shooter<'a> {
                 )
             })
             .collect();
-        let retargeter = &scene.body.retargeter;
-        let off = (&mut self.off, now as f32);
-        let posed = retargeter.pose(pose, Vec3::ZERO, (&[], &aims, &[]), off, 0.0);
         let turned = if moving {
             turns(firing, now)
         } else {
             Vec::new()
         };
-        let mut after: Vec<(usize, Quat)> = (turned.iter())
-            .filter_map(|turn| {
-                let node = scene.node(turn.node).ok()?;
-                Some((node, rotation(turn, self.right, Vec3::Z)))
-            })
-            .collect();
-        // The support hand takes the gun again after the body's turns, as
-        // `cast::regrip` does.
-        let globals = scene.globals(&posed, &after);
-        let [aim] = aims.as_slice() else {
-            return globals;
-        };
-        let regrip = retargeter.regrip(&globals, aim);
-        if regrip.is_empty() {
-            return globals;
-        }
-        for (node, global) in regrip {
-            let now = scene.globals(&posed, &after)[node].1;
-            after.push((node, (global * now.inverse()).normalize()));
-        }
-        scene.globals(&posed, &after)
+        let off = (&mut self.off, now as f32);
+        held_globals(&scene.body, pose, &aims, off, (&turned, self.right))
     }
 }
 

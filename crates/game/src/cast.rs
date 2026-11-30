@@ -2105,7 +2105,7 @@ impl Figure {
 
     /// Holds a gun of KOTOR wield number `wield` (`stance::wield`), as the
     /// cast sets it from the character's sheet.
-    #[cfg(feature = "probes")]
+    #[cfg(feature = "editor_tools")]
     pub(crate) fn hold_gun(&mut self, wield: u8) {
         self.breath.wield = wield;
     }

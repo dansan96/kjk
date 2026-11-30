@@ -11,19 +11,17 @@
 //! group too. The firing motion's checks on a posed body
 //! (`recoil::probes`) pose their bodies with `Ja`, `run` and `standing`.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-
 use bevy::prelude::*;
 use rules::weapons::aim::{IN_MS, OUT_MS};
 use sim::combat::saber::blades::Shown;
 use sim::combat::specials::Shooting;
 use sim::motion::Anim;
-use sim::skeleton::{Blend, Playback, Played};
-use sim::{EntityState, Seat};
+use sim::skeleton::Blend;
 
 use crate::aim_pose::{self, Wield};
-use crate::cast::{Figure, RAISE_MS, Rig};
+use crate::cast::{Figure, RAISE_MS};
+pub(crate) use crate::held_pose::{AIM_FROM, Ja, NEVER, Step, aimed, run, standing};
+use crate::held_pose::{STEP_MS, gun};
 use crate::probe_kit::{Checks, check};
 
 pub fn probes() -> Checks {
@@ -53,10 +51,6 @@ pub fn probes() -> Checks {
     checks
 }
 
-/// One sim step (ms): the sim advances at 125 steps a second.
-const STEP_MS: u64 = 8;
-/// When the body starts to aim (sim ms): it stands ready until then.
-pub(crate) const AIM_FROM: u64 = 1000;
 /// How near (metres) the hand ends to where the full raise holds it.
 const END_NEAR: f32 = 0.02;
 /// The largest share of the whole raise one step may move the hand.
@@ -76,155 +70,12 @@ const SHOT_AT: u64 = 1000;
 /// How near (metres) a gun let down comes back to the ready pose.
 const DOWN_NEAR: f32 = 0.01;
 
-/// JA's player skeleton, its animations and its hand and eye bolts.
-pub(crate) struct Ja {
-    pub(crate) rig: Rig,
-    eyes: Option<asset_ja::Bolt>,
-    body: EntityState,
-}
-
 impl Ja {
-    pub(crate) fn load() -> Result<Ja, String> {
-        let stack = crate::viewer_ja::stack(&crate::discover())?;
-        let files = crate::viewer_ja::Files::base(&stack);
-        let (glm, gla, gla_path) = crate::viewer_ja::glm_and_gla(&files, crate::stage::JA_BODY)?;
-        let cfg = crate::viewer_ja::animation_cfg(&files, &gla_path)?;
-        let sequences: BTreeMap<String, fmt_ja::animation_cfg::Sequence> = (cfg.sequences.iter())
-            .map(|s| (s.name.to_ascii_uppercase(), s.clone()))
-            .collect();
-        let gla: &'static fmt_ja::ghoul2::Gla = Box::leak(Box::new(gla));
-        let rig = Rig {
-            gla,
-            sequences,
-            ja_sole: crate::viewer_rig::sole_height(&glm),
-            quirks: false,
-            hands: ["*r_hand", "*l_hand"].map(|tag| asset_ja::bolt(&glm, tag)),
-            sabers: crate::weapons::Sabers::load(&files)?,
-            events: Arc::new(asset_ja::events::Events::default()),
-        };
-        let mut world = sim::SimWorld::new(sim::WorldConfig::one_seat(), sim::Level::arena())
-            .map_err(|error| error.to_string())?;
-        let body = *world
-            .snapshot()
-            .body(Seat(0))
-            .ok_or("the arena has no body")?;
-        Ok(Ja {
-            eyes: asset_ja::bolt(&glm, "*head_eyes"),
-            rig,
-            body,
-        })
-    }
-
-    /// The part `anim` played from `start_ms`, looping or held at its end.
-    pub(crate) fn part(&self, anim: Anim, start_ms: u64, looping: bool) -> Result<Shown, String> {
-        let sequence =
-            (self.rig.sequences.get(anim.name())).ok_or(format!("no {}", anim.name()))?;
-        Ok(Shown {
-            anim,
-            flip: false,
-            playback: Playback {
-                start_frame: sequence.first_frame,
-                end_frame: sequence.first_frame + sequence.frame_count,
-                speed: sequence.frames_per_second.max(1) as f32 / 20.0,
-                start_ms: start_ms as i64,
-                looping,
-                blend: None,
-            },
-            plays: Played::OWN,
-        })
-    }
-
     /// How long `anim` plays (ms).
     fn length_ms(&self, anim: Anim) -> u64 {
         self.rig.sequences.get(anim.name()).map_or(0, |sequence| {
             u64::from(sequence.frame_count.max(0) as u32) * 1000
                 / u64::from(sequence.frames_per_second.max(1) as u32)
-        })
-    }
-}
-
-/// What the body plays and how it shoots at one step.
-pub(crate) struct Step {
-    pub(crate) legs: Shown,
-    pub(crate) torso: Shown,
-    pub(crate) shooting: Shooting,
-}
-
-/// A wield's ready pose and shot, and the stance wield number.
-fn gun(wield: Wield) -> (Anim, Anim, u8) {
-    match wield {
-        Wield::Pistol => (Anim::TORSO_WEAPONREADY2, Anim::BOTH_ATTACK2, 5),
-        Wield::Pair => (Anim::TORSO_WEAPONREADY2, Anim::BOTH_ATTACK2, 6),
-        Wield::Rifle => (Anim::TORSO_WEAPONREADY3, Anim::BOTH_ATTACK3, 7),
-    }
-}
-
-/// A figure holding `wield`'s gun, followed each step to `end_ms` as
-/// `step` says (`seat`: a seat acts through it), and measured by
-/// `measure` after each step.
-pub(crate) fn run<T>(
-    ja: &Ja,
-    (wield, seat, steps): (Wield, bool, std::ops::RangeInclusive<u64>),
-    step: impl Fn(u64) -> Result<Step, String>,
-    mut measure: impl FnMut(&Figure, u64) -> T,
-) -> Result<Vec<T>, String> {
-    let (ready, _, number) = gun(wield);
-    let mut figure = Figure::new(&ja.rig, 0.0, ready.name());
-    figure.hold_gun(number);
-    let mut out = Vec::new();
-    for now in steps.step_by(STEP_MS as usize) {
-        let Step {
-            legs,
-            torso,
-            shooting,
-        } = step(now)?;
-        let mut entity = ja.body;
-        let (Some(player), Some(fighter)) = (entity.player.as_mut(), entity.fighter.as_mut())
-        else {
-            return Err("the arena's body is no fighter".into());
-        };
-        player.legs.anim = legs.anim;
-        player.torso.anim = torso.anim;
-        fighter.pose.legs = Some(legs);
-        fighter.pose.torso = Some(torso);
-        fighter.shooting = shooting;
-        figure.follow(
-            &ja.rig,
-            (now, Default::default(), None),
-            &entity,
-            (true, seat),
-        );
-        out.push(measure(&figure, now));
-    }
-    Ok(out)
-}
-
-/// When [Aim] is let go of, for a body that never lets go of it.
-pub(crate) const NEVER: u64 = u64::MAX;
-
-/// The sim's raise at `now` after [Aim] was pressed at `from` and let go
-/// of at `release`.
-pub(crate) fn aimed(now: u64, from: u64, release: u64) -> Shooting {
-    let mut shooting = Shooting::default();
-    for at in (from..now).step_by(STEP_MS as usize) {
-        shooting.aim_step(at < release, STEP_MS as u32);
-    }
-    shooting
-}
-
-/// Standing ready with `wield`'s gun, aiming from `AIM_FROM` until
-/// `release`.
-pub(crate) fn standing(
-    ja: &Ja,
-    wield: Wield,
-    release: u64,
-) -> impl Fn(u64) -> Result<Step, String> + '_ {
-    let (ready, ..) = gun(wield);
-    move |now| {
-        Ok(Step {
-            legs: ja.part(Anim::BOTH_STAND1, 0, true)?,
-            torso: ja.part(ready, 0, true)?,
-            shooting: aimed(now, AIM_FROM, release),
         })
     }
 }

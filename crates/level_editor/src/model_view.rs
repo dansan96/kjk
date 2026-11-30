@@ -27,6 +27,7 @@ use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseSc
 use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
+use kjk_game::held_pose::{self, Grip, Holder, Stance};
 use kjk_game::scene::{FlyCamera, FlyControls, SceneContent, game_to_bevy, placement, to_mat4};
 use kjk_game::viewer::{LoadedScene, Placed};
 use vfs::Game;
@@ -66,6 +67,13 @@ const MARKER_SIZE: f32 = 0.06;
 const MOST_SCALE: f32 = 1000.0;
 /// How many installed models the Compare field suggests at most.
 const SUGGESTIONS: usize = 12;
+/// The shortest model, meters, that a character holds as a rifle when no
+/// grip is named (`ModelView::guessed_grip`). K1's blaster pistol is about
+/// 0.25 m long and its blaster rifle about 0.7 m.
+const RIFLE_LENGTH: f32 = 0.45;
+/// How far the camera is from the hand that holds the model, meters
+/// (`ModelView::framing`).
+const HELD_DISTANCE: f32 = 1.6;
 /// Below this size, meters, the grid also has a line every 10 centimeters.
 const FINE_GRID_BELOW: f32 = 3.0;
 
@@ -614,6 +622,14 @@ pub struct ModelView {
     headless: bool,
     /// Back to the picker, asked for this frame.
     to_picker: bool,
+    /// The character that holds the first model in its right hand, read
+    /// the first time it is asked for (`held_pose`).
+    holder: Option<Holder>,
+    /// How the character holds the model, while one does.
+    hold: Option<(Grip, Stance)>,
+    /// The character as posed for `hold`: each body node in its parent's
+    /// space, and the right hand's place in the body's space.
+    held: Option<(Vec<(Vec3, Quat)>, Mat4)>,
 }
 
 /// `name` of `game` read into a viewer and its first scene. `level` names
@@ -656,6 +672,9 @@ pub fn open(
         link: None,
         headless: false,
         to_picker: false,
+        holder: None,
+        hold: None,
+        held: None,
     };
     if let Some(at) = view.adjustable() {
         view.scale_typed = view.parts[at].adjust.scale;
@@ -687,6 +706,9 @@ impl ModelView {
     /// another game or another file, is renamed, so KOTOR 1's and KOTOR 2's
     /// textures of one name both show.
     fn compose(&self) -> LoadedScene {
+        if let Some(scene) = self.compose_held() {
+            return scene;
+        }
         let names: Vec<&str> = self.parts.iter().map(|part| part.name.as_str()).collect();
         let mut scene = LoadedScene {
             name: names.join(" + "),
@@ -761,10 +783,27 @@ impl ModelView {
     /// moves it after this one in the same turn keeps its place.
     fn recompose(&mut self) {
         self.markers_stale = true;
+        if let Err(why) = self.pose_held() {
+            self.message = Some(format!("Failed to pose the character: {why}"));
+            self.hold = None;
+            self.held = None;
+        }
         let scene = self.compose();
         self.shown = Facts::of(&scene);
-        self.orbit = self.shown.framing();
+        self.orbit = self.framing();
         self.pending = Some(scene);
+    }
+
+    /// The camera framing everything shown. While a character holds the
+    /// model, the camera turns around the hand that holds it, `HELD_DISTANCE`
+    /// away.
+    fn framing(&self) -> Orbit {
+        let mut orbit = self.shown.framing();
+        if let Some((_, hand)) = &self.held {
+            orbit.target = hand.w_axis.truncate();
+            orbit.distance = HELD_DISTANCE;
+        }
+        orbit
     }
 
     /// The model shown from a file, the one the Adjust section fits: the
@@ -1073,10 +1112,141 @@ impl ModelView {
             return Vec::new();
         };
         let part = &self.parts[at];
+        if let Some((_, hand)) = &self.held {
+            // The model in the character's hand: only the first is shown.
+            if at != 0 {
+                return Vec::new();
+            }
+            return (part.hooks.iter())
+                .map(|(name, point)| (name.clone(), hand.transform_point3(part.shown_hook(*point))))
+                .collect();
+        }
         let shift = self.shift(at);
         (part.hooks.iter())
             .map(|(name, point)| (name.clone(), part.shown_hook(*point) + shift))
             .collect()
+    }
+
+    /// The character that holds models, read the first time.
+    fn holder(&mut self) -> Result<&Holder, String> {
+        if self.holder.is_none() {
+            let discovery = kjk_game::discover();
+            self.holder = Some(Holder::load(&discovery, held_pose::BODY)?);
+        }
+        self.holder
+            .as_ref()
+            .ok_or_else(|| "no character".to_string())
+    }
+
+    /// The character posed again for `hold` with the first model as it is
+    /// shown now, or no pose while no character holds it.
+    fn pose_held(&mut self) -> Result<(), String> {
+        self.held = None;
+        let Some(hold) = self.hold else {
+            return Ok(());
+        };
+        let placed = (self.parts.first())
+            .and_then(|part| part.scene.models.first())
+            .ok_or("no model is shown")?
+            .clone();
+        let place = placed.attach.as_ref().map_or(Mat4::IDENTITY, to_mat4);
+        let holder = self.holder()?;
+        let locals = holder.posed((&placed.ir, place), hold)?;
+        let hand = node_place(&holder.scene.models[0].ir, &locals, holder.hand);
+        self.held = Some((locals, hand));
+        Ok(())
+    }
+
+    /// The character holding the first model in its right hand, posed as
+    /// `held` says, or none while no character holds it.
+    fn compose_held(&self) -> Option<LoadedScene> {
+        let (holder, (locals, _), part) = (
+            self.holder.as_ref()?,
+            self.held.as_ref()?,
+            self.parts.first()?,
+        );
+        let mut body = holder.scene.models.first()?.clone();
+        for (node, (at, turn)) in body.ir.nodes.iter_mut().zip(locals) {
+            node.translation = at.to_array();
+            node.rotation = turn.to_array();
+        }
+        let mut scene = LoadedScene {
+            name: format!("{} held by {}", part.name, holder.scene.name),
+            textures: holder.scene.textures.clone(),
+            missing: holder.scene.missing.clone(),
+            ..LoadedScene::default()
+        };
+        scene.models.push(body);
+        scene
+            .models
+            .extend(holder.scene.models.iter().skip(1).cloned());
+        for placed in &part.scene.models {
+            let mut placed = placed.clone();
+            placed.offset = [0.0; 3];
+            placed.hook = Some((0, holder.hand));
+            placed.hook_local = placed.attach.take();
+            scene.models.push(placed);
+        }
+        for (name, texture) in &part.scene.textures {
+            (scene.textures.entry(name.clone())).or_insert_with(|| texture.clone());
+        }
+        scene.missing.extend(part.scene.missing.iter().cloned());
+        scene.ambient = part.scene.ambient;
+        Some(scene)
+    }
+
+    /// The `hold` command: `hold off` lets go of the model, and `hold
+    /// ready`, `hold aimed` or `hold firing` puts it in the character's
+    /// right hand, standing ready, aiming, or at a shot's kick. `rifle` or
+    /// `pistol` after it says how the gun is held. Without it the grip is
+    /// kept, or guessed from the model's length (`guessed_grip`).
+    fn hold_command(&mut self, words: &[&str]) -> Result<(), String> {
+        let (stance, grip) = match words {
+            ["off"] => {
+                if self.hold.take().is_some() {
+                    self.recompose();
+                }
+                return Ok(());
+            }
+            [stance, rest @ ..] if rest.len() <= 1 => (*stance, rest.first().copied()),
+            _ => return Err("hold: give off, ready, aimed or firing, then rifle or pistol".into()),
+        };
+        let stance = match stance {
+            "ready" => Stance::Ready,
+            "aimed" => Stance::Aimed,
+            "firing" => Stance::Shot,
+            other => return Err(format!("hold {other}: give off, ready, aimed or firing")),
+        };
+        let grip = match grip {
+            Some("rifle") => Grip::Rifle,
+            Some("pistol") => Grip::Pistol,
+            Some(other) => return Err(format!("hold: {other} is not rifle or pistol")),
+            None => match self.hold {
+                Some((grip, _)) => grip,
+                None => self.guessed_grip(),
+            },
+        };
+        self.hold = Some((grip, stance));
+        self.message = None;
+        self.recompose();
+        match self.hold {
+            Some(_) => Ok(()),
+            None => {
+                Err((self.message.take())
+                    .unwrap_or_else(|| "Failed to pose the character".to_string()))
+            }
+        }
+    }
+
+    /// A rifle's grip for a model at least `RIFLE_LENGTH` long, a pistol's
+    /// for a shorter one.
+    fn guessed_grip(&self) -> Grip {
+        let longest = (self.parts.first()).map_or(0.0, |part| part.facts.size().max_element());
+        if longest >= RIFLE_LENGTH {
+            Grip::Rifle
+        } else {
+            Grip::Pistol
+        }
     }
 
     fn stop_comparing(&mut self) {
@@ -1311,7 +1481,7 @@ fn orbit(
 ) {
     let view = &mut *view;
     if !view.keys_on_panel && keys.just_pressed(KeyCode::KeyF) {
-        view.orbit = view.shown.framing();
+        view.orbit = view.framing();
     }
     if view.pointer_on_panel {
         return;
@@ -1365,8 +1535,9 @@ fn commands(
 /// distance in meters. `compare GAME MODEL [LEVEL]` shows a second model,
 /// `uncompare` takes it away, and `layout side` or `layout overlay` stands
 /// it beside the first or over it. `picker` starts the picker again and
-/// closes the viewer, and `close` closes it. The Adjust section's commands
-/// are `ModelView::adjust_command`'s.
+/// closes the viewer, and `close` closes it. `hold` puts the model in a
+/// character's hand (`ModelView::hold_command`). The Adjust section's
+/// commands are `ModelView::adjust_command`'s.
 fn command(
     view: &mut ModelView,
     exit: &mut MessageWriter<AppExit>,
@@ -1378,7 +1549,7 @@ fn command(
             .ok_or(format!("{word} is not a number"))
     };
     match words {
-        ["frame"] => view.orbit = view.shown.framing(),
+        ["frame"] => view.orbit = view.framing(),
         ["compare", key, name, rest @ ..] => view.compare(key, name, rest.first().copied())?,
         ["uncompare"] => view.stop_comparing(),
         ["layout", "side"] => view.set_layout(Layout::SideBySide),
@@ -1393,6 +1564,7 @@ fn command(
                 orbit.distance = distance.clamp(NEAREST, FURTHEST);
             }
         }
+        ["hold", rest @ ..] => view.hold_command(rest)?,
         ["picker"] => view.to_picker = true,
         ["close"] => {
             exit.write(AppExit::Success);
@@ -1520,6 +1692,8 @@ fn window(
                 facts_table(ui, view);
                 ui.separator();
                 textures(ui, view);
+                ui.separator();
+                hold_section(ui, view, &mut asked);
                 ui.separator();
                 if view.adjustable().is_some() {
                     adjust_section(ui, view, &mut asked);
@@ -1664,9 +1838,108 @@ fn window(
     view.set_layout(layout);
     for line in asked {
         let words: Vec<&str> = line.split_whitespace().collect();
-        if let Some(Err(why)) = view.adjust_command(&words) {
+        let done = match words.as_slice() {
+            ["hold", rest @ ..] => Some(view.hold_command(rest)),
+            _ => view.adjust_command(&words),
+        };
+        if let Some(Err(why)) = done {
             view.message = Some(why);
         }
+    }
+}
+
+/// Node `node`'s place in its model's space, with each node in its
+/// parent's space as `locals` says.
+fn node_place(model: &asset_odyssey::model::ModelIr, locals: &[(Vec3, Quat)], node: usize) -> Mat4 {
+    let mut place = Mat4::IDENTITY;
+    let mut at = Some(node);
+    while let Some(index) = at {
+        let (translation, rotation) = locals[index];
+        place = Mat4::from_rotation_translation(rotation, translation) * place;
+        at = model.nodes[index].parent;
+    }
+    place
+}
+
+/// The word for a grip in the `hold` command and in `dump`.
+fn grip_word(grip: Grip) -> &'static str {
+    match grip {
+        Grip::Rifle => "rifle",
+        Grip::Pistol => "pistol",
+    }
+}
+
+/// The word for a stance in the `hold` command and in `dump`.
+fn stance_word(stance: Stance) -> &'static str {
+    match stance {
+        Stance::Ready => "ready",
+        Stance::Aimed => "aimed",
+        Stance::Shot => "firing",
+    }
+}
+
+/// The In hand section: the first model held in a character's right hand,
+/// posed as the game poses a character holding a gun. Each control asks
+/// for the `hold` command an agent would send, into `asked`.
+fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
+    ui.strong("In hand");
+    let shown = view.hold.map(|(_, stance)| stance);
+    ui.horizontal(|ui| {
+        for (stance, label, tip) in [
+            (None, "Off", "Show the model alone."),
+            (
+                Some(Stance::Ready),
+                "Ready",
+                "The character stands ready, the gun at the hip.",
+            ),
+            (
+                Some(Stance::Aimed),
+                "Aimed",
+                "The character aims, the gun raised before the eyes.",
+            ),
+            (
+                Some(Stance::Shot),
+                "Firing",
+                "The character fires. The gun is at the peak of its kick.",
+            ),
+        ] {
+            if ui
+                .selectable_label(shown == stance, label)
+                .on_hover_text(tip)
+                .clicked()
+                && shown != stance
+            {
+                asked.push(format!("hold {}", stance.map_or("off", stance_word)));
+            }
+        }
+    });
+    if let Some((grip, stance)) = view.hold {
+        ui.horizontal(|ui| {
+            for (other, label, tip) in [
+                (
+                    Grip::Rifle,
+                    "Rifle",
+                    "Held in both hands, the left hand under the barrel.",
+                ),
+                (Grip::Pistol, "Pistol", "Held in the right hand alone."),
+            ] {
+                if ui
+                    .selectable_label(grip == other, label)
+                    .on_hover_text(tip)
+                    .clicked()
+                    && grip != other
+                {
+                    asked.push(format!("hold {} {}", stance_word(stance), grip_word(other)));
+                }
+            }
+        });
+        ui.label(
+            egui::RichText::new(
+                "Carth holds the model at its origin, as the game holds a weapon. A compared \
+                 model is not shown while he holds it.",
+            )
+            .weak(),
+        );
     }
 }
 
@@ -2221,6 +2494,12 @@ fn facts(view: &ModelView) -> serde_json::Value {
     serde_json::json!({
             "models": view.parts.iter().enumerate().map(|(at, p)| part(at, p)).collect::<Vec<_>>(),
             "layout": view.layout.key(),
+            "hold": view.hold.map(|(grip, stance)| serde_json::json!({
+                "grip": grip_word(grip),
+                "stance": stance_word(stance),
+                "body": held_pose::BODY.0,
+                "hand": view.held.as_ref().map(|(_, hand)| hand.w_axis.truncate().to_array()),
+            })),
             "shown": { "min": view.shown.min.to_array(), "max": view.shown.max.to_array() },
             "message": view.message,
             "catalog": view.catalog.models.iter()

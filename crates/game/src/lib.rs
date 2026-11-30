@@ -87,6 +87,8 @@ pub mod grunts;
 mod gui_scene;
 pub mod headgear;
 mod heat_haze;
+#[cfg(feature = "editor_tools")]
+pub mod held_pose;
 pub mod hilt_stow;
 pub mod hitmarker_view;
 pub mod holdings;

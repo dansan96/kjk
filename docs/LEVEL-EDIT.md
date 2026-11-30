@@ -174,6 +174,31 @@ turn as a quaternion, and the point of the file's model that is its
 origin). The adjustment is kept when the model is a model project
 ("Model projects", below).
 
+The panel's In hand section puts the model in a character's right hand,
+so a weapon's grip can be checked before it is exported. The character
+is Carth (`p_carthbb` with the head `p_carthh`). He holds the model at
+its origin, as the game holds a weapon. He is posed by the same code that
+poses a character holding a gun in play, so the hold matches the game.
+That code needs Jedi Academy installed, as play does.
+
+- **Off** shows the model alone.
+- **Ready** shows Carth standing ready, the gun at his hip.
+- **Aimed** shows him aiming, the gun raised before his eyes and its
+  stock at his cheek.
+- **Firing** shows him at the moment a shot's kick is at its peak.
+- **Rifle** holds the gun in both hands, the left hand under the barrel.
+  **Pistol** holds it in the right hand alone. A model at least 0.45 m
+  long is held as a rifle at first, and a shorter one as a pistol.
+
+The camera then turns around his right hand, 1.6 m from it. The model's
+hooks are marked where they are in his hand. A change in the Adjust
+section poses him again at once. While he holds the model, a compared
+model is not shown. Walking, breathing and the gun's motion over time are
+not shown. In a script, `edit hold ready`, `edit hold aimed` and `edit
+hold firing` pose him, with `rifle` or `pistol` after it for the grip,
+and `edit hold off` lets go. `dump` gives the stance, the grip and where
+his right hand is (`hold`).
+
 A second model can be shown with the first to compare them. The panel's
 Compare section picks its game, KOTOR 1, KOTOR 2 or Jedi Academy, and
 takes its name. As a name is typed, the section suggests up to 12 models

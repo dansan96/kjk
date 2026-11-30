@@ -22,7 +22,7 @@ collision_odyssey.workspace = true
 console.workspace = true
 fmt_ja.workspace = true
 fmt_odyssey.workspace = true
-game.workspace = true
+game = { workspace = true, features = ["editor_tools"] }
 level_edit.workspace = true
 # Models made in other programs, read for the model viewer.
 model_edit.workspace = true

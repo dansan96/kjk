@@ -44,6 +44,9 @@ pub struct Imported {
     /// roughness, metallic and others), beside the model or where it named
     /// them, each once. A map inside the model's file is not among them.
     pub texture_files: Vec<PathBuf>,
+    /// The hooks the file marks (`fbx::ROLE`), each with its name and its
+    /// point in the model's space, as kjk's own FBX export writes them.
+    pub hooks: Vec<(String, [f32; 3])>,
 }
 
 /// What the file says about itself.
@@ -142,8 +145,23 @@ pub fn import(path: &Path) -> Result<Imported, String> {
     }
 
     let mut meshes = Vec::new();
+    let mut hooks = Vec::new();
     for node in scene.nodes.iter() {
+        let props = &node.element.props;
+        let text = |name: &str| {
+            props
+                .find_prop(name)
+                .map(|prop| prop.value_str.as_ref().to_string())
+        };
         let Some(mesh) = node.mesh.as_ref() else {
+            if text(fbx::ROLE).as_deref() == Some(fbx::HOOK_ROLE) {
+                let place = &node.node_to_world;
+                let name: &str = node.element.name.as_ref();
+                hooks.push((
+                    name.to_string(),
+                    [place.m03 as f32, place.m13 as f32, place.m23 as f32],
+                ));
+            }
             continue;
         };
         let to_world = node.geometry_to_world;
@@ -153,7 +171,27 @@ pub fn import(path: &Path) -> Result<Imported, String> {
                 .and_then(|material| drawn_by_material.get(&material.element.typed_id))
                 .cloned()
                 .flatten();
-            let built = part_mesh(mesh, part, &to_world, &normals_to_world, texture);
+            let mut built = part_mesh(mesh, part, &to_world, &normals_to_world, texture);
+            // A KOTOR mesh's own settings, where kjk's FBX export wrote
+            // them (`fbx::mesh_custom`).
+            if let Some(color) = text(fbx::SELF_ILLUM) {
+                let parts: Vec<f32> = color
+                    .split_whitespace()
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                if let [r, g, b] = parts[..] {
+                    built.self_illum = [r, g, b];
+                }
+            }
+            if let Some(prop) = props.find_prop(fbx::TRANSPARENCY_HINT) {
+                built.transparency_hint = u32::try_from(prop.value_int).unwrap_or(0);
+            }
+            if let Some(prop) = props.find_prop(fbx::SHADOW) {
+                built.shadow = prop.value_int != 0;
+            }
+            if let Some(prop) = props.find_prop(fbx::ALPHA) {
+                built.alpha = prop.value_vec4.x as f32;
+            }
             if !built.indices.is_empty() {
                 meshes.push(built);
             }
@@ -200,6 +238,7 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         materials,
         missing,
         texture_files,
+        hooks,
     })
 }
 

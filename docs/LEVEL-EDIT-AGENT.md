@@ -462,7 +462,11 @@ gives the project's export settings, with `also`.
 PNG files, into FOLDER or the default folder (`docs/LEVEL-EDIT.md`,
 "Exporting to FBX"). It works for a game's model of KOTOR 1 or KOTOR 2
 and for a model project, and runs in the background as `export mod`
-does: wait until `exporting` is false, then read `message`. `project create NAME` keeps the model from a file as a model
+does: wait until `exporting` is false, then read `message`. Hooks and
+KOTOR's mesh settings travel as custom properties (`kjk_role`,
+`kjk_self_illum`, `kjk_transparency_hint`, `kjk_shadow`, `kjk_alpha`).
+An FBX file opened with `--models fbx PATH` or `import PATH` has the
+hooks it marks in `hooks` at once. `project create NAME` keeps the model from a file as a model
 project (`docs/LEVEL-EDIT.md`, "Model projects"), and from then on each
 adjustment is saved in it at once. A model's `project` in `live.json`
 gives the project's `name` and `folder`, or is null. `compare project

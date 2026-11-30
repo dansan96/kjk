@@ -437,7 +437,10 @@ impl Part {
             adjust: Adjust::default(),
             texture_files: imported.texture_files,
             project: None,
-            hooks: Vec::new(),
+            // The hooks the file marks, as kjk's FBX export writes them.
+            hooks: (imported.hooks.iter())
+                .map(|(name, point)| (name.clone(), Vec3::from_array(*point)))
+                .collect(),
         })
     }
 

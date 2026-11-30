@@ -280,6 +280,59 @@ pub struct Node {
     pub translation: [f32; 3],
     pub rotation: [f32; 4],
     pub mesh: Option<Mesh>,
+    /// kjk's own data on the node, as custom properties (`HOOK_ROLE`,
+    /// `mesh_custom`).
+    pub custom: Vec<(String, Custom)>,
+}
+
+/// A custom property's value, as Blender shows it on an object.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Custom {
+    Text(String),
+    Int(i32),
+    Number(f64),
+}
+
+/// The custom property that says what a node is to kjk, and its value for
+/// a hook: an empty object the game finds by its name, such as
+/// `bullethook`.
+pub const ROLE: &str = "kjk_role";
+pub const HOOK_ROLE: &str = "hook";
+/// The custom properties of a mesh's KOTOR settings: its self-illumination
+/// color (three numbers from 0 to 1, as text), its transparency hint, whether
+/// it casts a shadow (1 or 0), and its alpha.
+pub const SELF_ILLUM: &str = "kjk_self_illum";
+pub const TRANSPARENCY_HINT: &str = "kjk_transparency_hint";
+pub const SHADOW: &str = "kjk_shadow";
+pub const ALPHA: &str = "kjk_alpha";
+
+/// A KOTOR mesh's own settings, which FBX has no place for, as custom
+/// properties.
+pub fn mesh_custom(mesh: &asset_odyssey::model::MeshIr) -> Vec<(String, Custom)> {
+    let [r, g, b] = mesh.self_illum;
+    vec![
+        (SELF_ILLUM.to_string(), Custom::Text(format!("{r} {g} {b}"))),
+        (
+            TRANSPARENCY_HINT.to_string(),
+            Custom::Int(mesh.transparency_hint as i32),
+        ),
+        (SHADOW.to_string(), Custom::Int(i32::from(mesh.shadow))),
+        (ALPHA.to_string(), Custom::Number(f64::from(mesh.alpha))),
+    ]
+}
+
+/// A custom property as a user property of `Properties70`, which Blender
+/// reads as a custom property of the object.
+fn custom_property(name: &str, value: &Custom) -> Record {
+    let (kind, label, value) = match value {
+        Custom::Text(text) => ("KString", "", Value::Text(text.clone())),
+        Custom::Int(number) => ("int", "Integer", Value::I32(*number)),
+        Custom::Number(number) => ("double", "Number", Value::F64(*number)),
+    };
+    Record::new(
+        "P",
+        vec![name.into(), kind.into(), label.into(), "U".into(), value],
+    )
 }
 
 /// A map of a material, and the FBX property that links it: its color,
@@ -395,11 +448,17 @@ impl Scene {
                     ],
                 )
                 .with(one("Version", 232))
-                .with(Record::new("Properties70", Vec::new()).with_all([
-                    property("Lcl Translation", "Lcl Translation", "", three(place)),
-                    property("Lcl Rotation", "Lcl Rotation", "", three(turn)),
-                    property("Lcl Scaling", "Lcl Scaling", "", three([1.0; 3])),
-                ]))
+                .with(
+                    Record::new("Properties70", Vec::new())
+                        .with_all([
+                            property("Lcl Translation", "Lcl Translation", "", three(place)),
+                            property("Lcl Rotation", "Lcl Rotation", "", three(turn)),
+                            property("Lcl Scaling", "Lcl Scaling", "", three([1.0; 3])),
+                        ])
+                        .with_all(
+                            (node.custom.iter()).map(|(name, value)| custom_property(name, value)),
+                        ),
+                )
                 .with(Record::new("Shading", vec![Value::Bool(true)]))
                 .with(one("Culling", "CullingOff")),
             );
@@ -714,6 +773,7 @@ pub fn game_files(
             translation: node.translation,
             rotation: node.rotation,
             mesh: None,
+            custom: Vec::new(),
         });
     }
     for mesh in &model.meshes {
@@ -762,6 +822,7 @@ pub fn game_files(
         let holder = &mut scene.nodes[mesh.node];
         if holder.mesh.is_none() {
             holder.mesh = Some(built);
+            holder.custom = mesh_custom(mesh);
         } else {
             let name = format!("{}_{count}", holder.name);
             scene.nodes.push(Node {
@@ -770,7 +831,14 @@ pub fn game_files(
                 translation: [0.0; 3],
                 rotation: [0.0, 0.0, 0.0, 1.0],
                 mesh: Some(built),
+                custom: mesh_custom(mesh),
             });
+        }
+    }
+    // A node with no mesh, named as the games name their hooks, is a hook.
+    for node in &mut scene.nodes {
+        if node.mesh.is_none() && node.name.to_ascii_lowercase().ends_with("hook") {
+            node.custom = vec![(ROLE.to_string(), Custom::Text(HOOK_ROLE.to_string()))];
         }
     }
     files.insert(0, (format!("{}.fbx", file_safe(&model.name)), scene.fbx()));
@@ -796,6 +864,7 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
         translation: [0.0; 3],
         rotation: [0.0, 0.0, 0.0, 1.0],
         mesh: None,
+        custom: Vec::new(),
     });
     let maps = crate::map_images(&source)?;
     let mut material_of: BTreeMap<String, usize> = BTreeMap::new();
@@ -874,6 +943,7 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
             translation: [0.0; 3],
             rotation: [0.0, 0.0, 0.0, 1.0],
             mesh: Some(built),
+            custom: mesh_custom(mesh),
         });
     }
     for (name, point) in &project.hooks {
@@ -883,6 +953,7 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
             translation: adjust.apply(*point),
             rotation: [0.0, 0.0, 0.0, 1.0],
             mesh: None,
+            custom: vec![(ROLE.to_string(), Custom::Text(HOOK_ROLE.to_string()))],
         });
     }
     files.insert(

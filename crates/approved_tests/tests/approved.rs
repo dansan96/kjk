@@ -13938,6 +13938,8 @@ fn lent_powers_deduplicate_master_force_barrier_by_display_name() {
 /// right corner keeps its texture place, so the texture is not flipped by
 /// the trip. The material draws the color texture, whose top row is still
 /// red, and names the normal and metallic maps as Blender's writer does.
+/// The hook `bullethook` comes back as a hook at (-2, 0, 0), where the
+/// adjusted box has it.
 #[test]
 fn model_fbx_written() {
     use model_edit::project::{Adjustment, ModelProject};
@@ -14039,6 +14041,123 @@ fn model_fbx_written() {
     for wanted in ["DiffuseColor", "NormalMap", "ReflectionFactor"] {
         assert!(properties.contains(&wanted), "{properties:?}");
     }
+    // The hook comes back where the adjusted box has it.
+    assert_eq!(read.hooks.len(), 1, "{:?}", read.hooks);
+    let (hook, point) = &read.hooks[0];
+    assert_eq!(hook, "bullethook");
+    assert!(
+        near(point[0], -2.0) && near(point[1], 0.0) && near(point[2], 0.0),
+        "{point:?}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// `model_edit::fbx::game_files`, a KOTOR model written as FBX, read back
+/// with `model_edit::import` (`docs/LEVEL-EDIT.md`, "Exporting to FBX"). The
+/// model is made by hand, with no installs: a root node, a node `body`
+/// half a meter up and turned a quarter about Z with one triangle, and a
+/// node `bullethook` under it, 0.3 m along the body's Y.
+///
+/// The triangle's mesh has a self-illumination of (0.5, 0.25, 1), a
+/// transparency hint of 2, no shadow and an alpha of 0.5. Read back, the
+/// triangle stands where the body's place and turn put it, and the mesh
+/// keeps those four settings, which FBX has no place for and kjk writes as
+/// custom properties. The `bullethook` comes back as a hook at
+/// (-0.3, 0, 0.5), where the body's turn puts it.
+#[test]
+fn model_fbx_kotor_settings() {
+    use asset_odyssey::model::{MeshIr, ModelIr, NodeIr};
+
+    let quarter = std::f32::consts::FRAC_1_SQRT_2;
+    let identity = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let node =
+        |name: &str, parent: Option<usize>, translation: [f32; 3], rotation: [f32; 4]| NodeIr {
+            name: name.to_string(),
+            parent,
+            translation,
+            rotation,
+            world: identity,
+            animated: false,
+        };
+    let model = ModelIr {
+        name: "w_test".to_string(),
+        supermodel: None,
+        nodes: vec![
+            node("w_test", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0]),
+            node(
+                "body",
+                Some(0),
+                [0.0, 0.0, 0.5],
+                [0.0, 0.0, quarter, quarter],
+            ),
+            node("bullethook", Some(1), [0.0, 0.3, 0.0], [0.0, 0.0, 0.0, 1.0]),
+        ],
+        meshes: vec![MeshIr {
+            node: 1,
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uv1: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            uv2: Vec::new(),
+            indices: vec![0, 1, 2],
+            texture: None,
+            lightmap: None,
+            transparency_hint: 2,
+            skinned: false,
+            shadow: false,
+            self_illum: [0.5, 0.25, 1.0],
+            alpha: 0.5,
+            ambient: [1.0; 3],
+            diffuse: [1.0; 3],
+            uv_scroll: None,
+            skin: None,
+            dangly: None,
+            referenced: false,
+        }],
+        lights: Vec::new(),
+        emitters: Vec::new(),
+        animations: Vec::new(),
+        animation_scale: 1.0,
+        affected_by_fog: true,
+        refusals: Vec::new(),
+        folded: Vec::new(),
+    };
+    let files = model_edit::fbx::game_files(&model, &std::collections::BTreeMap::new()).unwrap();
+    assert_eq!(files.len(), 1, "no texture, so the FBX file alone");
+    let root = std::env::temp_dir().join(format!("kjk-model-fbx-kotor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    model_edit::export::write(&root, &files).unwrap();
+    let read = model_edit::import(&root.join("w_test.fbx")).unwrap();
+
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+    let mesh = &read.model.meshes[0];
+    // The body turns (1, 0, 0) to (0, 1, 0) and (0, 1, 0) to (-1, 0, 0),
+    // half a meter up.
+    let wanted = [[0.0, 0.0, 0.5], [0.0, 1.0, 0.5], [-1.0, 0.0, 0.5]];
+    for point in wanted {
+        assert!(
+            mesh.positions
+                .iter()
+                .any(|at| (0..3).all(|axis| near(at[axis], point[axis]))),
+            "{point:?} in {:?}",
+            mesh.positions
+        );
+    }
+    assert_eq!(mesh.self_illum, [0.5, 0.25, 1.0]);
+    assert_eq!(mesh.transparency_hint, 2);
+    assert!(!mesh.shadow);
+    assert!(near(mesh.alpha, 0.5));
+    assert_eq!(read.hooks.len(), 1, "{:?}", read.hooks);
+    let (hook, point) = &read.hooks[0];
+    assert_eq!(hook, "bullethook");
+    assert!(
+        near(point[0], -0.3) && near(point[1], 0.0) && near(point[2], 0.5),
+        "{point:?}"
+    );
     std::fs::remove_dir_all(&root).unwrap();
 }
 

@@ -391,6 +391,24 @@ drawing, and the panel then says what it wrote.
   them.
 - **A Jedi Academy model** cannot be written as FBX yet.
 
+FBX has no place for some of kjk's data, so the export writes it as
+custom properties, which Blender shows in each object's Custom Properties
+panel:
+
+- A hook's empty object has `kjk_role` set to `hook`. A game model's
+  empty object whose name ends in `hook`, such as `bullethook`, is marked
+  the same way.
+- A mesh's object has its KOTOR settings: `kjk_self_illum` (its
+  self-illumination color, three numbers from 0 to 1), `kjk_transparency_hint`,
+  `kjk_shadow` (1 when it casts a shadow, 0 when not) and `kjk_alpha`.
+
+When the viewer reads an FBX file, it reads these back. Each empty object
+marked as a hook becomes a hook of the model, at its place, and each
+mesh keeps its settings. A model project made from the file keeps the
+hooks. Blender's FBX export leaves custom properties out unless
+**Custom Properties** is ticked in its Include settings. Tick it when
+exporting a model for kjk, or the hooks and settings are lost.
+
 The file is binary FBX 7.4, in meters with Z up, as the KOTOR games are.
 Blender shows the model at its true size and the right way up. Blender
 5.3 reads it with both of its FBX importers. A model's skeleton comes as

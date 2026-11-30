@@ -27,6 +27,14 @@ the mod's powers can be learned and shown, but casting them does nothing.
 - Files the mod put in the Override folder and modules it put in the
   Modules folder. A module that a mod ships as a `.mod` file is read in
   place of the game's own module files.
+- Textures as PNG files, which only kjk reads. The games themselves read
+  textures as TPC and TGA files. A PNG in the Override folder, in a Steam
+  Workshop item's Override folder or in a level editor project's folder
+  takes the place of a texture of the same name from the game's archives,
+  as a TGA does. Next to a TPC or a TGA of the same name in the same
+  folder, the TPC or the TGA is used. A PNG takes no TXI. A mod made for
+  kjk, such as one the level editor's model projects make, is smaller
+  with PNG textures than with TGA textures.
 - Every conversation and script in the Override folder, in every module.
   A mod's script may start a conversation by a name it puts together as
   it runs. For example, Expanded Jedi Training starts its training

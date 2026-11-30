@@ -92,6 +92,12 @@ impl ResType {
     pub const ERF: ResType = ResType(9997);
     pub const BIF: ResType = ResType(9998);
     pub const KEY: ResType = ResType(9999);
+    /// A PNG image, read as a texture by kjk alone (`Texture::parse_png`).
+    /// No Odyssey game reads PNG, and no archive of theirs holds one: the
+    /// number is kjk's own, past every number the games use. A mod made for
+    /// kjk brings its textures as PNG files in `override/` or a project's
+    /// folder, smaller than TGA files of the same images.
+    pub const PNG: ResType = ResType(20000);
 }
 
 /// The type numbers the Odyssey games use, with their file extensions.
@@ -182,6 +188,7 @@ const TYPES: &[(ResType, &str)] = &[
     (ResType::ERF, "erf"),
     (ResType::BIF, "bif"),
     (ResType::KEY, "key"),
+    (ResType::PNG, "png"),
 ];
 
 impl ResType {

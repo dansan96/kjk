@@ -1227,7 +1227,10 @@ impl Resolver {
     }
 
     /// The texture the games would pick for a name, parsed: its TPC or its
-    /// TGA, as `find_any` chooses between them. `None` when there is neither, the
+    /// TGA, as `find_any` chooses between them. kjk also takes a PNG of the
+    /// name (`ResType::PNG`), which a mod made for kjk brings: one in a
+    /// higher layer wins as a TGA would, and in the same layer a TPC or a
+    /// TGA comes first. A PNG has no TXI of its own and takes none. `None` when there is neither, the
     /// reason when the one there does not read. A TPC's frames are laid out
     /// by its own TXI, else by a loose TXI from its layer or above it
     /// (`txi_beside`). A TGA's TXI is its loose
@@ -1238,10 +1241,12 @@ impl Resolver {
     /// (`Texture::parse_tga_frames`); a sheet that does not divide into
     /// them is read as the one image it is.
     pub fn read_texture(&self, name: &str) -> Option<Result<Texture, String>> {
-        let (restype, found) = self.find_any(name, &[ResType::TPC, ResType::TGA])?;
+        let (restype, found) = self.find_any(name, &[ResType::TPC, ResType::TGA, ResType::PNG])?;
         let bytes = found.location.read().map_err(|error| error.to_string());
         let parsed = bytes.and_then(|bytes| {
-            let parsed = if restype == ResType::TPC {
+            let parsed = if restype == ResType::PNG {
+                Texture::parse_png(&bytes)
+            } else if restype == ResType::TPC {
                 let loose = self.txi_beside(name, found.layer);
                 Texture::parse_tpc_with_txi(&bytes, loose.as_deref())
             } else {

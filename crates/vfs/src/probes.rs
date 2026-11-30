@@ -2,7 +2,7 @@
 //! 2026-11-05-override-precedence): `override/` over a module's archives, a
 //! `.mod` standing for its RIMs and `_dlg.erf`, `patch.erf` over a module,
 //! a module's `.rim` over its `_s.rim`, TSL's override subfolders, a
-//! texture held as both a TPC and a TGA,
+//! texture held as both a TPC and a TGA, a PNG texture (kjk's alone),
 //! co-op's check covering just the override files the resolver reads, and
 //! the Steam Workshop items TSL loads, in its load order.
 
@@ -608,6 +608,80 @@ fn texture_formats() -> Result<String, String> {
         return Err(format!("got {tsl:?}, TSL picks {picks:?}"));
     }
     Ok(format!("k1: {}; tsl: {}", k1.join(", "), tsl.join(", ")))
+}
+
+/// A 2 × 2 PNG made for `png_textures`: its top row red, then green; its
+/// bottom row blue, then white at half alpha.
+const SMALL_PNG: [u8; 76] = [
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0,
+    0, 0, 114, 182, 13, 36, 0, 0, 0, 19, 73, 68, 65, 84, 120, 218, 99, 248, 207, 192, 240, 31, 12,
+    129, 52, 8, 52, 0, 0, 73, 73, 9, 120, 156, 81, 23, 146, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+    96, 130,
+];
+
+/// A PNG texture, which kjk alone reads (`ResType::PNG`), loads as a TGA
+/// would. One in `override/` beats a texture pack's TPC of the same name,
+/// and in one folder a TGA beats a PNG, as a TPC beats a TGA. Its pixels
+/// read with their rows bottom to top, as a TGA's are stored, so its top
+/// row comes back first from `Texture::rgba`, and its alpha is kept.
+fn png_textures() -> Result<String, String> {
+    let files = [
+        (
+            "texturepacks/swpc_tex_tpa.erf",
+            archive(b"ERF V1.0", &[("packed", TPC, b"pack")]),
+        ),
+        ("modules/m01.rim", archive(b"RIM V1.0", &[])),
+        ("override/packed.png", SMALL_PNG.to_vec()),
+        ("override/both.tga", b"override".to_vec()),
+        ("override/both.png", SMALL_PNG.to_vec()),
+    ];
+    let root = install("png-textures", &files)?;
+    let read = (|| {
+        let index = DirIndex::build(&root).map_err(|error| error.to_string())?;
+        let resolver = Resolver::open(Game::Kotor1, &index, Some("m01"), TextureQuality::High)
+            .map_err(|error| error.to_string())?;
+        let pick = |name: &str| {
+            (resolver.find_any(name, &[TPC, TGA, ResType::PNG])).map(|(restype, found)| {
+                format!(
+                    "{name}={}:{}",
+                    found.layer.name,
+                    restype.extension().unwrap_or("?")
+                )
+            })
+        };
+        let picks = [pick("packed"), pick("both")];
+        let wanted = [
+            Some("packed=override:png".to_string()),
+            Some("both=override:tga".to_string()),
+        ];
+        if picks != wanted {
+            return Err(format!("got {picks:?}, wanted {wanted:?}"));
+        }
+        let texture = resolver.texture("packed").ok_or("the PNG does not read")?;
+        let from_top = texture.rgba(0, 0).ok_or("the PNG has no pixels")?;
+        let pixels = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
+        ];
+        if from_top != pixels {
+            return Err(format!(
+                "pixels from the top {from_top:?}, wanted {pixels:?}"
+            ));
+        }
+        if !texture.bottom_up || texture.layers[0][0].data[..4] != [0, 0, 255, 255] {
+            return Err("the PNG's rows are not stored bottom to top".to_string());
+        }
+        Ok(format!(
+            "{}; a 2x2 PNG reads its rows bottom to top with its alpha",
+            picks
+                .iter()
+                .flatten()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    })();
+    let _ = std::fs::remove_dir_all(&root);
+    read
 }
 
 /// The Workshop items' `override/` beat the game's, the last item's
@@ -1286,6 +1360,7 @@ pub fn probes() -> Vec<(&'static str, Result<String, String>)> {
         ("ranks_between_archives", ranks_between_archives()),
         ("override_subfolders", override_subfolders()),
         ("texture_formats", texture_formats()),
+        ("png_textures", png_textures()),
         ("override_fingerprint", override_fingerprint()),
         (
             "world_fingerprint_reads_world",

@@ -6,5 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+# PNG textures, which kjk reads from mods (`Texture::parse_png`).
+image.workspace = true
+
 [lints]
 workspace = true

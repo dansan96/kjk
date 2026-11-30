@@ -7,7 +7,8 @@
 //! `override/` and over every Steam Workshop item's. So the area's changed
 //! GIT and any template the project brings win, as a mod's file in
 //! `override/` would. Only the folder's top level is read, and only files
-//! named as a resource type other than TXT. The project's own
+//! named as a resource type other than TXT (PNG, which kjk alone reads,
+//! among them: a model project's textures). The project's own
 //! `project.toml` and `kjk-area.toml` are not resources and are not read.
 //!
 //! A project that makes a new map keeps the map's module in its folder, as

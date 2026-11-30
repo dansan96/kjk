@@ -20,6 +20,7 @@ use crate::{FormatError, dxt};
 
 const TPC: &str = "TPC";
 const TGA: &str = "TGA";
+const PNG: &str = "PNG";
 const TPC_HEADER: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,6 +460,38 @@ impl Texture {
 
     pub fn parse_tga(bytes: &[u8]) -> Result<Texture, FormatError> {
         Texture::parse_tga_layers(bytes, 1)
+    }
+
+    /// A PNG, which only kjk reads (`ResType::PNG`): its image as RGBA, one
+    /// layer, its first level alone. Its rows are kept bottom to top, as a
+    /// TGA's are, so a model draws the same picture whether a mod brings it
+    /// as a TGA or as a PNG.
+    pub fn parse_png(bytes: &[u8]) -> Result<Texture, FormatError> {
+        let decoded = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+            .map_err(|error| unsupported(PNG, error.to_string()))?
+            .to_rgba8();
+        let (width, height) = (decoded.width() as usize, decoded.height() as usize);
+        let row = width * 4;
+        let data: Vec<u8> = (decoded.as_raw().chunks_exact(row.max(1)))
+            .rev()
+            .flatten()
+            .copied()
+            .collect();
+        Ok(Texture {
+            format: PixelFormat::Rgba8,
+            layers: vec![vec![Mip {
+                width,
+                height,
+                data,
+            }]],
+            cube: false,
+            txi: Txi::default(),
+            bottom_up: true,
+            missing_mips: 0,
+            declared_size: None,
+            mips_stored: false,
+            header_key: None,
+        })
     }
 
     /// A TGA flip-book: the image is a sheet of `columns` × `rows` equal

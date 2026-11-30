@@ -56,6 +56,8 @@ const SIDE_GAP: f32 = 0.5;
 const MIN_SIDE_GAP: f32 = 0.1;
 /// How many characters of a model's name the panel shows.
 const NAME_SHOWN: usize = 28;
+/// The largest scale the Adjust section gives a model.
+const MOST_SCALE: f32 = 1000.0;
 /// How many installed models the Compare field suggests at most.
 const SUGGESTIONS: usize = 12;
 /// Below this size, meters, the grid also has a line every 10 centimeters.
@@ -183,6 +185,58 @@ enum From {
     },
 }
 
+/// How a model from a file is fitted to the games: the point of the model
+/// as read that becomes its origin, then a turn around that origin, then a
+/// scale. The model's own vertices are not changed; the adjustment is its
+/// placement in the scene (`Placed::attach`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Adjust {
+    /// The point of the model as read, in meters, that is the origin.
+    origin: Vec3,
+    turn: Quat,
+    scale: f32,
+}
+
+impl Default for Adjust {
+    fn default() -> Adjust {
+        Adjust {
+            origin: Vec3::ZERO,
+            turn: Quat::IDENTITY,
+            scale: 1.0,
+        }
+    }
+}
+
+impl Adjust {
+    /// From the model as read to the model as shown.
+    fn matrix(&self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(Vec3::splat(self.scale), self.turn, Vec3::ZERO)
+            * Mat4::from_translation(-self.origin)
+    }
+
+    /// The adjustment that keeps this one's turn and scale and makes the
+    /// point now shown at `shown` the origin.
+    fn with_origin_at(self, shown: Vec3) -> Adjust {
+        Adjust {
+            origin: self.matrix().inverse().transform_point3(shown),
+            ..self
+        }
+    }
+}
+
+/// `matrix` as the games' models keep a matrix: `[row][column]`, as
+/// `kjk_game::scene::to_mat4` reads one.
+fn game_matrix(matrix: Mat4) -> asset_odyssey::model::Matrix {
+    let columns = matrix.to_cols_array_2d();
+    let mut rows = [[0.0; 4]; 4];
+    for (column, values) in columns.iter().enumerate() {
+        for (row, value) in values.iter().enumerate() {
+            rows[row][column] = *value;
+        }
+    }
+    rows
+}
+
 /// One model the viewer shows, as read, at its own origin.
 struct Part {
     from: From,
@@ -191,7 +245,11 @@ struct Part {
     /// For a KOTOR model that only a level's own archives hold: that level.
     level: Option<String>,
     scene: LoadedScene,
+    /// The facts of the model as shown, after `adjust`.
     facts: Facts,
+    /// A model from a file: how it is fitted to the games. Always the
+    /// default for a game's model.
+    adjust: Adjust,
 }
 
 impl Part {
@@ -228,7 +286,18 @@ impl Part {
             level: level.map(str::to_string),
             facts: Facts::of(&scene),
             scene,
+            adjust: Adjust::default(),
         })
+    }
+
+    /// The model shown with `adjust`, and its facts measured again.
+    fn set_adjust(&mut self, adjust: Adjust) {
+        self.adjust = adjust;
+        let attach = (adjust != Adjust::default()).then(|| game_matrix(adjust.matrix()));
+        for placed in &mut self.scene.models {
+            placed.attach = attach;
+        }
+        self.facts = Facts::of(&self.scene);
     }
 
     /// The model in the file at `path`, made in another program.
@@ -250,6 +319,7 @@ impl Part {
             level: None,
             facts: Facts::of(&scene),
             scene,
+            adjust: Adjust::default(),
         })
     }
 
@@ -382,6 +452,10 @@ pub struct ModelView {
     /// models or of layout, and the grid to build again for it.
     pending: Option<LoadedScene>,
     grid_stale: bool,
+    /// The Adjust section's fields: the scale and the point for the origin
+    /// as typed.
+    scale_typed: f32,
+    origin_typed: [f32; 3],
     /// The Compare field: where from, and the name or the path typed.
     compare_from: CompareFrom,
     compare_name: String,
@@ -418,6 +492,8 @@ pub fn open(
         orbit: Facts::default().framing(),
         pending: None,
         grid_stale: true,
+        scale_typed: 1.0,
+        origin_typed: [0.0; 3],
         compare_from,
         compare_name: String::new(),
         message: None,
@@ -532,6 +608,113 @@ impl ModelView {
         self.shown = Facts::of(&scene);
         self.orbit = self.shown.framing();
         self.pending = Some(scene);
+    }
+
+    /// The model shown from a file, the one the Adjust section fits: the
+    /// first of them, by its place in `parts`.
+    fn adjustable(&self) -> Option<usize> {
+        (self.parts.iter()).position(|part| matches!(part.from, From::File { .. }))
+    }
+
+    /// The model from a file adjusted by `change`, which takes the model and
+    /// the other model shown, if any, and gives the new adjustment.
+    fn adjust(
+        &mut self,
+        change: impl FnOnce(&Part, Option<&Part>) -> Result<Adjust, String>,
+    ) -> Result<(), String> {
+        let at = self
+            .adjustable()
+            .ok_or("only a model from a file can be adjusted, and none is shown")?;
+        let other = (self.parts.iter().enumerate())
+            .find(|(index, _)| *index != at)
+            .map(|(_, part)| part);
+        let adjust = change(&self.parts[at], other)?;
+        self.parts[at].set_adjust(adjust);
+        self.scale_typed = adjust.scale;
+        self.recompose();
+        Ok(())
+    }
+
+    /// The adjustment command of `words`: `scale FACTOR`, `scale length
+    /// METERS` (the longest side), `scale match` (the longest side as long
+    /// as the other model's), `turn x|y|z DEGREES`, `origin center`,
+    /// `origin bottom`, `origin X Y Z` (the point now shown there) and
+    /// `reset`. `None` when the words are none of these.
+    fn adjust_command(&mut self, words: &[&str]) -> Option<Result<(), String>> {
+        let number = |word: &str| {
+            (word.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+                .ok_or(format!("{word} is not a number"))
+        };
+        let scale = |scale: f32| {
+            if scale > 0.0 && scale <= MOST_SCALE {
+                Ok(scale)
+            } else {
+                Err(format!("a scale is more than 0 and at most {MOST_SCALE}"))
+            }
+        };
+        let done = match words {
+            ["scale", "match"] => self.adjust(|part, other| {
+                let other = other.ok_or("no other model is shown to match")?;
+                let wanted = other.facts.size().max_element();
+                let longest = part.facts.size().max_element();
+                Ok(Adjust {
+                    scale: scale(part.adjust.scale * wanted / longest.max(f32::EPSILON))?,
+                    ..part.adjust
+                })
+            }),
+            ["scale", "length", meters] => number(meters).and_then(|wanted| {
+                self.adjust(|part, _| {
+                    let longest = part.facts.size().max_element();
+                    Ok(Adjust {
+                        scale: scale(part.adjust.scale * wanted / longest.max(f32::EPSILON))?,
+                        ..part.adjust
+                    })
+                })
+            }),
+            ["scale", factor] => number(factor).and_then(scale).and_then(|factor| {
+                self.adjust(|part, _| {
+                    Ok(Adjust {
+                        scale: factor,
+                        ..part.adjust
+                    })
+                })
+            }),
+            ["turn", axis, degrees] => {
+                let axis = match axis.to_ascii_lowercase().as_str() {
+                    "x" => Ok(Vec3::X),
+                    "y" => Ok(Vec3::Y),
+                    "z" => Ok(Vec3::Z),
+                    _ => Err(format!("{axis} is not x, y or z")),
+                };
+                axis.and_then(|axis| Ok((axis, number(degrees)?)))
+                    .and_then(|(axis, degrees)| {
+                        self.adjust(|part, _| {
+                            let turn = Quat::from_axis_angle(axis, degrees.to_radians());
+                            Ok(Adjust {
+                                turn: (turn * part.adjust.turn).normalize(),
+                                ..part.adjust
+                            })
+                        })
+                    })
+            }
+            ["origin", "center"] => self.adjust(|part, _| {
+                let middle = (part.facts.min + part.facts.max) / 2.0;
+                Ok(part.adjust.with_origin_at(middle))
+            }),
+            ["origin", "bottom"] => self.adjust(|part, _| {
+                let middle = (part.facts.min + part.facts.max) / 2.0;
+                let bottom = Vec3::new(middle.x, middle.y, part.facts.min.z);
+                Ok(part.adjust.with_origin_at(bottom))
+            }),
+            ["origin", x, y, z] => (|| Ok(Vec3::new(number(x)?, number(y)?, number(z)?)))()
+                .and_then(|point: Vec3| {
+                    self.adjust(|part, _| Ok(part.adjust.with_origin_at(point)))
+                }),
+            ["reset"] => self.adjust(|_, _| Ok(Adjust::default())),
+            _ => return None,
+        };
+        Some(done)
     }
 
     fn stop_comparing(&mut self) {
@@ -740,7 +923,8 @@ fn commands(
 /// distance in meters. `compare GAME MODEL [LEVEL]` shows a second model,
 /// `uncompare` takes it away, and `layout side` or `layout overlay` stands
 /// it beside the first or over it. `picker` starts the picker again and
-/// closes the viewer, and `close` closes it.
+/// closes the viewer, and `close` closes it. The Adjust section's commands
+/// are `ModelView::adjust_command`'s.
 fn command(
     view: &mut ModelView,
     exit: &mut MessageWriter<AppExit>,
@@ -772,6 +956,10 @@ fn command(
             exit.write(AppExit::Success);
         }
         _ => {
+            if let Some(done) = view.adjust_command(words) {
+                done?;
+                return Ok(None);
+            }
             return Err(format!(
                 "edit {}: not a model viewer command",
                 words.join(" ")
@@ -876,6 +1064,8 @@ fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
     let mut picked: Option<(&'static str, String)> = None;
     let mut remove = false;
     let mut layout = view.layout;
+    // The Adjust section's commands asked for this frame (`adjust_command`).
+    let mut asked: Vec<String> = Vec::new();
     egui::Panel::right("model")
         .resizable(true)
         .default_size(340.0)
@@ -885,6 +1075,10 @@ fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
                 ui.separator();
                 textures(ui, view);
                 ui.separator();
+                if view.adjustable().is_some() {
+                    adjust_section(ui, view, &mut asked);
+                    ui.separator();
+                }
                 ui.strong("Compare");
                 ui.horizontal(|ui| {
                     for game in [Game::Kotor1, Game::Kotor2, Game::JediAcademy] {
@@ -1021,6 +1215,101 @@ fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
         view.stop_comparing();
     }
     view.set_layout(layout);
+    for line in asked {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if let Some(Err(why)) = view.adjust_command(&words) {
+            view.message = Some(why);
+        }
+    }
+}
+
+/// The Adjust section: the model from a file scaled, turned, and given its
+/// origin. Each control asks for the command an agent would send, into
+/// `asked`.
+fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
+    ui.strong("Adjust");
+    let two = view.parts.len() > 1;
+    ui.horizontal(|ui| {
+        ui.label("Scale");
+        let typed = ui.add(
+            egui::DragValue::new(&mut view.scale_typed)
+                .speed(0.005)
+                .range(0.001..=MOST_SCALE)
+                .max_decimals(4)
+                .prefix("×"),
+        );
+        if typed.drag_stopped() || typed.lost_focus() {
+            asked.push(format!("scale {}", view.scale_typed));
+        }
+        if ui
+            .add_enabled(two, egui::Button::new("Match"))
+            .on_hover_text("Scale the model so its longest side is as long as the other model's.")
+            .clicked()
+        {
+            asked.push("scale match".to_string());
+        }
+    });
+    egui::Grid::new("turns").num_columns(3).show(ui, |ui| {
+        for axis in ["X", "Y", "Z"] {
+            ui.label(format!("Turn around {axis}"));
+            if ui.small_button("−90°").clicked() {
+                asked.push(format!("turn {axis} -90"));
+            }
+            if ui.small_button("+90°").clicked() {
+                asked.push(format!("turn {axis} 90"));
+            }
+            ui.end_row();
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Origin");
+        if ui
+            .button("Center")
+            .on_hover_text("Move the origin to the center of the model's box.")
+            .clicked()
+        {
+            asked.push("origin center".to_string());
+        }
+        if ui
+            .button("Bottom center")
+            .on_hover_text("Move the origin to the middle of the bottom of the model's box.")
+            .clicked()
+        {
+            asked.push("origin bottom".to_string());
+        }
+    });
+    ui.horizontal(|ui| {
+        for value in &mut view.origin_typed {
+            ui.add(
+                egui::DragValue::new(value)
+                    .speed(0.005)
+                    .max_decimals(3)
+                    .suffix(" m"),
+            );
+        }
+        if ui
+            .button("Set origin")
+            .on_hover_text("Move the origin to the point shown at these X, Y and Z.")
+            .clicked()
+        {
+            let [x, y, z] = view.origin_typed;
+            asked.push(format!("origin {x} {y} {z}"));
+        }
+    });
+    if ui
+        .button("Reset")
+        .on_hover_text("Show the model as the file has it.")
+        .clicked()
+    {
+        asked.push("reset".to_string());
+    }
+    ui.label(
+        egui::RichText::new(
+            "The origin is the point the game holds and places the model by. For a weapon, \
+             it is the grip.",
+        )
+        .weak(),
+    );
 }
 
 /// The table of each model's size and counts, and with two models, the
@@ -1220,6 +1509,11 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "game": part.key(),
             "name": part.name,
             "level": part.level,
+            "adjust": {
+                "scale": part.adjust.scale,
+                "turn": part.adjust.turn.to_array(),
+                "origin": part.adjust.origin.to_array(),
+            },
             "file": file,
             "at": view.shift(at).to_array(),
             "size": model.size().to_array(),

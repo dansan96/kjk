@@ -136,6 +136,33 @@ X axis and its height angle, in degrees, and its distance in meters.
 `dump` reports the model's size, box, counts, textures and the camera
 (`model_view`).
 
+A model from a file can be fitted to the games in the panel's Adjust
+section. The section is there whenever a model from a file is shown. It
+changes how the model is shown, not the file.
+
+- **Scale** multiplies the model's size, from ×0.001 to ×1000. Match
+  scales the model so that its longest side is as long as the other
+  model's longest side. It needs a second model shown.
+- **Turn around X, Y or Z** turns the model a quarter turn (90°) either
+  way around that axis, through the model's origin.
+- **Origin** sets the point that the game holds and places the model by.
+  For a weapon, that point is the grip. Center moves the origin to the
+  middle of the model's box, and Bottom center to the middle of the
+  box's bottom. Set origin moves it to the point now shown at the X, Y
+  and Z typed beside it, in meters.
+- **Reset** shows the model as the file has it.
+
+The table's sizes and the ratios are those of the model as adjusted. For
+example, the Meshy rifle used to test this comes in 1.90 m long along X.
+Turned −90° around Z and matched to K1's blaster rifle, it is 0.702 m
+long along Y at a scale of ×0.3688, as K1's rifle is. In a script, `edit
+scale FACTOR`, `edit scale match`, `edit scale length METERS` (the
+longest side), `edit turn x|y|z DEGREES` (any angle), `edit origin
+center`, `edit origin bottom`, `edit origin X Y Z` and `edit reset` do
+the same. `dump` gives each model's adjustment (`adjust`: its scale, its
+turn as a quaternion, and the point of the file's model that is its
+origin). The adjustment is not kept yet when the viewer closes.
+
 A second model can be shown with the first to compare them. The panel's
 Compare section picks its game, KOTOR 1, KOTOR 2 or Jedi Academy, and
 takes its name. As a name is typed, the section suggests up to 12 models

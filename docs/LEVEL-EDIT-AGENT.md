@@ -382,7 +382,10 @@ model from a file has `fbx` as its `game` and its path as its `name`, and
 `file` holds what the file says about itself: the program that made it
 (`creator`), its unit in meters (`unit_meters`), its up axis (`up`), and
 each material with every map it names and the texture it draws
-(`drawn`). `file` is null for a game's model.
+(`drawn`). `file` is null for a game's model. `adjust` is how a model
+from a file is fitted: its `scale`, its `turn` as a quaternion (x, y, z,
+w), and the point of the file's model, in meters, that is its `origin`.
+The sizes and boxes are of the model as adjusted.
 `layout` is `side` or `overlay`. `shown` is the box of everything shown.
 `orbit` is the camera: the point it turns around (`target`), its angle
 around that point from the X axis (`yaw`) and its height angle (`pitch`),
@@ -398,6 +401,19 @@ overlay`, `frame` (the camera frames everything shown), `orbit YAW PITCH
 (closes the viewer). A model that fails to load answers why and leaves
 what is shown as it was. A change of models or of layout frames the
 camera again, so send `orbit` after it.
+
+A model from a file is fitted with `scale FACTOR`, `scale match` (its
+longest side as long as the other model's), `scale length METERS` (its
+longest side that long), `turn x|y|z DEGREES` (around the origin, any
+angle), `origin center`, `origin bottom` (the middle of its box's
+bottom), `origin X Y Z` (the point now shown there becomes the origin)
+and `reset`. Each frames the camera again, as a change of models does. A
+command that would leave no model from a file to fit, a scale of 0 or
+less or past 1000, and an axis that is not x, y or z are refused. For a
+weapon, the origin is the grip, as the games hold their weapons by it.
+To fit a rifle that lies along X to K1's rifle, which lies along Y with
+its grip at the origin, send `turn z -90`, then `scale match`, then read
+both models' `min` and move the origin so that the boxes meet.
 
 For example, to compare K1's blaster rifle with Jedi Academy's E-11,
 start the viewer with `KJK_EDITOR_LINK=1 kjk-level-editor --models k1

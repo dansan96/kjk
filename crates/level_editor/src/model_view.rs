@@ -820,6 +820,12 @@ pub struct ModelView {
     /// An export running on a thread of its own: what it will say when it
     /// is done (`export_done`).
     exporting: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Result<String, String>>>>,
+    /// The model project being rigged in the background, which is read
+    /// again when the rig is done (`rig_command`).
+    rigging: Option<String>,
+    /// The Rig section's KOTOR body, and its game.
+    rig_typed: String,
+    rig_game: Game,
 }
 
 /// The gizmo's tools, as the level editor's.
@@ -963,6 +969,9 @@ pub fn open(
         blender_started: Vec::new(),
         free: None,
         exporting: None,
+        rigging: None,
+        rig_typed: "n_sithsoldier".to_string(),
+        rig_game: Game::Kotor1,
     };
     if let Some(at) = view.adjustable() {
         view.scale_typed = view.parts[at].adjust.scale;
@@ -1440,8 +1449,17 @@ impl ModelView {
         &mut self,
         job: impl FnOnce() -> Result<String, String> + Send + 'static,
     ) -> Result<(), String> {
+        self.in_background_saying(job, "Exporting…")
+    }
+
+    /// `in_background`, the panel saying `running` until the job is done.
+    fn in_background_saying(
+        &mut self,
+        job: impl FnOnce() -> Result<String, String> + Send + 'static,
+        running: &str,
+    ) -> Result<(), String> {
         if self.exporting.is_some() {
-            return Err("An export is running already.".into());
+            return Err("An export or a rig is running already.".into());
         }
         let (send, done) = std::sync::mpsc::channel();
         std::thread::Builder::new()
@@ -1451,7 +1469,65 @@ impl ModelView {
             })
             .map_err(|error| format!("Failed to start the export: {error}"))?;
         self.exporting = Some(std::sync::Mutex::new(done));
-        self.message = Some("Exporting…".to_string());
+        self.message = Some(running.to_string());
+        Ok(())
+    }
+
+    /// The `rig` command: `rig [k1|k2] BODY [own]` binds the first model, a
+    /// model project's, to the skeleton of the KOTOR body `BODY`
+    /// (`model_edit::rig`), in the background. The weights are Blender's
+    /// automatic weights where Blender is found, else kjk's own, and `own`
+    /// asks for kjk's own. The project takes the rigged model as its new
+    /// source, and the viewer reads it again when the rig is done.
+    fn rig_command(&mut self, words: &[&str]) -> Result<(), String> {
+        let (game, rest) = match words {
+            ["k1", rest @ ..] => (Game::Kotor1, rest),
+            ["k2", rest @ ..] => (Game::Kotor2, rest),
+            rest => (self.rig_game, rest),
+        };
+        let (body, own) = match rest {
+            [body] => (*body, false),
+            [body, "own"] => (*body, true),
+            _ => return Err("rig: give a KOTOR body, such as rig k1 n_sithsoldier".into()),
+        };
+        let part = self.parts.first().ok_or("no model is shown")?;
+        let project = (part.project.clone())
+            .ok_or("Only a model project can be rigged. Create a project first.")?;
+        let read = Part::read(game, body, None)?;
+        let body_ir = (read.scene.models.first())
+            .ok_or(format!("{body}: no model"))?
+            .ir
+            .clone();
+        if !model_edit::export::is_body(&body_ir) {
+            return Err(format!("{body} is no body: it has no bones or no skin."));
+        }
+        let blender = if own { None } else { self.blender() };
+        let folder = project.folder.join("rig");
+        self.rig_typed = body.to_string();
+        self.rig_game = game;
+        let name = project.name.clone();
+        self.in_background_saying(
+            move || {
+                let weigher = match &blender {
+                    Some(blender) => model_edit::rig::Weigher::Blender(blender),
+                    None => model_edit::rig::Weigher::Own,
+                };
+                let (files, said) = model_edit::rig::rigged_files(
+                    &project,
+                    &body_ir,
+                    weigher,
+                    &folder.join("work"),
+                )?;
+                let mut project = project;
+                let history = model_edit::rig::take(&mut project, &files, &folder.join("out"))?;
+                Ok(format!(
+                    "{} The old source is kept in {history}.",
+                    said.text()
+                ))
+            },
+            "Rigging…",
+        )?;
+        self.rigging = Some(name);
         Ok(())
     }
 
@@ -2747,13 +2823,27 @@ fn watch_blender(mut view: ResMut<ModelView>, time: Res<Time>) {
 /// An export on its own thread ended: what it says becomes the panel's
 /// message.
 fn export_done(mut view: ResMut<ModelView>) {
-    let ended = (view.exporting.as_ref())
-        .and_then(|done| done.lock().ok()?.try_recv().ok())
-        .map(|result| result.unwrap_or_else(|why| format!("Failed to export: {why}")));
-    if let Some(said) = ended {
-        view.exporting = None;
-        view.message = Some(said);
-    }
+    let ended = (view.exporting.as_ref()).and_then(|done| done.lock().ok()?.try_recv().ok());
+    let Some(result) = ended else {
+        return;
+    };
+    view.exporting = None;
+    let rigged = view.rigging.take();
+    let said = match (result, rigged) {
+        (Ok(said), Some(name)) => match Part::from_project(&name) {
+            Ok(part) => {
+                view.parts[0] = part;
+                view.undo.clear();
+                view.recompose();
+                said
+            }
+            Err(why) => format!("{said} Failed to read the project again: {why}"),
+        },
+        (Ok(said), None) => said,
+        (Err(why), Some(_)) => format!("Failed to rig: {why}"),
+        (Err(why), None) => format!("Failed to export: {why}"),
+    };
+    view.message = Some(said);
 }
 
 /// The gizmo's keys, as the level editor's: Q turns it off, W moves, E
@@ -2933,6 +3023,7 @@ fn command(
         }
         ["hold", rest @ ..] => view.hold_command(rest)?,
         ["bones", rest @ ..] => view.bones_command(rest)?,
+        ["rig", rest @ ..] => view.rig_command(rest)?,
         ["pick", rest @ ..] => return view.pick_command(rest),
         ["blender", rest @ ..] => return view.blender_command(rest),
         ["picker"] => view.to_picker = true,
@@ -3069,6 +3160,14 @@ fn window(
                 ui.separator();
                 if view.adjustable().is_some() {
                     adjust_section(ui, view, &mut asked);
+                    ui.separator();
+                }
+                if view
+                    .parts
+                    .first()
+                    .is_some_and(|part| part.project.is_some())
+                {
+                    rig_section(ui, view, &mut asked);
                     ui.separator();
                 }
                 ui.strong("Compare");
@@ -3224,6 +3323,7 @@ fn window(
         let done = match words.as_slice() {
             ["hold", rest @ ..] => Some(view.hold_command(rest)),
             ["bones", rest @ ..] => Some(view.bones_command(rest)),
+            ["rig", rest @ ..] => Some(view.rig_command(rest)),
             ["pick", rest @ ..] => Some(view.pick_command(rest).map(|_| ())),
             ["blender", rest @ ..] => Some(view.blender_command(rest).map(|_| ())),
             _ => view.adjust_command(&words),
@@ -3597,6 +3697,48 @@ fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>
             asked.push(format!("bones {}", if on { "on" } else { "off" }));
         }
     }
+}
+
+/// The Rig section: the model project's model bound to a KOTOR body's
+/// skeleton (`rig`). Each control asks for the command an agent would send,
+/// into `asked`.
+fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
+    ui.strong("Rig");
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut view.rig_game, Game::Kotor1, "KOTOR 1");
+        ui.selectable_value(&mut view.rig_game, Game::Kotor2, "KOTOR 2");
+        ui.add(
+            egui::TextEdit::singleline(&mut view.rig_typed)
+                .hint_text("Body, such as n_sithsoldier")
+                .desired_width(160.0),
+        );
+        let ready = !view.rig_typed.trim().is_empty() && view.exporting.is_none();
+        if ui
+            .add_enabled(ready, egui::Button::new("Rig"))
+            .on_hover_text("Bind the model to this body's skeleton.")
+            .clicked()
+        {
+            let game = match view.rig_game {
+                Game::Kotor2 => "k2",
+                _ => "k1",
+            };
+            asked.push(format!("rig {game} {}", view.rig_typed.trim()));
+        }
+    });
+    let weights = match view.blender() {
+        Some(_) => "Blender's automatic weights",
+        None => "kjk's own weights (Blender was not found)",
+    };
+    ui.label(
+        egui::RichText::new(format!(
+            "The model is bound to the body's skeleton with {weights}. It is scaled to the \
+             body's height, and the arm bones are fitted to its arms first. Metal forearm \
+             plates and a metal helmet stay rigid. The rigged model becomes the project's \
+             source, and the old source is kept in the project's history. Turn the model to \
+             face +Y first, as the KOTOR bodies face."
+        ))
+        .weak(),
+    );
 }
 
 /// The Adjust section: the model from a file scaled, turned, and given its
@@ -4320,6 +4462,11 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "gizmo": { "tool": GizmoTool::word(view.gizmo_tool), "snap": view.snapping },
             "undo": view.undo.len(),
             "exporting": view.exporting.is_some(),
+            "rig": {
+                "running": view.rigging.is_some(),
+                "game": view.rig_game.key(),
+                "body": view.rig_typed,
+            },
             "blender": {
                 "program": view.blender().map(|path| path.display().to_string()),
                 "watching": view.watch.as_ref().map(|watch| watch.file.display().to_string()),

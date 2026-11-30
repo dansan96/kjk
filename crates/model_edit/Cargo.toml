@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Models made in other programs (FBX) read into kjk's own model description, for the level editor's model viewer."
 
 [dependencies]
+glam.workspace = true
 asset_odyssey.workspace = true
 # The KOTOR model an export writes (`fmt_odyssey::mdl::written_with_hooks`).
 fmt_odyssey.workspace = true

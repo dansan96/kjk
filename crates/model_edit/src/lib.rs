@@ -22,6 +22,7 @@ pub mod blender;
 pub mod export;
 pub mod fbx;
 pub mod project;
+pub mod rig;
 
 use asset_odyssey::model::{IDENTITY, MeshIr, ModelIr, NodeIr};
 use asset_odyssey::texture::{Encoding, TextureFacts, TextureIr};

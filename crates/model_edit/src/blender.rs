@@ -60,7 +60,7 @@ pub fn find() -> Option<PathBuf> {
 
 /// A path as a Python raw string, refused when it holds a quote or a line
 /// break, which a raw string cannot hold.
-fn python_path(path: &Path) -> Result<String, String> {
+pub(crate) fn python_path(path: &Path) -> Result<String, String> {
     let shown = path.display().to_string();
     if shown.contains(['\'', '\n']) {
         return Err(format!(

@@ -403,7 +403,8 @@ bodies are posed. `bones` says whether the bones are drawn (`shown`), and
 lists each body shown (`models`): its `model` name, whether it is the
 first model (`first`), and its `joints`. Each joint has its `name`, its
 place (`at`, in meters, as it is shown now) and the joint it hangs from
-(`parent`). `shown` is the box of everything shown.
+(`parent`). `rig` says whether a rig is running (`running`), and the
+Rig section's `game` and `body`. `shown` is the box of everything shown.
 `orbit` is the camera: the point it turns around (`target`), its angle
 around that point from the X axis (`yaw`) and its height angle (`pitch`),
 both in degrees, and its distance in meters. `catalog` counts the models
@@ -517,6 +518,21 @@ weight. While a body is posed, `pick` is refused and `hooks` is empty.
 `bones on` draws the bones of each body shown, and `bones off` hides
 them. The first model's bones are yellow, a compared model's cyan, and
 they follow the pose.
+
+`rig [k1|k2] BODY [own]` binds the first model, a model project's, to the
+skeleton of the KOTOR body `BODY`, such as `rig k1 n_sithsoldier`. The
+game defaults to KOTOR 1. Turn the model to face +Y first (`turn z 180`
+for a model that faces −Y). The rig scales the model to the body's
+height, fits the upper arm bones to its arms, weights it, keeps metal
+forearm plates and a metal helmet rigid, and carries it back onto the
+body's own skeleton, whose joints stay where they are. The weights are
+Blender's automatic weights where Blender is found, else kjk's own, which
+are rougher. `own` asks for kjk's own weights. The rig runs in the
+background, as an export does. Wait until `exporting` is false in
+`live.json`. The rigged model then becomes the project's source, the old
+one is kept in `source/history/`, and `message` says what the rig did.
+Check the result with `hold aimed` beside the KOTOR body (`compare k1
+n_sithsoldier`).
 
 A command that would leave no model from a file to fit, a scale of 0 or
 less or past 1000, and an axis that is not x, y or z are refused. For a

@@ -505,6 +505,51 @@ model in the FBX is the creator's own copy for their work: it must not be
 shared. That holds for Jedi Academy's models too. In a script, `edit
 export fbx [FOLDER]` writes the file.
 
+### Rigging a body
+
+The panel's Rig section binds a model project's model to the skeleton of
+a KOTOR body, so that the game moves the new body as it moves that one.
+It is the same work as rigging by hand in Blender ("Exporting to FBX"),
+done in one step. Pick the game, type the body's name, such as
+`n_sithsoldier` for K1's Sith trooper, and press Rig. Turn the model to
+face +Y first, as the KOTOR bodies face, with the Adjust section.
+
+The rig goes in five steps:
+
+1. The model is scaled to the body's height. It is placed so that its
+   feet stand on the body's ground, and its middle stands over the
+   body's middle.
+2. Each upper arm bone (`rbicep_g` and `lbicep_g`) is turned about its
+   shoulder, so that the arm points at the new model's hand. A new model's
+   arms rarely hang as steeply as KOTOR's arm bones. Without this, the
+   hands would miss the hand bones, and a gun would float beside them.
+3. The model is weighted to the bones that the body's own meshes are
+   weighted to. Where Blender is found (the FBX section's Blender field),
+   Blender is run with no window and binds the model with its automatic
+   weights. Where it is not found, kjk weighs each vertex by its distance
+   to the bones and smooths the weights over the surface. kjk's own
+   weights are rougher than Blender's.
+4. Metal stays rigid. The rig reads the material's metallic map. A metal
+   vertex that mostly follows a forearm or a hand follows the forearm
+   alone, so a forearm plate does not bulge at the wrist. A metal vertex
+   that mostly follows the head follows the head alone, so a metal helmet
+   does not bend with the neck.
+5. The model is carried from the fitted arm bones back onto the body's own
+   skeleton. The rigged model keeps the body's joints exactly where they
+   are, because the game's animations are made for them there.
+
+The rigged model becomes the project's source, with its textures and its
+normal, roughness and metallic maps. The old source is kept in the
+project's history (`source/history/`), and the adjustment starts again
+from none. The rigged model names the body's supermodel, and it has the
+body's weapon nodes, hooks and dummies. The panel then says what the rig
+did: the scale, how far each arm bone was turned, where the weights came
+from, and how many metal vertices were made rigid. Check the result with
+the Pose section, beside the KOTOR body, and fix the weights in Blender
+where they need it. In a script, `edit rig k1 n_sithsoldier` rigs the
+model, and `edit rig k1 n_sithsoldier own` asks for kjk's own weights
+even where Blender is found.
+
 ### Working on a model in Blender
 
 The FBX section's **Open in Blender** writes the first model as FBX, as

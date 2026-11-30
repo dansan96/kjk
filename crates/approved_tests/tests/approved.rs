@@ -14753,6 +14753,153 @@ fn model_body_written() {
     }
 }
 
+/// `model_edit::rig`, the auto-rig, with kjk's own weights, on the box in
+/// `crates/approved_tests/models/` and a hand-made body, in a temporary
+/// folder. No installs.
+///
+/// The body `c_body` names `s_body` as its supermodel. Its root has a bone
+/// `pelvis` 0.5 m up, `chest` 1 m above it, and a weapon node `rhand` under
+/// the chest. Its skin mesh reaches from the ground to 2 m: its two lowest
+/// vertices are bound to `pelvis`, its two highest to `chest`. Rigged on it,
+/// the box is scaled to the body's height of 2 m and stands on the ground.
+/// The body has no upper arm bones, so no arm is fitted. Every vertex is
+/// weighted, to `pelvis` and `chest` only, its weights adding up to one, and
+/// the box's lowest vertices follow `pelvis` more than its highest do. The
+/// project takes the rigged model as its source, keeps the old one in
+/// `source/history/1`, and its adjustment starts again from none. Read
+/// back, the new source is a body: it names `s_body`, and it has the
+/// body's bones and its `rhand` node.
+#[test]
+fn model_rig_written() {
+    use fmt_odyssey::mdl::{WrittenMesh, WrittenNode, WrittenSkin, written_tree};
+    use model_edit::project::ModelProject;
+
+    let node = |name: &str, parent: Option<usize>, position: [f32; 3]| WrittenNode {
+        name: name.to_string(),
+        parent,
+        position,
+        orientation: [0.0, 0.0, 0.0, 1.0],
+        mesh: None,
+        skin: None,
+    };
+    let mut mesh = node("c_body0", Some(0), [0.0; 3]);
+    mesh.mesh = Some(WrittenMesh {
+        name: "c_body0".to_string(),
+        texture: "c_body_tex".to_string(),
+        positions: vec![
+            [-0.2, 0.0, 0.0],
+            [0.2, 0.0, 0.0],
+            [-0.2, 0.0, 2.0],
+            [0.2, 0.0, 2.0],
+        ],
+        normals: vec![[0.0, -1.0, 0.0]; 4],
+        uv1: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+        uv2: vec![[0.0, 0.0]; 4],
+        triangles: vec![[0, 1, 2], [1, 3, 2]],
+        ..WrittenMesh::default()
+    });
+    mesh.skin = Some(WrittenSkin {
+        bones: vec![1, 2],
+        vertex_bones: vec![[0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0]],
+        vertex_weights: vec![[1.0, 0.0, 0.0, 0.0]; 4],
+    });
+    let nodes = vec![
+        node("c_body", None, [0.0; 3]),
+        node("pelvis", Some(0), [0.0, 0.0, 0.5]),
+        node("chest", Some(1), [0.0, 0.0, 1.0]),
+        node("rhand", Some(2), [0.3, 0.0, 0.0]),
+        mesh,
+    ];
+    let (mdl, mdx) = written_tree("c_body", "s_body", &nodes, Some(1)).unwrap();
+    let body = asset_odyssey::model::ModelIr::from_model(
+        &fmt_odyssey::mdl::Model::parse(&mdl, &mdx).unwrap(),
+    );
+
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+    let root = std::env::temp_dir().join(format!("kjk-model-rig-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let imported = model_edit::import(&models.join("box.fbx")).unwrap();
+    let mut project = ModelProject::create(
+        &root,
+        "box",
+        &models.join("box.fbx"),
+        &imported.texture_files,
+    )
+    .unwrap();
+
+    let (files, said) = model_edit::rig::rigged_files(
+        &project,
+        &body,
+        model_edit::rig::Weigher::Own,
+        &root.join("work"),
+    )
+    .unwrap();
+    assert!(!said.blender);
+    assert_eq!(said.arms, [None, None]);
+    assert!((said.height - 2.0).abs() < 1e-4, "{said:?}");
+    let history = model_edit::rig::take(&mut project, &files, &root.join("out")).unwrap();
+    assert_eq!(history, "source/history/1");
+    assert_eq!(project.adjust, model_edit::project::Adjustment::default());
+
+    let rigged = model_edit::import(&project.source_path()).unwrap();
+    assert_eq!(rigged.supermodel.as_deref(), Some("s_body"));
+    let model = &rigged.model;
+    assert!(model_edit::export::is_body(model));
+    let names: Vec<&str> = model.nodes.iter().map(|node| node.name.as_str()).collect();
+    for name in ["pelvis", "chest", "rhand"] {
+        assert!(names.contains(&name), "{name}: {names:?}");
+    }
+    let (mut low, mut high) = (f32::MAX, f32::MIN);
+    let mut lowest = (f32::MAX, 0.0);
+    let mut highest = (f32::MIN, 0.0);
+    for mesh in &model.meshes {
+        let skin = mesh.skin.as_ref().expect("every mesh is skinned");
+        for (vertex, point) in mesh.positions.iter().enumerate() {
+            let z = point[2];
+            low = low.min(z);
+            high = high.max(z);
+            let weights = skin.vertex_weights[vertex];
+            assert!(
+                (weights.iter().sum::<f32>() - 1.0).abs() < 1e-3,
+                "{weights:?}"
+            );
+            let mut pelvis = 0.0;
+            for (slot, &weight) in weights.iter().enumerate() {
+                if weight <= 0.0 {
+                    continue;
+                }
+                let joint =
+                    &model.nodes[skin.joints[usize::from(skin.vertex_joints[vertex][slot])]];
+                assert!(
+                    ["pelvis", "chest"].contains(&joint.name.as_str()),
+                    "{}",
+                    joint.name
+                );
+                if joint.name == "pelvis" {
+                    pelvis += weight;
+                }
+            }
+            if z < lowest.0 {
+                lowest = (z, pelvis);
+            }
+            if z > highest.0 {
+                highest = (z, pelvis);
+            }
+        }
+    }
+    assert!(
+        low.abs() < 1e-3 && (high - 2.0).abs() < 1e-3,
+        "{low} to {high}"
+    );
+    assert!(
+        lowest.1 > highest.1,
+        "lowest {lowest:?}, highest {highest:?}"
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// `model_edit::export` and `fmt_odyssey::mdl::written_with_hooks`, an
 /// imported model written as a KOTOR model that kjk reads
 /// (`docs/LEVEL-EDIT.md`, "Model projects"), on the box in

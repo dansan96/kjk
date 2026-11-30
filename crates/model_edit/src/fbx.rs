@@ -1174,8 +1174,18 @@ fn model_files(
             });
         }
     }
-    // The nodes that move a skinned mesh are bones, and so is each node
-    // above one, up to the model's own node.
+    mark_skeleton(&mut scene, model.supermodel.as_deref());
+    files.insert(0, (model_file(&model.name), scene.fbx()));
+    Ok(files)
+}
+
+/// The nodes of `scene` marked as a skeleton's. The nodes that move a
+/// skinned mesh are bones, and so is each node above one, up to the
+/// model's own node (the first). A node with no mesh, named as the games
+/// name their hooks, is a hook. Any other empty node that is no bone is
+/// marked as a node of its own, so a skeleton read back keeps it under its
+/// bone. The model's own node names the `supermodel`, if there is one.
+fn mark_skeleton(scene: &mut Scene, supermodel: Option<&str>) {
     let mut bones = vec![false; scene.nodes.len()];
     for node in &scene.nodes {
         for &(bone, _) in node.mesh.iter().flat_map(|mesh| &mesh.skin) {
@@ -1189,10 +1199,6 @@ fn model_files(
     for (node, bone) in scene.nodes.iter_mut().zip(bones) {
         node.bone = bone && node.mesh.is_none();
     }
-    // A node with no mesh, named as the games name their hooks, is a hook.
-    // Any other empty node that is no bone is marked as a node of its own,
-    // so a skeleton read back keeps it under its bone.
-    // The model's own node (the first) is the model, not a node of it.
     for node in scene.nodes.iter_mut().skip(1) {
         if node.mesh.is_some() || node.bone {
             continue;
@@ -1204,12 +1210,10 @@ fn model_files(
         };
         node.custom = vec![(ROLE.to_string(), Custom::Text(role.to_string()))];
     }
-    if let (Some(root), Some(supermodel)) = (scene.nodes.first_mut(), &model.supermodel) {
+    if let (Some(root), Some(supermodel)) = (scene.nodes.first_mut(), supermodel) {
         root.custom
-            .push((SUPERMODEL.to_string(), Custom::Text(supermodel.clone())));
+            .push((SUPERMODEL.to_string(), Custom::Text(supermodel.to_string())));
     }
-    files.insert(0, (model_file(&model.name), scene.fbx()));
-    Ok(files)
 }
 
 /// A model project as FBX, with its textures and maps as PNG files: each
@@ -1219,6 +1223,45 @@ fn model_files(
 /// hang under one node named after the project, and each hook is an empty
 /// object under it, at its point.
 pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, String> {
+    project_files_with(project, None)
+}
+
+/// A skeleton a model project's meshes are bound to (`crate::rig`), for
+/// `project_files_with`.
+#[derive(Debug, Clone, Default)]
+pub struct Rig {
+    /// The skeleton's nodes under the project's node: each with its name,
+    /// its parent (an index into this list, before it; none for a node
+    /// under the project's node), and its place and turn (x y z w) in its
+    /// parent's space at rest.
+    pub nodes: Vec<RigNode>,
+    /// The supermodel the skeleton's clips come from.
+    pub supermodel: Option<String>,
+    /// For each mesh of the project's source, in order: its vertices and
+    /// normals in the project's space, and the bones that move them, each
+    /// an index into `nodes` with its vertices and their weights.
+    pub meshes: Vec<RigMesh>,
+}
+
+/// A node of a `Rig`: its name, its parent, and its place and turn.
+pub type RigNode = (String, Option<usize>, [f32; 3], [f32; 4]);
+
+/// A mesh of a `Rig`: its vertices and normals, and its skin.
+#[derive(Debug, Clone, Default)]
+pub struct RigMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub skin: Vec<(usize, Vec<(u32, f32)>)>,
+}
+
+/// A model project as FBX, as `project_files` writes it. With a `rig`, the
+/// meshes stand where the rig places them, bound to its skeleton, which
+/// hangs under the project's node, and the project's own hooks are left
+/// out: the skeleton brings its own.
+pub fn project_files_with(
+    project: &ModelProject,
+    rig: Option<&Rig>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
     let source = project.source_path();
     let imported = crate::import(&source)?;
     let model = &imported.model;
@@ -1234,6 +1277,17 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
         custom: Vec::new(),
         bone: false,
     });
+    for (name, parent, translation, rotation) in rig.iter().flat_map(|rig| &rig.nodes) {
+        scene.nodes.push(Node {
+            name: name.clone(),
+            parent: Some(parent.map_or(0, |parent| parent + 1)),
+            translation: *translation,
+            rotation: *rotation,
+            mesh: None,
+            custom: Vec::new(),
+            bone: false,
+        });
+    }
     let maps = crate::map_images(&source)?;
     let mut material_of: BTreeMap<String, usize> = BTreeMap::new();
     for (number, mesh) in model.meshes.iter().enumerate() {
@@ -1282,6 +1336,7 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
             }
         };
         let world = model.nodes.get(mesh.node).map(|node| node.world);
+        let rigged = rig.and_then(|rig| rig.meshes.get(number));
         let built = Mesh {
             positions: (mesh.positions.iter())
                 .map(|point| {
@@ -1307,6 +1362,17 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
             material,
             skin: Vec::new(),
         };
+        let built = match rigged {
+            Some(rigged) => Mesh {
+                positions: rigged.positions.clone(),
+                normals: rigged.normals.clone(),
+                skin: (rigged.skin.iter())
+                    .map(|(bone, moved)| (bone + 1, moved.clone()))
+                    .collect(),
+                ..built
+            },
+            None => built,
+        };
         scene.nodes.push(Node {
             name: format!("{}_mesh{number}", project.name),
             parent: Some(0),
@@ -1316,6 +1382,11 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
             custom: mesh_custom(mesh),
             bone: false,
         });
+    }
+    if let Some(rig) = rig {
+        mark_skeleton(&mut scene, rig.supermodel.as_deref());
+        files.insert(0, (project_file(&project.name), scene.fbx()));
+        return Ok(files);
     }
     for (name, point) in &project.hooks {
         scene.nodes.push(Node {

@@ -33,7 +33,7 @@ use vfs::Game;
 use vfs::resolver::TextureQuality;
 
 use crate::model_list::{self, Listed};
-use model_edit::project::{Adjustment, ModelProject};
+use model_edit::project::{Adjustment, ExportSettings, ModelProject};
 
 /// How far the camera turns for each pixel the mouse is dragged, radians.
 const TURN_PER_PIXEL: f32 = 0.008;
@@ -478,6 +478,28 @@ impl Part {
     }
 }
 
+/// Where an export goes (`ModelView::export`).
+enum ExportTo {
+    /// A mod folder: the files in its `override/`.
+    Mod(String),
+    /// A level project, by name: the files in its folder.
+    Level(String),
+}
+
+/// The file a mod folder of an exported model holds beside `override/`.
+const MOD_README: &str = "kjk-model-readme.txt";
+
+/// What a mod folder's readme says.
+fn mod_readme(settings: &ExportSettings) -> String {
+    format!(
+        "A model made with kjk's level editor: {}.\n\n\
+         To install it, copy the override folder into the game's own folder,\n\
+         beside the game's override folder, and let it merge. Only kjk reads\n\
+         its PNG textures.\n",
+        settings.model
+    )
+}
+
 /// Where the Compare section takes its model from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompareFrom {
@@ -564,6 +586,13 @@ pub struct ModelView {
     /// as typed.
     scale_typed: f32,
     origin_typed: [f32; 3],
+    /// The Export section's settings as typed, saved in the project when
+    /// it exports; where it exports to: a level project when
+    /// `export_to_level`, else a mod folder.
+    export_typed: ExportSettings,
+    export_to_level: bool,
+    export_folder: String,
+    export_level: String,
     /// The hook's name and point typed in the Hooks part.
     hook_typed: String,
     hook_point_typed: [f32; 3],
@@ -611,6 +640,10 @@ pub fn open(
         origin_typed: [0.0; 3],
         project_typed: String::new(),
         hook_typed: "bullethook".to_string(),
+        export_typed: ExportSettings::default(),
+        export_to_level: false,
+        export_folder: String::new(),
+        export_level: String::new(),
         hook_point_typed: [0.0; 3],
         markers_stale: true,
         compare_from,
@@ -627,6 +660,7 @@ pub fn open(
     if let Some(at) = view.adjustable() {
         view.scale_typed = view.parts[at].adjust.scale;
     }
+    view.load_export();
     let scene = view.compose();
     view.shown = Facts::of(&scene);
     view.orbit = view.shown.framing();
@@ -790,7 +824,97 @@ impl ModelView {
         project.save()?;
         let folder = project.folder.display().to_string();
         part.project = Some(project);
+        self.load_export();
         Ok(format!("Model project {name} created in {folder}."))
+    }
+
+    /// The Export section's fields from the project's export settings, and
+    /// its mod folder `export` in the project's folder.
+    fn load_export(&mut self) {
+        let Some(project) = (self.adjustable()).and_then(|at| self.parts[at].project.as_ref())
+        else {
+            return;
+        };
+        self.export_typed = project.export.clone();
+        self.export_folder = project.folder.join("export").display().to_string();
+    }
+
+    /// The project of the model from a file, for the Export section.
+    fn project_mut(&mut self) -> Result<&mut ModelProject, String> {
+        let at = (self.adjustable()).ok_or("only a model from a file can be exported")?;
+        (self.parts[at].project.as_mut())
+            .ok_or_else(|| "Create a model project first: an export is made from one.".to_string())
+    }
+
+    /// The model from a file exported as the Export section's settings say:
+    /// into `<folder>/override/` of a mod folder, or into the folder of the
+    /// level project `level`, whose mod then brings the files. The settings
+    /// are saved in the project first. What to say when it is done.
+    fn export(&mut self, to: ExportTo) -> Result<String, String> {
+        let settings = self.export_typed.clone();
+        let project = self.project_mut()?;
+        project.export = settings.clone();
+        project.save()?;
+        let files = model_edit::export::files(project, &settings)?;
+        let folder = match &to {
+            ExportTo::Mod(folder) => {
+                let folder = std::path::PathBuf::from(folder);
+                std::fs::create_dir_all(&folder)
+                    .and_then(|()| std::fs::write(folder.join(MOD_README), mod_readme(&settings)))
+                    .map_err(|error| format!("{}: {error}", folder.display()))?;
+                folder.join("override")
+            }
+            ExportTo::Level(name) => {
+                let folder = level_edit::folder_of(name, |var| std::env::var(var).ok())?;
+                level_edit::Project::open(&folder)
+                    .map_err(|why| format!("No level project {name}: {why}"))?;
+                folder
+            }
+        };
+        let written = model_edit::export::write(&folder, &files)?;
+        Ok(format!(
+            "Exported {} files into {}.",
+            written.len(),
+            folder.display()
+        ))
+    }
+
+    /// The Export section's commands: `export name MODEL TEXTURE`, `export
+    /// size full|PIXELS`, `export shine on|off`, `export mod [FOLDER]` and
+    /// `export level PROJECT`. `None` when the words are none of these.
+    fn export_command(&mut self, words: &[&str]) -> Option<Result<Option<String>, String>> {
+        let done = match words {
+            ["export", "name", model, texture] => {
+                self.export_typed.model = model.to_string();
+                self.export_typed.texture = texture.to_string();
+                Ok(None)
+            }
+            ["export", "size", "full"] => {
+                self.export_typed.size = None;
+                Ok(None)
+            }
+            ["export", "size", pixels] => match pixels.parse::<u32>() {
+                Ok(pixels) if pixels > 0 => {
+                    self.export_typed.size = Some(pixels);
+                    Ok(None)
+                }
+                _ => Err(format!("{pixels} is not a size in pixels")),
+            },
+            ["export", "shine", on @ ("on" | "off")] => {
+                self.export_typed.shine = *on == "on";
+                Ok(None)
+            }
+            ["export", "mod", rest @ ..] => {
+                let folder = match rest {
+                    [] => self.export_folder.clone(),
+                    _ => rest.join(" "),
+                };
+                self.export(ExportTo::Mod(folder)).map(Some)
+            }
+            ["export", "level", name] => self.export(ExportTo::Level(name.to_string())).map(Some),
+            _ => return None,
+        };
+        Some(done)
     }
 
     /// The adjustment command of `words`: `scale FACTOR`, `scale length
@@ -874,6 +998,13 @@ impl ModelView {
             ["hook", name, x, y, z] => (|| Ok(Vec3::new(number(x)?, number(y)?, number(z)?)))()
                 .and_then(|point: Vec3| self.set_hook(name, Some(point))),
             ["unhook", name] => self.remove_hook(name),
+            ["export", ..] => {
+                return self.export_command(words).map(|done| {
+                    done.map(|said| {
+                        self.message = said;
+                    })
+                });
+            }
             ["project", "create", name] => self.create_project(name).map(|done| {
                 self.message = Some(done);
             }),
@@ -1665,6 +1796,128 @@ fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<Strin
         .weak(),
     );
     hooks_part(ui, view, asked);
+    export_part(ui, view, asked);
+}
+
+/// The Export section: the model's and the texture's names, the textures'
+/// size, KOTOR's shine, and where the files go. Shown once the model is a
+/// model project.
+fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
+    let has_project = (view.adjustable()).is_some_and(|at| view.parts[at].project.is_some());
+    if !has_project {
+        return;
+    }
+    ui.add_space(6.0);
+    ui.strong("Export");
+    egui::Grid::new("export names")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Model name");
+            ui.add(egui::TextEdit::singleline(&mut view.export_typed.model).desired_width(150.0));
+            ui.end_row();
+            ui.label("Texture name");
+            ui.add(egui::TextEdit::singleline(&mut view.export_typed.texture).desired_width(150.0));
+            ui.end_row();
+            ui.label("Texture size");
+            egui::ComboBox::from_id_salt("export size")
+                .selected_text(match view.export_typed.size {
+                    None => "As is".to_string(),
+                    Some(pixels) => format!("{pixels} px"),
+                })
+                .show_ui(ui, |ui| {
+                    for size in [None, Some(2048), Some(1024)] {
+                        let label =
+                            size.map_or_else(|| "As is".to_string(), |px| format!("{px} px"));
+                        ui.selectable_value(&mut view.export_typed.size, size, label);
+                    }
+                });
+            ui.end_row();
+        });
+    ui.checkbox(&mut view.export_typed.shine, "KOTOR shine")
+        .on_hover_text(
+            "Make the metallic map into the texture's alpha, with a TXI, so metal shines in the \
+             original look.",
+        );
+    let problems = [&view.export_typed.model, &view.export_typed.texture]
+        .map(|name| model_edit::export::resref_problem(name));
+    if let Some(problem) = problems.iter().flatten().next() {
+        ui.label(
+            egui::RichText::new(format!("Names: {problem}, at most 16."))
+                .small()
+                .color(ui.visuals().warn_fg_color),
+        );
+    }
+    let replaced = (view.catalog.models.iter())
+        .filter(|(game, _)| *game != Game::JediAcademy)
+        .any(|(_, models)| {
+            models
+                .iter()
+                .any(|model| model.name == view.export_typed.model)
+        });
+    if replaced {
+        ui.label(
+            egui::RichText::new(format!(
+                "The games have a model named {}. The export replaces it everywhere it is used.",
+                view.export_typed.model
+            ))
+            .small()
+            .color(ui.visuals().warn_fg_color),
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.radio_value(&mut view.export_to_level, false, "Mod folder");
+        ui.radio_value(&mut view.export_to_level, true, "Level project");
+    });
+    if view.export_to_level {
+        egui::ComboBox::from_id_salt("export level")
+            .selected_text(if view.export_level.is_empty() {
+                "Select level project"
+            } else {
+                view.export_level.as_str()
+            })
+            .show_ui(ui, |ui| {
+                for found in crate::picker::projects() {
+                    let label = format!("{}   {} {}", found.name, found.game, found.module);
+                    ui.selectable_value(&mut view.export_level, found.name.clone(), label);
+                }
+            });
+    } else {
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut view.export_folder).desired_width(200.0));
+            if ui.button("Browse").clicked()
+                && let Some(folder) = rfd::FileDialog::new()
+                    .set_title("Export into folder")
+                    .pick_folder()
+            {
+                view.export_folder = folder.display().to_string();
+            }
+        });
+    }
+    let ready = problems.iter().all(Option::is_none)
+        && (!view.export_to_level || !view.export_level.is_empty());
+    if ui
+        .add_enabled(ready, egui::Button::new("Export"))
+        .on_hover_text("Write the model, its textures and its maps.")
+        .clicked()
+    {
+        let ExportSettings {
+            model,
+            texture,
+            size,
+            shine,
+        } = view.export_typed.clone();
+        asked.push(format!("export name {model} {texture}"));
+        asked.push(format!(
+            "export size {}",
+            size.map_or_else(|| "full".to_string(), |px| px.to_string())
+        ));
+        asked.push(format!("export shine {}", if shine { "on" } else { "off" }));
+        if view.export_to_level {
+            asked.push(format!("export level {}", view.export_level));
+        } else {
+            asked.push(format!("export mod {}", view.export_folder));
+        }
+    }
 }
 
 /// The Hooks part of the Adjust section: each hook with its point as shown
@@ -1936,6 +2189,12 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "project": part.project.as_ref().map(|project| serde_json::json!({
                 "name": project.name,
                 "folder": project.folder,
+            })),
+            "export": part.project.as_ref().map(|project| serde_json::json!({
+                "model": project.export.model,
+                "texture": project.export.texture,
+                "size": project.export.size,
+                "shine": project.export.shine,
             })),
             "hooks": part.hooks.iter().map(|(name, point)| serde_json::json!({
                 "name": name,

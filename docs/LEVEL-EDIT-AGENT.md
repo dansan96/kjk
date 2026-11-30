@@ -415,7 +415,12 @@ bottom), `origin X Y Z` (the point now shown there becomes the origin)
 and `reset`. `hook NAME muzzle` sets a hook at the far end of the
 model's longest side, `hook NAME X Y Z` at a point as the model is
 shown, and `unhook NAME` removes one. For a gun, send `hook bullethook
-muzzle` after its grip is the origin. `project create NAME` keeps the model from a file as a model
+muzzle` after its grip is the origin. A model project is exported with
+`export name MODEL TEXTURE`, `export size full|PIXELS`, `export shine
+on|off`, then `export mod [FOLDER]` or `export level PROJECT`; the answer
+says how many files it wrote, and where (`docs/LEVEL-EDIT.md`, "Exporting
+a model"). A model's `export` in `live.json` gives the project's export
+settings. `project create NAME` keeps the model from a file as a model
 project (`docs/LEVEL-EDIT.md`, "Model projects"), and from then on each
 adjustment is saved in it at once. A model's `project` in `live.json`
 gives the project's `name` and `folder`, or is null. `compare project

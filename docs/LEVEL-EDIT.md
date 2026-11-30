@@ -241,6 +241,45 @@ project NAME` shows a project beside another model. In a script, `edit
 project create NAME` creates a project in the viewer, and `edit
 model-project NAME` opens one from the picker.
 
+### Exporting a model
+
+A model project is exported from the viewer's Export section, at the end
+of the Adjust section. The export writes a model that kjk loads. The
+original games cannot load it.
+
+- **Model name** is the model's resource name, such as `w_blstrrfl_001`.
+  **Texture name** is the color texture's. Each is 1 to 16 lowercase
+  letters, digits and underscores. A model with several textures names
+  the others with `_2`, `_3` and so on after the texture name.
+- If the model name is a model of KOTOR 1 or KOTOR 2, the section says so.
+  The export then replaces that model everywhere the game uses it. For
+  example, exported as `w_blstrrfl_001`, a rifle replaces K1's standard
+  blaster rifle on every character that carries one.
+- **Texture size** keeps the textures as they are, or makes their longest
+  side 2048 or 1024 pixels.
+- **KOTOR shine** makes metal shine in the original look, for players
+  without PBR. The material's metallic map becomes the color texture's
+  alpha, one minus it, and a TXI names the games' `cm_baremetal`
+  environment map. The shine needs a metallic map.
+- **Mod folder** writes the files into the folder's `override/` folder,
+  with a readme beside it. A player installs the mod by copying that
+  `override/` folder into the game's folder. The folder starts as
+  `export` in the project's folder, and Browse chooses another.
+- **Level project** writes the files into a level project's folder. The
+  level project then loads the model when it is played or edited, and its
+  own mod brings the files.
+
+The files are the model (`MODEL.mdl` and `MODEL.mdx`) with its hooks, the
+color texture as a PNG (`TEXTURE.png`), and the material's normal,
+roughness and metallic maps beside it (`TEXTURE_normal.png` and so on) for
+a renderer that draws them later. kjk reads the PNG textures; the
+original games do not ("PNG textures" in `docs/MODS.md`). The export's
+settings are kept in the project's `model.toml`, under `[export]`.
+
+In a script, `edit export name MODEL TEXTURE`, `edit export size
+full|PIXELS` and `edit export shine on|off` set the export, and `edit
+export mod [FOLDER]` or `edit export level PROJECT` writes it.
+
 `kjk-level-editor GAME MODULE` opens the module's entry area at once. `--project
 NAME` names the project. Without it, the project is named after the
 module. When the project does not exist yet, the editor creates it first: it

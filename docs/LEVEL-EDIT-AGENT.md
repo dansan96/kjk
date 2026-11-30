@@ -391,7 +391,10 @@ w), and the point of the file's model, in meters, that is its `origin`.
 The sizes and boxes are of the model as adjusted. `hooks` lists a model
 from a file's hooks, each with its `name` and its `point` as the model is
 shown.
-`layout` is `side` or `overlay`. `hold` is null, or says how a character
+`layout` is `side` or `overlay`. `grips` lists each compared game
+model's origin, with its `name` (`grip of` and the model's name for a
+KOTOR weapon, `origin of` for any other) and where it is shown (`at`, in
+meters). It is empty while a character holds the model. `hold` is null, or says how a character
 holds the first model: its `stance` (`ready`, `aimed` or `firing`), its
 `grip` (`rifle` or `pistol`), the `body` model, and where the right hand
 is (`hand`, in meters). `shown` is the box of everything shown.
@@ -414,8 +417,11 @@ A model from a file is fitted with `scale FACTOR`, `scale match` (its
 longest side as long as the other model's), `scale length METERS` (its
 longest side that long), `turn x|y|z DEGREES` (around the origin, any
 angle), `origin center`, `origin bottom` (the middle of its box's
-bottom), `origin X Y Z` (the point now shown there becomes the origin)
-and `reset`. `hook NAME muzzle` sets a hook at the far end of the
+bottom), `origin X Y Z` (the point now shown there becomes the origin),
+`origin move x|y|z METERS` (the origin moves that far along that axis,
+and the model the other way) and `reset`. A move of the origin alone
+that moves the model 10 cm or less keeps the camera's angles and
+distance. `hook NAME muzzle` sets a hook at the far end of the
 model's longest side, `hook NAME X Y Z` at a point as the model is
 shown, and `unhook NAME` removes one. For a gun, send `hook bullethook
 muzzle` after its grip is the origin. A model project is exported with

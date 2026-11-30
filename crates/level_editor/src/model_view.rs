@@ -71,6 +71,12 @@ const SUGGESTIONS: usize = 12;
 /// grip is named (`ModelView::guessed_grip`). K1's blaster pistol is about
 /// 0.25 m long and its blaster rifle about 0.7 m.
 const RIFLE_LENGTH: f32 = 0.45;
+/// The farthest a change of the origin alone may move the model, meters,
+/// for the camera to stay where it is (`ModelView::adjust`).
+const KEEP_CAMERA_BELOW: f32 = 0.1;
+/// The colors of a hook's marker and of a compared model's origin's.
+const HOOK_COLOR: [u8; 3] = [255, 140, 26];
+const GRIP_COLOR: [u8; 3] = [40, 210, 230];
 /// How far the camera is from the hand that holds the model, meters
 /// (`ModelView::framing`).
 const HELD_DISTANCE: f32 = 1.6;
@@ -806,6 +812,38 @@ impl ModelView {
         orbit
     }
 
+    /// The same as `recompose`, but the camera keeps its angles and its
+    /// distance. While a character holds the model, the camera follows the
+    /// hand that holds it. Otherwise it stays where it is.
+    fn recompose_in_place(&mut self) {
+        let orbit = self.orbit;
+        self.recompose();
+        let target = match &self.held {
+            Some(_) => self.orbit.target,
+            None => orbit.target,
+        };
+        self.orbit = Orbit { target, ..orbit };
+    }
+
+    /// Each compared model of a game, its origin where it is shown and the
+    /// word for it: `grip` for a KOTOR weapon, whose origin is its grip,
+    /// and `origin` for any other. None while a character holds the first
+    /// model, which hides the compared one.
+    fn compared_origins(&self) -> Vec<(String, Vec3)> {
+        if self.held.is_some() {
+            return Vec::new();
+        }
+        (self.parts.iter().enumerate().skip(1))
+            .filter(|(_, part)| matches!(part.from, From::Game(_)))
+            .map(|(at, part)| {
+                let weapon = matches!(part.from, From::Game(Game::Kotor1 | Game::Kotor2))
+                    && part.name.to_ascii_lowercase().starts_with("w_");
+                let word = if weapon { "grip" } else { "origin" };
+                (format!("{word} of {}", part.shown()), self.shift(at))
+            })
+            .collect()
+    }
+
     /// The model shown from a file, the one the Adjust section fits: the
     /// first of them, by its place in `parts`.
     fn adjustable(&self) -> Option<usize> {
@@ -826,7 +864,13 @@ impl ModelView {
             .map(|(_, part)| part);
         let adjust = change(&self.parts[at], other)?;
         let part = &mut self.parts[at];
+        let was = part.adjust;
         part.set_adjust(adjust);
+        // A small move of the origin keeps the camera where it is, so the
+        // nudges can be watched from one place.
+        let nudged = adjust.scale == was.scale
+            && adjust.turn == was.turn
+            && (adjust.origin - was.origin).length() * adjust.scale <= KEEP_CAMERA_BELOW;
         let saved = match &mut part.project {
             Some(project) => {
                 project.adjust = adjust.to_saved();
@@ -835,7 +879,11 @@ impl ModelView {
             None => Ok(()),
         };
         self.scale_typed = adjust.scale;
-        self.recompose();
+        if nudged {
+            self.recompose_in_place();
+        } else {
+            self.recompose();
+        }
         saved.map_err(|why| format!("Failed to save project: {why}"))
     }
 
@@ -1028,6 +1076,8 @@ impl ModelView {
                 let bottom = Vec3::new(middle.x, middle.y, part.facts.min.z);
                 Ok(part.adjust.with_origin_at(bottom))
             }),
+            ["origin", "move", axis, meters] => (|| Ok(axis_of(axis)? * number(meters)?))()
+                .and_then(|step: Vec3| self.adjust(|part, _| Ok(part.adjust.with_origin_at(step)))),
             ["origin", x, y, z] => (|| Ok(Vec3::new(number(x)?, number(y)?, number(z)?)))()
                 .and_then(|point: Vec3| {
                     self.adjust(|part, _| Ok(part.adjust.with_origin_at(point)))
@@ -1326,8 +1376,9 @@ struct HookMarker;
 
 /// Each hook of the model from a file marked by three short orange lines
 /// crossing at its point, along X, Y and Z, each `MARKER_SIZE` of the shown
-/// box's largest side long (at least 2 cm). The panel names each hook
-/// beside its marker (`hook_labels`).
+/// box's largest side long (at least 2 cm). A compared game model's origin
+/// is marked the same way in cyan (`compared_origins`). The panel names
+/// each marker beside it (`hook_labels`).
 fn hook_markers(
     mut view: ResMut<ModelView>,
     mut commands: Commands,
@@ -1341,31 +1392,36 @@ fn hook_markers(
     for marker in &old {
         commands.entity(marker).despawn();
     }
-    let hooks = view.shown_hooks();
-    if hooks.is_empty() {
-        return;
-    }
     let half = (view.shown.size().max_element() * MARKER_SIZE).max(0.02) / 2.0;
-    let mut points = Vec::new();
-    for (_, at) in &hooks {
-        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
-            points.push((*at - axis * half).to_array());
-            points.push((*at + axis * half).to_array());
+    for (marks, color, name) in [
+        (view.shown_hooks(), HOOK_COLOR, "model view hooks"),
+        (view.compared_origins(), GRIP_COLOR, "model view grips"),
+    ] {
+        if marks.is_empty() {
+            continue;
         }
+        let mut points = Vec::new();
+        for (_, at) in &marks {
+            for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+                points.push((*at - axis * half).to_array());
+                points.push((*at + axis * half).to_array());
+            }
+        }
+        let mesh = Mesh::new(PrimitiveTopology::LineList, default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, points);
+        let [r, g, b] = color;
+        commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(materials.add(StandardMaterial {
+                base_color: Color::srgb_u8(r, g, b),
+                unlit: true,
+                ..default()
+            })),
+            Transform::from_rotation(game_to_bevy()),
+            Name::new(name),
+            HookMarker,
+        ));
     }
-    let mesh = Mesh::new(PrimitiveTopology::LineList, default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, points);
-    commands.spawn((
-        Mesh3d(meshes.add(mesh)),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(1.0, 0.55, 0.1),
-            unlit: true,
-            ..default()
-        })),
-        Transform::from_rotation(game_to_bevy()),
-        Name::new("model view hooks"),
-        HookMarker,
-    ));
 }
 
 /// Each hook's name, beside its marker in the view. `view_rect` is the part
@@ -1386,14 +1442,16 @@ fn hook_labels(
             egui::Id::new("hook labels"),
         ))
         .with_clip_rect(view_rect);
-    for (name, at) in view.shown_hooks() {
+    let hooks = (view.shown_hooks().into_iter()).map(|(name, at)| (name, at, HOOK_COLOR));
+    let grips = (view.compared_origins().into_iter()).map(|(name, at)| (name, at, GRIP_COLOR));
+    for (name, at, [r, g, b]) in hooks.chain(grips) {
         if let Ok(spot) = camera.world_to_viewport(eye, game_to_bevy() * at) {
             painter.text(
                 egui::pos2(spot.x + 6.0, spot.y - 6.0),
                 egui::Align2::LEFT_BOTTOM,
                 name,
                 egui::FontId::proportional(13.0),
-                egui::Color32::from_rgb(255, 140, 26),
+                egui::Color32::from_rgb(r, g, b),
             );
         }
     }
@@ -1861,6 +1919,16 @@ fn node_place(model: &asset_odyssey::model::ModelIr, locals: &[(Vec3, Quat)], no
     place
 }
 
+/// The unit vector of axis `word` (`x`, `y` or `z`, either case).
+fn axis_of(word: &str) -> Result<Vec3, String> {
+    match word.to_ascii_lowercase().as_str() {
+        "x" => Ok(Vec3::X),
+        "y" => Ok(Vec3::Y),
+        "z" => Ok(Vec3::Z),
+        _ => Err(format!("{word} is not x, y or z")),
+    }
+}
+
 /// The word for a grip in the `hold` command and in `dump`.
 fn grip_word(grip: Grip) -> &'static str {
     match grip {
@@ -2052,6 +2120,29 @@ fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<Strin
         {
             let [x, y, z] = view.origin_typed;
             asked.push(format!("origin {x} {y} {z}"));
+        }
+    });
+    egui::Grid::new("nudges").num_columns(5).show(ui, |ui| {
+        for axis in ["x", "y", "z"] {
+            ui.label(format!("Move origin along {}", axis.to_ascii_uppercase()));
+            for (step, label) in [
+                (-0.01, "−1 cm"),
+                (-0.001, "−1 mm"),
+                (0.001, "+1 mm"),
+                (0.01, "+1 cm"),
+            ] {
+                if ui
+                    .small_button(label)
+                    .on_hover_text(format!(
+                        "Move the origin {label} along {}. The model moves the other way.",
+                        axis.to_ascii_uppercase()
+                    ))
+                    .clicked()
+                {
+                    asked.push(format!("origin move {axis} {step}"));
+                }
+            }
+            ui.end_row();
         }
     });
     if ui
@@ -2494,6 +2585,9 @@ fn facts(view: &ModelView) -> serde_json::Value {
     serde_json::json!({
             "models": view.parts.iter().enumerate().map(|(at, p)| part(at, p)).collect::<Vec<_>>(),
             "layout": view.layout.key(),
+            "grips": view.compared_origins().iter()
+                .map(|(name, at)| serde_json::json!({"name": name, "at": at.to_array()}))
+                .collect::<Vec<_>>(),
             "hold": view.hold.map(|(grip, stance)| serde_json::json!({
                 "grip": grip_word(grip),
                 "stance": stance_word(stance),

@@ -27,6 +27,8 @@ level_edit.workspace = true
 model_edit.workspace = true
 # The exported PNG textures read back (`model_export_files`).
 image.workspace = true
+# A model mod's file digests checked (`model_export_files`).
+blake3.workspace = true
 net = { workspace = true, features = ["probes"] }
 original_find.workspace = true
 ragdoll = { workspace = true, features = ["probes"] }

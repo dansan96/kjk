@@ -251,6 +251,7 @@ dependencies = [
  "asset_odyssey",
  "audio",
  "bink",
+ "blake3",
  "bumps",
  "collision",
  "collision_odyssey",

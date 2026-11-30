@@ -440,10 +440,16 @@ model's longest side, `hook NAME X Y Z` at a point as the model is
 shown, and `unhook NAME` removes one. For a gun, send `hook bullethook
 muzzle` after its grip is the origin. A model project is exported with
 `export name MODEL TEXTURE`, `export size full|PIXELS`, `export shine
-on|off`, then `export mod [FOLDER]` or `export level PROJECT`; the answer
-says how many files it wrote, and where (`docs/LEVEL-EDIT.md`, "Exporting
-a model"). A model's `export` in `live.json` gives the project's export
-settings. `project create NAME` keeps the model from a file as a model
+on|off` and `export also NAME...` (more names the model is exported
+under) set the export. `export also variants` fills in the games' models
+of the same name with other digits at its end, and says which. It needs
+the games' model lists, which take about 20 seconds to read after the
+viewer opens. `export also none` clears the names. Then `export mod
+[FOLDER]` or `export level PROJECT` starts the export on a thread of its
+own (`docs/LEVEL-EDIT.md`, "Exporting a model"). `exporting` in
+`live.json` is true until it ends. Then `message` says how many files it
+wrote, and where, or why it failed. A model's `export` in `live.json`
+gives the project's export settings, with `also`. `project create NAME` keeps the model from a file as a model
 project (`docs/LEVEL-EDIT.md`, "Model projects"), and from then on each
 adjustment is saved in it at once. A model's `project` in `live.json`
 gives the project's `name` and `folder`, or is null. `compare project

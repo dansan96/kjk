@@ -532,6 +532,98 @@ fn mod_readme(settings: &ExportSettings) -> String {
     )
 }
 
+/// The version a model's mod manifest gives.
+const MOD_VERSION: &str = "1";
+
+/// Writes `project` as `settings` say into `to`. What to say when it is
+/// done. Into a mod folder, the files go into its `override/`, with a
+/// readme beside it and kjk's list of the mod's files
+/// (`kjk-mod-<project>.toml`), so kjk's start-up check names the mod and
+/// sees a file another mod brings too. A file the last export listed that
+/// this one does not bring is removed, so a name taken out of the variants
+/// leaves no model behind. Into a level project, the files go into its
+/// folder.
+fn run_export(
+    project: &ModelProject,
+    settings: &ExportSettings,
+    to: &ExportTo,
+) -> Result<String, String> {
+    let files = model_edit::export::files(project, settings)?;
+    match to {
+        ExportTo::Mod(folder) => {
+            let folder = std::path::PathBuf::from(folder);
+            let into = folder.join("override");
+            std::fs::create_dir_all(&into)
+                .and_then(|()| std::fs::write(folder.join(MOD_README), mod_readme(settings)))
+                .map_err(|error| format!("{}: {error}", folder.display()))?;
+            let listed_at = into.join(level_edit::mods::manifest_file(&project.name));
+            let removed = remove_left(&into, &listed_at, &files)?;
+            let written = model_edit::export::write(&into, &files)?;
+            let listed: Vec<(String, &[u8])> = (files.iter())
+                .map(|(name, bytes)| (format!("override/{name}"), bytes.as_slice()))
+                .collect();
+            let manifest =
+                level_edit::mods::Manifest::of_files(&project.name, MOD_VERSION, &listed);
+            std::fs::write(&listed_at, manifest.text())
+                .map_err(|error| format!("{}: {error}", listed_at.display()))?;
+            let removed = match removed {
+                0 => String::new(),
+                1 => " It removed 1 file the last export brought.".to_string(),
+                count => format!(" It removed {count} files the last export brought."),
+            };
+            Ok(format!(
+                "Exported {} files and the mod's file list into {}.{removed}",
+                written.len(),
+                into.display()
+            ))
+        }
+        ExportTo::Level(name) => {
+            let folder = level_edit::folder_of(name, |var| std::env::var(var).ok())?;
+            level_edit::Project::open(&folder)
+                .map_err(|why| format!("No level project {name}: {why}"))?;
+            let written = model_edit::export::write(&folder, &files)?;
+            Ok(format!(
+                "Exported {} files into {}.",
+                written.len(),
+                folder.display()
+            ))
+        }
+    }
+}
+
+/// Removes from `into` (a mod's `override/`) each file that the manifest
+/// at `listed_at` lists and `files` does not hold. How many it removed.
+/// Only a file directly in `override/` is removed.
+fn remove_left(
+    into: &std::path::Path,
+    listed_at: &std::path::Path,
+    files: &[(String, Vec<u8>)],
+) -> Result<usize, String> {
+    let Ok(text) = std::fs::read_to_string(listed_at) else {
+        return Ok(0);
+    };
+    let last = level_edit::mods::Manifest::from_text(&text)
+        .map_err(|why| format!("{}: {why}", listed_at.display()))?;
+    let mut removed = 0;
+    for (path, _, _) in &last.files {
+        let Some(name) = path.strip_prefix("override/") else {
+            continue;
+        };
+        let kept = files
+            .iter()
+            .any(|(file, _)| file.eq_ignore_ascii_case(name));
+        if kept || name.contains(['/', '\\']) || name.contains("..") {
+            continue;
+        }
+        let file = into.join(name);
+        if file.is_file() {
+            std::fs::remove_file(&file).map_err(|error| format!("{}: {error}", file.display()))?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Where the Compare section takes its model from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompareFrom {
@@ -677,6 +769,11 @@ pub struct ModelView {
     gizmo_busy: bool,
     /// The adjustment before each change, the latest last (`undo`).
     undo: Vec<Adjust>,
+    /// The more names the Export section's field holds, as typed.
+    also_typed: String,
+    /// An export running on a thread of its own: what it will say when it
+    /// is done (`export_done`).
+    exporting: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Result<String, String>>>>,
 }
 
 /// The gizmo's tools, as the level editor's.
@@ -794,6 +891,8 @@ pub fn open(
         drag: None,
         gizmo_busy: false,
         undo: Vec::new(),
+        also_typed: String::new(),
+        exporting: None,
     };
     if let Some(at) = view.adjustable() {
         view.scale_typed = view.parts[at].adjust.scale;
@@ -1217,37 +1316,65 @@ impl ModelView {
             .ok_or_else(|| "Create a model project first: an export is made from one.".to_string())
     }
 
-    /// The model from a file exported as the Export section's settings say:
-    /// into `<folder>/override/` of a mod folder, or into the folder of the
-    /// level project `level`, whose mod then brings the files. The settings
-    /// are saved in the project first. What to say when it is done.
-    fn export(&mut self, to: ExportTo) -> Result<String, String> {
+    /// The project saved with the Export section's settings, and a copy of
+    /// both for an export.
+    fn saved_for_export(&mut self) -> Result<(ModelProject, ExportSettings), String> {
         let settings = self.export_typed.clone();
         let project = self.project_mut()?;
         project.export = settings.clone();
         project.save()?;
-        let files = model_edit::export::files(project, &settings)?;
-        let folder = match &to {
-            ExportTo::Mod(folder) => {
-                let folder = std::path::PathBuf::from(folder);
-                std::fs::create_dir_all(&folder)
-                    .and_then(|()| std::fs::write(folder.join(MOD_README), mod_readme(&settings)))
-                    .map_err(|error| format!("{}: {error}", folder.display()))?;
-                folder.join("override")
-            }
-            ExportTo::Level(name) => {
-                let folder = level_edit::folder_of(name, |var| std::env::var(var).ok())?;
-                level_edit::Project::open(&folder)
-                    .map_err(|why| format!("No level project {name}: {why}"))?;
-                folder
-            }
-        };
-        let written = model_edit::export::write(&folder, &files)?;
-        Ok(format!(
-            "Exported {} files into {}.",
-            written.len(),
-            folder.display()
-        ))
+        Ok((project.clone(), settings))
+    }
+
+    /// The model from a file exported as the Export section's settings say
+    /// (`run_export`), on a thread of its own so the window keeps drawing.
+    /// The settings are saved in the project first. What the export says
+    /// when it is done becomes the panel's message (`export_done`).
+    fn export_in_background(&mut self, to: ExportTo) -> Result<(), String> {
+        if self.exporting.is_some() {
+            return Err("An export is running already.".into());
+        }
+        let (project, settings) = self.saved_for_export()?;
+        let (send, done) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("model export".into())
+            .spawn(move || {
+                let _ = send.send(run_export(&project, &settings, &to));
+            })
+            .map_err(|error| format!("Failed to start the export: {error}"))?;
+        self.exporting = Some(std::sync::Mutex::new(done));
+        self.message = Some("Exporting…".to_string());
+        Ok(())
+    }
+
+    /// The model names of the games that are variants of the Export
+    /// section's model: the same name with other digits at its end, such as
+    /// `w_blstrrfl_002` to `w_blstrrfl_006` for `w_blstrrfl_001`. Both
+    /// KOTOR games' models count, as the Models tab lists them.
+    fn variants(&self) -> Result<Vec<String>, String> {
+        let model = self.export_typed.model.to_ascii_lowercase();
+        let stem = model.trim_end_matches(|c: char| c.is_ascii_digit());
+        if stem.len() == model.len() || stem.is_empty() {
+            return Err(format!(
+                "{model} does not end in digits, so it has no numbered variants"
+            ));
+        }
+        let mut found: Vec<String> = (self.catalog.models.iter())
+            .filter(|(game, _)| *game != Game::JediAcademy)
+            .flat_map(|(_, models)| models)
+            .map(|listed| listed.name.to_ascii_lowercase())
+            .filter(|name| {
+                name.strip_prefix(stem).is_some_and(|rest| {
+                    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+                }) && *name != model
+            })
+            .collect();
+        found.sort();
+        found.dedup();
+        if found.is_empty() && self.catalog.read.is_some() {
+            return Err("The games' models are still being read. Try again in a moment.".into());
+        }
+        Ok(found)
     }
 
     /// The Export section's commands: `export name MODEL TEXTURE`, `export
@@ -1275,14 +1402,45 @@ impl ModelView {
                 self.export_typed.shine = *on == "on";
                 Ok(None)
             }
+            ["export", "also", "none"] => {
+                self.export_typed.also.clear();
+                self.also_typed.clear();
+                Ok(None)
+            }
+            ["export", "also", "variants"] => self.variants().map(|found| {
+                let said = match found.len() {
+                    0 => "The games have no variants of this model.".to_string(),
+                    count => format!("Also exported as {count} variants: {}.", found.join(", ")),
+                };
+                self.also_typed = found.join(" ");
+                self.export_typed.also = found;
+                Some(said)
+            }),
+            ["export", "also", names @ ..] => {
+                let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+                match names.iter().find_map(|name| {
+                    model_edit::export::resref_problem(name)
+                        .map(|problem| format!("Invalid model name {name:?}: {problem}."))
+                }) {
+                    Some(problem) => Err(problem),
+                    None => {
+                        self.also_typed = names.join(" ");
+                        self.export_typed.also = names;
+                        Ok(None)
+                    }
+                }
+            }
             ["export", "mod", rest @ ..] => {
                 let folder = match rest {
                     [] => self.export_folder.clone(),
                     _ => rest.join(" "),
                 };
-                self.export(ExportTo::Mod(folder)).map(Some)
+                self.export_in_background(ExportTo::Mod(folder))
+                    .map(|()| Some("Exporting in the background.".to_string()))
             }
-            ["export", "level", name] => self.export(ExportTo::Level(name.to_string())).map(Some),
+            ["export", "level", name] => self
+                .export_in_background(ExportTo::Level(name.to_string()))
+                .map(|()| Some("Exporting in the background.".to_string())),
             _ => return None,
         };
         Some(done)
@@ -1666,7 +1824,7 @@ pub fn install(app: &mut App, mut view: ModelView, headless: bool) {
                 .chain(),
         )
         .add_systems(EguiPrimaryContextPass, window)
-        .add_systems(Update, (publish, link, back_to_picker))
+        .add_systems(Update, (publish, link, back_to_picker, export_done))
         .add_systems(Last, take_shot);
 }
 
@@ -2020,6 +2178,18 @@ fn drag_model(view: Res<ModelView>, mut roots: Query<(&Name, &mut Transform), Wi
         if (part.scene.models.iter()).any(|model| model.ir.name == name.as_str()) {
             *transform = placed;
         }
+    }
+}
+
+/// An export on its own thread ended: what it says becomes the panel's
+/// message.
+fn export_done(mut view: ResMut<ModelView>) {
+    let ended = (view.exporting.as_ref())
+        .and_then(|done| done.lock().ok()?.try_recv().ok())
+        .map(|result| result.unwrap_or_else(|why| format!("Failed to export: {why}")));
+    if let Some(said) = ended {
+        view.exporting = None;
+        view.message = Some(said);
     }
 }
 
@@ -2828,6 +2998,38 @@ fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
                 });
             ui.end_row();
         });
+    ui.horizontal(|ui| {
+        ui.label("Also as");
+        let typed = ui.add(
+            egui::TextEdit::singleline(&mut view.also_typed)
+                .hint_text("More model names")
+                .desired_width(150.0),
+        );
+        if typed.lost_focus() {
+            let names = view
+                .also_typed
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            asked.push(if names.is_empty() {
+                "export also none".to_string()
+            } else {
+                format!("export also {names}")
+            });
+        }
+        if ui
+            .button("Variants")
+            .on_hover_text(
+                "Fill in the games' other models of this name with other digits at its end, \
+                 such as w_blstrrfl_002 for w_blstrrfl_001.",
+            )
+            .clicked()
+        {
+            asked.push("export also variants".to_string());
+        }
+    })
+    .response
+    .on_hover_text("Each name gets a copy of the model, drawn with the same textures.");
     ui.checkbox(&mut view.export_typed.shine, "KOTOR shine")
         .on_hover_text(
             "Make the metallic map into the texture's alpha, with a TXI, so metal shines in the \
@@ -2889,9 +3091,15 @@ fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
         });
     }
     let ready = problems.iter().all(Option::is_none)
-        && (!view.export_to_level || !view.export_level.is_empty());
+        && (!view.export_to_level || !view.export_level.is_empty())
+        && view.exporting.is_none();
+    let label = if view.exporting.is_some() {
+        "Exporting…"
+    } else {
+        "Export"
+    };
     if ui
-        .add_enabled(ready, egui::Button::new("Export"))
+        .add_enabled(ready, egui::Button::new(label))
         .on_hover_text("Write the model, its textures and its maps.")
         .clicked()
     {
@@ -2900,7 +3108,13 @@ fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
             texture,
             size,
             shine,
+            also,
         } = view.export_typed.clone();
+        asked.push(if also.is_empty() {
+            "export also none".to_string()
+        } else {
+            format!("export also {}", also.join(" "))
+        });
         asked.push(format!("export name {model} {texture}"));
         asked.push(format!(
             "export size {}",
@@ -3202,6 +3416,7 @@ fn facts(view: &ModelView) -> serde_json::Value {
                 "texture": project.export.texture,
                 "size": project.export.size,
                 "shine": project.export.shine,
+                "also": project.export.also,
             })),
             "hooks": part.hooks.iter().map(|(name, point)| serde_json::json!({
                 "name": name,
@@ -3231,6 +3446,7 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "picking": view.picking.as_ref().map(Picked::words),
             "gizmo": { "tool": GizmoTool::word(view.gizmo_tool), "snap": view.snapping },
             "undo": view.undo.len(),
+            "exporting": view.exporting.is_some(),
             "grips": view.compared_origins().iter()
                 .map(|(name, at)| serde_json::json!({"name": name, "at": at.to_array()}))
                 .collect::<Vec<_>>(),

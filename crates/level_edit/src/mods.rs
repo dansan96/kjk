@@ -235,6 +235,33 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// The manifest of a mod of loose files alone, as the model viewer
+    /// exports one: `files`, each with its path from the game's folder
+    /// (`override/w_box.mdl`) and its bytes.
+    pub fn of_files(name: &str, version: &str, files: &[(String, &[u8])]) -> Manifest {
+        Manifest {
+            name: name.to_string(),
+            version: version.to_string(),
+            files: (files.iter())
+                .map(|(path, bytes)| {
+                    let hash = blake3::hash(bytes).to_hex().to_string();
+                    (path.to_ascii_lowercase(), bytes.len() as u64, hash)
+                })
+                .collect(),
+            ..Manifest::default()
+        }
+    }
+
+    /// The manifest as its file holds it.
+    pub fn text(&self) -> String {
+        self.write()
+    }
+
+    /// The manifest of a manifest file's text.
+    pub fn from_text(text: &str) -> Result<Manifest, String> {
+        Manifest::parse(text)
+    }
+
     fn write(&self) -> String {
         let list = |names: &[String]| {
             let quoted: Vec<String> = names.iter().map(|name| crate::quoted(name)).collect();

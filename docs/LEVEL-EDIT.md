@@ -316,6 +316,15 @@ original games cannot load it.
   The export then replaces that model everywhere the game uses it. For
   example, exported as `w_blstrrfl_001`, a rifle replaces K1's standard
   blaster rifle on every character that carries one.
+- **Also as** exports the same model under more names, typed with spaces
+  between them. Each name gets its own copy of the model, drawn with the
+  same textures. A game often has several variants of one weapon, and
+  each variant is a model of its own. **Variants** fills in the games'
+  models whose names differ from the model name only in their last
+  digits. For `w_blstrrfl_001`, it fills in `w_blstrrfl_002` to
+  `w_blstrrfl_006`, so the new rifle replaces every blaster rifle of K1.
+  The list of the games' models takes about 20 seconds to read after the
+  viewer opens.
 - **Texture size** keeps the textures as they are, or makes their longest
   side 2048 or 1024 pixels.
 - **KOTOR shine** makes metal shine in the original look, for players
@@ -325,7 +334,15 @@ original games cannot load it.
 - **Mod folder** writes the files into the folder's `override/` folder,
   with a readme beside it. A player installs the mod by copying that
   `override/` folder into the game's folder. The folder starts as
-  `export` in the project's folder, and Browse chooses another.
+  `export` in the project's folder, and Browse chooses another. The
+  export also writes `kjk-mod-<project>.toml` into `override/`: the mod's
+  name and every file it brings, with each file's size and digest, as a
+  level's mod lists its files ("Sharing a level", below). kjk reads it at
+  its start, names the mod, and says when two mods bring the same file or
+  a file of the mod is missing. When the folder holds an earlier export
+  of the project, each file that the earlier list names and the new
+  export does not bring is removed. A name taken out of Also as so
+  leaves no model behind.
 - **Level project** writes the files into a level project's folder. The
   level project then loads the model when it is played or edited, and its
   own mod brings the files.
@@ -337,9 +354,14 @@ a renderer that draws them later. kjk reads the PNG textures; the
 original games do not ("PNG textures" in `docs/MODS.md`). The export's
 settings are kept in the project's `model.toml`, under `[export]`.
 
+The export runs while the window goes on drawing. The Export button reads
+"Exporting…" until it is done, and the panel then says how many files it
+wrote, and where.
+
 In a script, `edit export name MODEL TEXTURE`, `edit export size
-full|PIXELS` and `edit export shine on|off` set the export, and `edit
-export mod [FOLDER]` or `edit export level PROJECT` writes it.
+full|PIXELS`, `edit export shine on|off`, `edit export also NAME...`,
+`edit export also variants` and `edit export also none` set the export,
+and `edit export mod [FOLDER]` or `edit export level PROJECT` writes it.
 
 `kjk-level-editor GAME MODULE` opens the module's entry area at once. `--project
 NAME` names the project. Without it, the project is named after the

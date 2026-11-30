@@ -95,6 +95,10 @@ pub struct ExportSettings {
     /// with a TXI that names an environment map, as the games make metal
     /// shine without PBR.
     pub shine: bool,
+    /// More names the model is exported under, such as the other variants
+    /// of a game's weapon (`w_blstrrfl_002`). Each is a copy of the model
+    /// under its own name, drawn with the same textures.
+    pub also: Vec<String>,
 }
 
 /// What is wrong with `name` as a hook's name, if anything is: 1 to 31
@@ -248,6 +252,15 @@ impl ModelProject {
                 .and_then(|size| u32::try_from(size).ok())
                 .filter(|size| *size > 0),
             shine: (setting("shine").and_then(toml_edit::Item::as_bool)).unwrap_or(false),
+            also: (setting("also").and_then(toml_edit::Item::as_array)).map_or_else(
+                Vec::new,
+                |names| {
+                    names
+                        .iter()
+                        .filter_map(|name| name.as_str().map(str::to_string))
+                        .collect()
+                },
+            ),
         };
         Ok(ModelProject {
             name: text_of("name")?,
@@ -290,6 +303,13 @@ impl ModelProject {
             export["size"] = toml_edit::value(i64::from(size));
         }
         export["shine"] = toml_edit::value(self.export.shine);
+        if !self.export.also.is_empty() {
+            let mut names = toml_edit::Array::new();
+            for name in &self.export.also {
+                names.push(name.as_str());
+            }
+            export["also"] = toml_edit::value(names);
+        }
         document["export"] = toml_edit::Item::Table(export);
         if !self.hooks.is_empty() {
             let mut hooks = toml_edit::ArrayOfTables::new();

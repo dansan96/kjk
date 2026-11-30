@@ -14235,6 +14235,14 @@ fn model_export_written() {
 /// has none, every other texel all. Without the shine there is no TXI and
 /// the color texture is opaque. At a size of 1, every texture is 1 pixel.
 /// A model name with a capital letter, or of 17 characters, is refused.
+///
+/// With `w_box_002` as a second name, the export also gives
+/// `w_box_002.mdl` and `w_box_002.mdx`, right after the first model's
+/// files. That model reads back named `w_box_002`, with its `bullethook`,
+/// drawn with `w_box_tex`. A name given twice is written once, and a second
+/// name with a capital letter is refused. The mod's list of these files
+/// (`level_edit::mods::Manifest::of_files`) reads back the same, each file
+/// with its path, its size and its BLAKE3 digest.
 #[test]
 fn model_export_files() {
     use model_edit::export;
@@ -14259,6 +14267,7 @@ fn model_export_files() {
         texture: "w_box_tex".to_string(),
         size: None,
         shine: true,
+        also: Vec::new(),
     };
     let files = export::files(&project, &settings).unwrap();
     let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
@@ -14332,5 +14341,59 @@ fn model_export_files() {
         );
         assert!(refused.is_err(), "{model}");
     }
+
+    // A variant: a second copy of the model under its own name, drawn
+    // with the same texture. A name given twice is written once.
+    let variants = export::files(
+        &project,
+        &ExportSettings {
+            also: vec!["w_box_002".to_string(), "w_box".to_string()],
+            ..settings.clone()
+        },
+    )
+    .unwrap();
+    let variant_names: Vec<&str> = variants.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        variant_names[..4],
+        ["w_box.mdl", "w_box.mdx", "w_box_002.mdl", "w_box_002.mdx"]
+    );
+    assert_eq!(variant_names.len(), names.len() + 2);
+    let variant = |name: &str| &variants.iter().find(|(found, _)| found == name).unwrap().1;
+    let second =
+        fmt_odyssey::mdl::Model::parse(variant("w_box_002.mdl"), variant("w_box_002.mdx")).unwrap();
+    let second = asset_odyssey::model::ModelIr::from_model(&second);
+    assert_eq!(second.name, "w_box_002");
+    assert!(second.node("bullethook").is_some());
+    assert!(
+        second
+            .meshes
+            .iter()
+            .all(|mesh| mesh.texture.as_deref() == Some("w_box_tex"))
+    );
+    let refused = export::files(
+        &project,
+        &ExportSettings {
+            also: vec!["W_box_002".to_string()],
+            ..settings.clone()
+        },
+    );
+    assert!(refused.is_err(), "a variant's name is checked too");
+
+    // The mod's list of its files, as a mod folder's export writes it, reads
+    // back with each file's path, size and digest.
+    let listed: Vec<(String, &[u8])> = (variants.iter())
+        .map(|(name, bytes)| (format!("override/{name}"), bytes.as_slice()))
+        .collect();
+    let manifest = level_edit::mods::Manifest::of_files("box", "1", &listed);
+    let read = level_edit::mods::Manifest::from_text(&manifest.text()).unwrap();
+    assert_eq!(read, manifest);
+    assert_eq!(read.files.len(), variants.len());
+    let (path, size, hash) = &read.files[2];
+    assert_eq!(path, "override/w_box_002.mdl");
+    assert_eq!(*size, variant("w_box_002.mdl").len() as u64);
+    assert_eq!(
+        *hash,
+        blake3::hash(variant("w_box_002.mdl")).to_hex().to_string()
+    );
     std::fs::remove_dir_all(&root).unwrap();
 }

@@ -180,7 +180,8 @@ fn png(image: &image::DynamicImage) -> Result<Vec<u8>, String> {
 /// Every file `project` exports as `settings` say, by its file name:
 ///
 /// - `MODEL.mdl` and `MODEL.mdx`: the model as the viewer shows it, with
-///   its hooks (`meshes`, `hooks`).
+///   its hooks (`meshes`, `hooks`). The same again for each name of
+///   `settings.also`, in its order, each file naming its own model.
 /// - `TEXTURE.png`: each color texture, at most `settings.size` pixels
 ///   along its longest side. A model of several textures names them
 ///   `TEXTURE`, `TEXTURE_2`, … in the order its meshes use them.
@@ -207,6 +208,11 @@ pub fn files(
             "Invalid texture name {:?}: {problem}.",
             settings.texture
         ));
+    }
+    for name in &settings.also {
+        if let Some(problem) = resref_problem(name) {
+            return Err(format!("Invalid model name {name:?}: {problem}."));
+        }
     }
     let source = project.source_path();
     let imported = crate::import(&source)?;
@@ -238,6 +244,17 @@ pub fn files(
         (format!("{}.mdl", settings.model), mdl),
         (format!("{}.mdx", settings.model), mdx),
     ];
+    let mut named = vec![settings.model.as_str()];
+    for name in &settings.also {
+        if named.contains(&name.as_str()) {
+            continue;
+        }
+        named.push(name);
+        let (mdl, mdx) = fmt_odyssey::mdl::written_with_hooks(name, &meshes, &hooks)
+            .map_err(|error| error.to_string())?;
+        out.push((format!("{name}.mdl"), mdl));
+        out.push((format!("{name}.mdx"), mdx));
+    }
 
     let maps = crate::map_images(&source)?;
     let decode = |bytes: &[u8]| image::load_from_memory(bytes).map_err(|error| error.to_string());

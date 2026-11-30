@@ -366,7 +366,8 @@ and a run without a window answers that it has nothing to picture.
 The picker takes `models` and `levels` (the list to show), `tab GAME`,
 `kind KIND` or `kind all`, `search TEXT`, `model NAME` (selects a model of
 the tab's game), `view` (opens the selected model in the viewer), and the
-level commands `open GAME MODULE [PROJECT]` and `new GAME BASE NAME`. It
+level commands `open GAME MODULE [PROJECT]` and `new GAME BASE NAME`.
+`import PATH` opens the FBX file at `PATH` in the viewer. It
 also takes `list [GAME]`, which writes `models.json`: every model of that
 game, or of the tab's game, with its `name`, `kind`, `level` and
 `from_mod`, and `done` saying whether the list is whole. Send `list` again
@@ -376,7 +377,12 @@ once `done` is true in `live.json`.
 model it is compared with, if any. Each has its `game`, `name` and
 `level`, where it stands (`at`, in meters), its `size` and its box (`min`
 and `max`, in meters, Z up), its `triangles`, `vertices` and `meshes`,
-its `textures`, and the textures the game's files lack (`missing`).
+its `textures`, and the textures the game's files lack (`missing`). A
+model from a file has `fbx` as its `game` and its path as its `name`, and
+`file` holds what the file says about itself: the program that made it
+(`creator`), its unit in meters (`unit_meters`), its up axis (`up`), and
+each material with every map it names and the texture it draws
+(`drawn`). `file` is null for a game's model.
 `layout` is `side` or `overlay`. `shown` is the box of everything shown.
 `orbit` is the camera: the point it turns around (`target`), its angle
 around that point from the X axis (`yaw`) and its height angle (`pitch`),
@@ -385,7 +391,8 @@ of each game that the Compare field can suggest. `message` is the
 viewer's last message.
 
 The viewer takes `compare GAME MODEL [LEVEL]` (shows a second model, in
-the place of one compared before), `uncompare`, `layout side` or `layout
+the place of one compared before; `compare fbx PATH` for a file),
+`uncompare`, `layout side` or `layout
 overlay`, `frame` (the camera frames everything shown), `orbit YAW PITCH
 [DISTANCE]`, `picker` (closes the viewer and opens the picker) and `close`
 (closes the viewer). A model that fails to load answers why and leaves

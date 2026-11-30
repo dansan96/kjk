@@ -102,6 +102,19 @@ path, such as `models/weapons2/blaster_r/blaster_w.glm`. A KOTOR model
 that only one level's own files hold also needs `--level MODULE`. The
 picker passes it for such a model.
 
+`kjk-level-editor --models fbx PATH` shows a model made in another
+program, from an FBX file. The Models tab's Import FBX button chooses the
+file in the system's dialog and opens it the same way (`edit import PATH`
+in a script). The model is converted into the KOTOR games' space: meters,
+with Z up. Each part's own place, turn and scale in the file is applied
+to its mesh, and every face is split into triangles. The base color
+texture of each material is read from inside the FBX file, or from the
+file it names, where the FBX file says or beside it. kjk draws the games'
+look, so a model's normal, roughness and metallic maps are not drawn. The
+panel lists them with the material that names them, with which program
+made the file and the file's own unit and up axis. A file from Blender,
+in centimeters and Y up, comes in at its true size.
+
 The model is drawn as `kjk view` draws a lone model. It stands above a grid
 on the ground (Z = 0) with a line every meter, and a line every 10
 centimeters when the model is smaller than 3 meters. Red, green and blue
@@ -129,7 +142,9 @@ takes its name. As a name is typed, the section suggests up to 12 models
 of that game whose names hold what is typed. A click on a suggestion, or
 Add, shows the model. The suggestions come from each game's shared data
 and Jedi Academy's archives, read on a separate thread as the viewer
-opens, so a model that only one level holds is not suggested.
+opens, so a model that only one level holds is not suggested. With File
+picked in place of a game, the section takes the path of an FBX file, and
+Browse chooses one in the system's dialog.
 
 The second model stands beside the first along the X axis (Side by side),
 or at the same origin over it (Overlay). The table then has a column for
@@ -138,9 +153,10 @@ and counts over the first's. A Ratio of ×0.37 under Depth means the
 second model is 37% as deep as the first. Remove stops showing the second
 model. A model that fails to load leaves what is shown as it was, and the
 panel says why. When both models name a texture of the same name but
-come from different games, each is drawn with its own game's texture.
+come from different games or files, each is drawn with its own texture.
 
-In a script, `edit compare GAME MODEL [LEVEL]` shows a second model,
+In a script, `edit compare GAME MODEL [LEVEL]` shows a second model
+(`edit compare fbx PATH` for a file),
 `edit uncompare` takes it away, and `edit layout side` or `edit layout
 overlay` stands it beside the first or over it. `dump` lists both models,
 each with where it stands, and how many models each game's suggestions

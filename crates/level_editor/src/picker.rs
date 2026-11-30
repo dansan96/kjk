@@ -79,6 +79,8 @@ struct Picker {
     model: Option<(Game, String)>,
     /// Whether to open the selected model in the viewer this frame.
     view_model: bool,
+    /// An FBX file chosen to open in the viewer this frame.
+    importing: Option<String>,
     /// The module picked: its game and resref.
     picked: Option<(Game, String)>,
     project: String,
@@ -151,6 +153,7 @@ pub fn install(app: &mut App, headless: bool) {
         kind: None,
         model: None,
         view_model: false,
+        importing: None,
         link: crate::agent::WindowLink::from_env(headless),
         picked: None,
         project: String::new(),
@@ -405,7 +408,8 @@ fn say(picker: &mut Picker, answer: Result<Option<String>, String>) {
 
 /// `edit open GAME MODULE [PROJECT]`, `edit search TEXT`, `edit tab GAME`,
 /// `edit models`, `edit levels`, `edit kind KIND`, `edit model NAME` (in
-/// the tab's game) and `edit view` (the selected model), for checks.
+/// the tab's game), `edit view` (the selected model) and `edit import PATH`
+/// (an FBX file), for checks.
 fn commands(
     mut picker: ResMut<Picker>,
     mut requests: ResMut<console::EditRequests>,
@@ -469,6 +473,7 @@ fn command(
             Ok(None)
         }
         ["view"] => view_model(picker, exit),
+        ["import", rest @ ..] if !rest.is_empty() => import_model(picker, exit, &rest.join(" ")),
         // Every model of a game, or of the tab's game, as the Models tab
         // lists them.
         ["list", rest @ ..] => {
@@ -784,6 +789,10 @@ fn window(
         let answer = view_model(picker, &mut exit);
         say(picker, answer);
     }
+    if let Some(path) = picker.importing.take() {
+        let answer = import_model(picker, &mut exit, &path);
+        say(picker, answer);
+    }
     if let Some((game, base, name)) = making {
         let answer = open(picker, &mut exit, (game, &name, &name), Some(&base));
         say(picker, answer);
@@ -891,10 +900,36 @@ fn view_model(
     start(picker, exit, args, "viewer")
 }
 
-/// The Models tab's bottom bar: the model selected, where it is from, and
-/// Open.
+/// The viewer started on the FBX file at `path` (`model_view`), and the
+/// picker closed. A headless picker (a check) names what it would start.
+fn import_model(
+    picker: &Picker,
+    exit: &mut MessageWriter<AppExit>,
+    path: &str,
+) -> Result<Option<String>, String> {
+    if !std::path::Path::new(path).is_file() {
+        return Err(format!("No file at {path}."));
+    }
+    let args = ["--models", "--", "fbx", path].map(str::to_string).to_vec();
+    start(picker, exit, args, "viewer")
+}
+
+/// The Models tab's bottom bar: Import FBX, the model selected, where it is
+/// from, and Open.
 fn model_bar(ui: &mut egui::Ui, picker: &mut Picker) {
     ui.horizontal(|ui| {
+        if ui
+            .button("Import FBX")
+            .on_hover_text("Open an FBX model made in another program in the model viewer.")
+            .clicked()
+        {
+            picker.importing = rfd::FileDialog::new()
+                .set_title("Import model")
+                .add_filter("FBX model", &["fbx"])
+                .pick_file()
+                .map(|path| path.display().to_string());
+        }
+        ui.separator();
         let found = selected_model(picker);
         let open = ui
             .add_enabled(found.is_some(), egui::Button::new("Open"))

@@ -1,7 +1,8 @@
 //! The model viewer (`kjk-level-editor --models GAME MODEL`): one model of
-//! KOTOR 1, KOTOR 2 or Jedi Academy, drawn above a grid in meters, with its
-//! size, its triangles and its textures in a panel beside it. The picker's
-//! Models tab starts it (`picker`).
+//! KOTOR 1, KOTOR 2 or Jedi Academy, or a model made in another program
+//! (`--models fbx PATH`, read by `model_edit::import`), drawn above a grid
+//! in meters, with its size, its triangles and its textures in a panel
+//! beside it. The picker's Models tab starts it (`picker`).
 //!
 //! A second model, of any of the three games, can be shown with it to
 //! compare them: beside the first along X, or over it at the same origin.
@@ -53,6 +54,8 @@ const STEEPEST: f32 = 1.55;
 /// width, and at least this many meters.
 const SIDE_GAP: f32 = 0.5;
 const MIN_SIDE_GAP: f32 = 0.1;
+/// How many characters of a model's name the panel shows.
+const NAME_SHOWN: usize = 28;
 /// How many installed models the Compare field suggests at most.
 const SUGGESTIONS: usize = 12;
 /// Below this size, meters, the grid also has a line every 10 centimeters.
@@ -165,9 +168,25 @@ impl Layout {
     }
 }
 
+/// What `--models` and `edit compare` take in place of a game, for a model
+/// read from a file of another program.
+const FILE_KEY: &str = "fbx";
+
+/// Where a model the viewer shows comes from.
+enum From {
+    Game(Game),
+    /// A file of another program, with what the file says about itself and
+    /// every map its materials name.
+    File {
+        source: model_edit::Source,
+        materials: Vec<model_edit::MaterialFacts>,
+    },
+}
+
 /// One model the viewer shows, as read, at its own origin.
 struct Part {
-    game: Game,
+    from: From,
+    /// A game model's name, or the file's path.
     name: String,
     /// For a KOTOR model that only a level's own archives hold: that level.
     level: Option<String>,
@@ -204,7 +223,7 @@ impl Part {
             }
         };
         Ok(Part {
-            game,
+            from: From::Game(game),
             name: name.to_string(),
             level: level.map(str::to_string),
             facts: Facts::of(&scene),
@@ -212,11 +231,80 @@ impl Part {
         })
     }
 
-    /// The name the panel gives the model: a Jedi Academy model's file
-    /// name without its folders.
-    fn short(&self) -> &str {
-        self.name.rsplit('/').next().unwrap_or(&self.name)
+    /// The model in the file at `path`, made in another program.
+    fn import(path: &str) -> Result<Part, String> {
+        let imported = model_edit::import(std::path::Path::new(path))?;
+        let scene = LoadedScene {
+            name: path.to_string(),
+            models: vec![Placed::at(imported.model, [0.0; 3])],
+            textures: imported.textures,
+            missing: imported.missing,
+            ..LoadedScene::default()
+        };
+        Ok(Part {
+            from: From::File {
+                source: imported.source,
+                materials: imported.materials,
+            },
+            name: path.to_string(),
+            level: None,
+            facts: Facts::of(&scene),
+            scene,
+        })
     }
+
+    /// A model named as `--models` and `edit compare` name it: `fbx` and a
+    /// file's path, or a game and a model of it.
+    fn open(key: &str, name: &str, level: Option<&str>) -> Result<Part, String> {
+        if key.eq_ignore_ascii_case(FILE_KEY) {
+            return Part::import(name);
+        }
+        let game = Game::from_key(&key.to_ascii_lowercase())
+            .ok_or(format!("{key} is not k1, tsl, ja or {FILE_KEY}"))?;
+        Part::read(game, name, level)
+    }
+
+    /// The name the panel gives the model: a Jedi Academy model's or a
+    /// file's name without its folders.
+    fn short(&self) -> &str {
+        self.name.rsplit(['/', '\\']).next().unwrap_or(&self.name)
+    }
+
+    /// `short`, cut to `NAME_SHOWN` characters with an ellipsis, so a long
+    /// file name does not widen the panel. The whole name shows on hover.
+    fn shown(&self) -> String {
+        let short = self.short();
+        if short.chars().count() <= NAME_SHOWN {
+            short.to_string()
+        } else {
+            let kept: String = short.chars().take(NAME_SHOWN - 1).collect();
+            format!("{kept}…")
+        }
+    }
+
+    /// The word for where the model is from, in `live.json` and `dump`.
+    fn key(&self) -> &'static str {
+        match &self.from {
+            From::Game(game) => game.key(),
+            From::File { .. } => FILE_KEY,
+        }
+    }
+
+    /// Where the model is from, as the panel says it.
+    fn origin_label(&self) -> String {
+        match (&self.from, &self.level) {
+            (From::Game(game), Some(level)) => format!("{}, level {level}", game_label(*game)),
+            (From::Game(game), None) => game_label(*game).to_string(),
+            (From::File { .. }, _) => "File".to_string(),
+        }
+    }
+}
+
+/// Where the Compare section takes its model from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompareFrom {
+    Game(Game),
+    File,
 }
 
 /// What the catalog's thread sends: one game's models.
@@ -294,8 +382,8 @@ pub struct ModelView {
     /// models or of layout, and the grid to build again for it.
     pending: Option<LoadedScene>,
     grid_stale: bool,
-    /// The Compare field: the game and the name typed.
-    compare_game: Game,
+    /// The Compare field: where from, and the name or the path typed.
+    compare_from: CompareFrom,
     compare_name: String,
     message: Option<String>,
     catalog: Catalog,
@@ -318,9 +406,11 @@ pub fn open(
     name: &str,
     level: Option<&str>,
 ) -> Result<(ModelView, LoadedScene), String> {
-    let game =
-        Game::from_key(&game.to_ascii_lowercase()).ok_or(format!("{game} is not k1, tsl or ja"))?;
-    let part = Part::read(game, name, level)?;
+    let part = Part::open(game, name, level)?;
+    let compare_from = match part.from {
+        From::Game(game) => CompareFrom::Game(game),
+        From::File { .. } => CompareFrom::Game(Game::Kotor1),
+    };
     let mut view = ModelView {
         parts: vec![part],
         layout: Layout::SideBySide,
@@ -328,7 +418,7 @@ pub fn open(
         orbit: Facts::default().framing(),
         pending: None,
         grid_stale: true,
-        compare_game: game,
+        compare_from,
         compare_name: String::new(),
         message: None,
         catalog: Catalog::default(),
@@ -361,8 +451,8 @@ impl ModelView {
     }
 
     /// One scene of every model shown, each where `shift` stands it. A
-    /// texture of the second model whose name another game's model already
-    /// uses is renamed, with its game before it, so KOTOR 1's and KOTOR 2's
+    /// texture of the second model whose name the first model uses too, from
+    /// another game or another file, is renamed, so KOTOR 1's and KOTOR 2's
     /// textures of one name both show.
     fn compose(&self) -> LoadedScene {
         let names: Vec<&str> = self.parts.iter().map(|part| part.name.as_str()).collect();
@@ -370,21 +460,22 @@ impl ModelView {
             name: names.join(" + "),
             ..LoadedScene::default()
         };
-        let mut owners: BTreeMap<String, Game> = BTreeMap::new();
+        let mut owners: BTreeMap<String, String> = BTreeMap::new();
         for (at, part) in self.parts.iter().enumerate() {
             let shift = self.shift(at);
             let first_model = scene.models.len();
             let mut renamed: BTreeMap<String, String> = BTreeMap::new();
             for (name, texture) in &part.scene.textures {
+                let owner = format!("{}:{}", part.key(), part.name);
                 let key = match owners.get(name) {
-                    Some(owner) if *owner != part.game => {
-                        let key = format!("{}:{name}", part.game.key());
+                    Some(other) if *other != owner => {
+                        let key = format!("{}{at}:{name}", part.key());
                         renamed.insert(name.clone(), key.clone());
                         key
                     }
                     _ => name.clone(),
                 };
-                owners.entry(key.clone()).or_insert(part.game);
+                owners.entry(key.clone()).or_insert(owner);
                 scene.textures.entry(key).or_insert_with(|| texture.clone());
             }
             let rename = |name: &mut Option<String>| {
@@ -416,8 +507,8 @@ impl ModelView {
     /// Reads `name` of `game` and shows it beside the first model, in the
     /// place of any model compared before. A model that does not read
     /// leaves what is shown as it was, and the panel says why.
-    fn compare(&mut self, game: Game, name: &str, level: Option<&str>) -> Result<(), String> {
-        match Part::read(game, name, level) {
+    fn compare(&mut self, key: &str, name: &str, level: Option<&str>) -> Result<(), String> {
+        match Part::open(key, name, level) {
             Ok(part) => {
                 self.parts.truncate(1);
                 self.parts.push(part);
@@ -662,10 +753,7 @@ fn command(
     };
     match words {
         ["frame"] => view.orbit = view.shown.framing(),
-        ["compare", game, name, rest @ ..] => {
-            let game = Game::from_key(game).ok_or(format!("{game} is not k1, tsl or ja"))?;
-            view.compare(game, name, rest.first().copied())?;
-        }
+        ["compare", key, name, rest @ ..] => view.compare(key, name, rest.first().copied())?,
         ["uncompare"] => view.stop_comparing(),
         ["layout", "side"] => view.set_layout(Layout::SideBySide),
         ["layout", "overlay"] => view.set_layout(Layout::Overlay),
@@ -783,8 +871,9 @@ fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
             .layer_id(egui::LayerId::background())
             .max_rect(ctx.viewport_rect()),
     );
-    // A model to compare with, picked this frame: its game and name.
-    let mut picked: Option<(Game, String)> = None;
+    // A model to compare with, picked this frame: where from (a game's key
+    // or `FILE_KEY`), and its name or path.
+    let mut picked: Option<(&'static str, String)> = None;
     let mut remove = false;
     let mut layout = view.layout;
     egui::Panel::right("model")
@@ -799,36 +888,58 @@ fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
                 ui.strong("Compare");
                 ui.horizontal(|ui| {
                     for game in [Game::Kotor1, Game::Kotor2, Game::JediAcademy] {
-                        ui.selectable_value(&mut view.compare_game, game, game_label(game));
+                        ui.selectable_value(
+                            &mut view.compare_from,
+                            CompareFrom::Game(game),
+                            game_label(game),
+                        );
                     }
+                    ui.selectable_value(&mut view.compare_from, CompareFrom::File, "File");
                 });
+                let key = match view.compare_from {
+                    CompareFrom::Game(game) => game.key(),
+                    CompareFrom::File => FILE_KEY,
+                };
                 ui.horizontal(|ui| {
+                    let hint = match view.compare_from {
+                        CompareFrom::Game(_) => "Model name",
+                        CompareFrom::File => "Path of an FBX file",
+                    };
                     ui.add(
                         egui::TextEdit::singleline(&mut view.compare_name)
-                            .hint_text("Model name")
+                            .hint_text(hint)
                             .desired_width(220.0),
                     );
+                    if view.compare_from == CompareFrom::File
+                        && ui
+                            .button("Browse")
+                            .on_hover_text("Choose an FBX file.")
+                            .clicked()
+                        && let Some(path) = choose_fbx()
+                    {
+                        picked = Some((key, path));
+                    }
                     let ready = !view.compare_name.trim().is_empty();
                     if ui
                         .add_enabled(ready, egui::Button::new("Add"))
                         .on_hover_text("Show this model beside the first one.")
                         .clicked()
                     {
-                        picked = Some((view.compare_game, view.compare_name.trim().to_string()));
+                        picked = Some((key, view.compare_name.trim().to_string()));
                     }
                 });
                 // The installed models whose names hold what was typed.
                 let typed = view.compare_name.trim().to_ascii_lowercase();
-                if !typed.is_empty() {
-                    let matches = view
-                        .catalog
-                        .matching(view.compare_game, &typed, SUGGESTIONS);
+                if let CompareFrom::Game(game) = view.compare_from
+                    && !typed.is_empty()
+                {
+                    let matches = view.catalog.matching(game, &typed, SUGGESTIONS);
                     let exact = matches.iter().any(|model| model.name == typed);
                     if !exact {
                         for model in matches {
                             let label = format!("{}   {}", model.name, model.kind.single());
                             if ui.small_button(label).clicked() {
-                                picked = Some((view.compare_game, model.name.clone()));
+                                picked = Some((key, model.name.clone()));
                             }
                         }
                     }
@@ -901,10 +1012,10 @@ fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
         });
     view.pointer_on_panel = ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui();
     view.keys_on_panel = ctx.egui_wants_keyboard_input();
-    if let Some((game, name)) = picked {
+    if let Some((key, name)) = picked {
         view.compare_name = name.clone();
         // A model that does not read is said in the panel (`compare`).
-        let _ = view.compare(game, &name, None);
+        let _ = view.compare(key, &name, None);
     }
     if remove {
         view.stop_comparing();
@@ -916,16 +1027,14 @@ fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
 /// second's against the first's.
 fn facts_table(ui: &mut egui::Ui, view: &ModelView) {
     for (at, part) in view.parts.iter().enumerate() {
-        let from = match &part.level {
-            Some(level) => format!("{}, level {level}", game_label(part.game)),
-            None => game_label(part.game).to_string(),
-        };
+        let from = part.origin_label();
         let place = match (at, view.layout) {
             (0, _) => "At the origin",
             (_, Layout::SideBySide) => "Beside the first, along X",
             (_, Layout::Overlay) => "At the origin, over the first",
         };
-        ui.label(egui::RichText::new(&part.name).strong());
+        ui.label(egui::RichText::new(part.shown()).strong())
+            .on_hover_text(&part.name);
         ui.label(egui::RichText::new(format!("{from}. {place}.")).weak());
     }
     let first = &view.parts[0].facts;
@@ -957,7 +1066,7 @@ fn facts_table(ui: &mut egui::Ui, view: &ModelView) {
             if second.is_some() {
                 ui.label("");
                 for part in &view.parts {
-                    ui.strong(part.short());
+                    ui.strong(part.shown()).on_hover_text(&part.name);
                 }
                 ui.strong("Ratio")
                     .on_hover_text("The second model's size over the first's.");
@@ -977,11 +1086,16 @@ fn facts_table(ui: &mut egui::Ui, view: &ModelView) {
         });
 }
 
-/// Each model's textures, a missing one marked.
+/// Each model's textures, a missing one marked. A file's model shows what
+/// the file says about itself and every map of its materials instead.
 fn textures(ui: &mut egui::Ui, view: &ModelView) {
     for part in &view.parts {
+        if let From::File { source, materials } = &part.from {
+            file_facts(ui, part, source, materials, view.parts.len() == 1);
+            continue;
+        }
         let facts = &part.facts;
-        let title = format!("Textures of {} ({})", part.short(), facts.textures.len());
+        let title = format!("Textures of {} ({})", part.shown(), facts.textures.len());
         egui::CollapsingHeader::new(title)
             .id_salt(&part.name)
             .default_open(view.parts.len() == 1)
@@ -1000,6 +1114,81 @@ fn textures(ui: &mut egui::Ui, view: &ModelView) {
     }
 }
 
+/// What a file says about itself, and each of its materials with every map
+/// it names. Only the base color is drawn: kjk draws the games' look,
+/// which has no normal, roughness or metallic maps.
+fn file_facts(
+    ui: &mut egui::Ui,
+    part: &Part,
+    source: &model_edit::Source,
+    materials: &[model_edit::MaterialFacts],
+    open: bool,
+) {
+    let title = format!("File {}", part.shown());
+    egui::CollapsingHeader::new(title)
+        .id_salt(&part.name)
+        .default_open(open)
+        .show(ui, |ui| {
+            egui::Grid::new(("file facts", &part.name))
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("Made in");
+                    ui.label(&source.creator);
+                    ui.end_row();
+                    ui.label("Unit");
+                    ui.label(unit_label(source.unit_meters));
+                    ui.end_row();
+                    ui.label("Up axis");
+                    ui.label(source.up);
+                    ui.end_row();
+                });
+            ui.label(
+                egui::RichText::new("Shown in meters with Z up, as the KOTOR games are.").weak(),
+            );
+            for material in materials {
+                ui.label(format!("Material {}", material.name));
+                for (property, file) in &material.maps {
+                    let file_stem = file
+                        .rsplit_once('.')
+                        .map_or(file.as_str(), |(stem, _)| stem);
+                    let drawn = (material.drawn.as_deref())
+                        .and_then(|key| key.strip_prefix(model_edit::TEXTURE_PREFIX))
+                        .is_some_and(|stem| file_stem.eq_ignore_ascii_case(stem));
+                    let state = if drawn { "drawn" } else { "not drawn" };
+                    ui.label(format!("    {property}: {file} ({state})"));
+                }
+            }
+            for missing in &part.facts.missing {
+                ui.colored_label(ui.visuals().warn_fg_color, format!("Missing: {missing}"));
+            }
+        });
+}
+
+/// A file's unit in words: centimeters, meters, inches, or the number.
+fn unit_label(meters: f64) -> String {
+    let near = |value: f64| (meters - value).abs() < 1e-9;
+    if near(0.01) {
+        "1 cm".to_string()
+    } else if near(1.0) {
+        "1 m".to_string()
+    } else if near(0.0254) {
+        "1 inch".to_string()
+    } else if near(0.001) {
+        "1 mm".to_string()
+    } else {
+        format!("{meters} m")
+    }
+}
+
+/// An FBX file chosen in the system's dialog.
+fn choose_fbx() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("Import model")
+        .add_filter("FBX model", &["fbx"])
+        .pick_file()
+        .map(|path| path.display().to_string())
+}
+
 /// The viewer's facts for `dump`.
 fn publish(view: Res<ModelView>, mut dump: ResMut<console::DumpFacts>) {
     if dump.wanted() {
@@ -1012,10 +1201,26 @@ fn publish(view: Res<ModelView>, mut dump: ResMut<console::DumpFacts>) {
 fn facts(view: &ModelView) -> serde_json::Value {
     let part = |at: usize, part: &Part| {
         let model = &part.facts;
+        let file = match &part.from {
+            From::Game(_) => serde_json::Value::Null,
+            From::File { source, materials } => serde_json::json!({
+                "creator": source.creator,
+                "unit_meters": source.unit_meters,
+                "up": source.up,
+                "materials": materials.iter().map(|material| serde_json::json!({
+                    "name": material.name,
+                    "drawn": material.drawn,
+                    "maps": material.maps.iter()
+                        .map(|(property, file)| serde_json::json!({"property": property, "file": file}))
+                        .collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            }),
+        };
         serde_json::json!({
-            "game": part.game.key(),
+            "game": part.key(),
             "name": part.name,
             "level": part.level,
+            "file": file,
             "at": view.shift(at).to_array(),
             "size": model.size().to_array(),
             "min": model.min.to_array(),

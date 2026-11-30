@@ -1,7 +1,13 @@
 //! The model viewer (`kjk-level-editor --models GAME MODEL`): one model of
-//! KOTOR 1, KOTOR 2 or Jedi Academy, drawn alone above a grid in meters,
-//! with its size, its triangles and its textures in a panel beside it. The
-//! picker's Models tab starts it (`picker`).
+//! KOTOR 1, KOTOR 2 or Jedi Academy, drawn above a grid in meters, with its
+//! size, its triangles and its textures in a panel beside it. The picker's
+//! Models tab starts it (`picker`).
+//!
+//! A second model, of any of the three games, can be shown with it to
+//! compare them: beside the first along X, or over it at the same origin.
+//! The panel then gives both models' sizes and counts, and the second's
+//! over the first's. The Compare field suggests the installed models whose
+//! names hold what is typed, read on a thread of their own (`Catalog`).
 //!
 //! The camera orbits the model. A drag with the left mouse button turns
 //! the camera around the model. A drag with the right or middle button
@@ -14,13 +20,18 @@
 //! is (`kjk_game::project_props`). All three are in meters, Z up, the
 //! KOTOR games' own space.
 
+use std::collections::BTreeMap;
+
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
-use kjk_game::scene::{FlyCamera, FlyControls, game_to_bevy, placement, to_mat4};
+use kjk_game::scene::{FlyCamera, FlyControls, SceneContent, game_to_bevy, placement, to_mat4};
 use kjk_game::viewer::{LoadedScene, Placed};
 use vfs::Game;
+use vfs::resolver::TextureQuality;
+
+use crate::model_list::{self, Listed};
 
 /// How far the camera turns for each pixel the mouse is dragged, radians.
 const TURN_PER_PIXEL: f32 = 0.008;
@@ -38,6 +49,12 @@ const FURTHEST: f32 = 500.0;
 /// The steepest the camera may look down or up, radians (just short of
 /// straight down or up, where the camera's up would flip).
 const STEEPEST: f32 = 1.55;
+/// The gap between two models side by side, as a part of the wider one's
+/// width, and at least this many meters.
+const SIDE_GAP: f32 = 0.5;
+const MIN_SIDE_GAP: f32 = 0.1;
+/// How many installed models the Compare field suggests at most.
+const SUGGESTIONS: usize = 12;
 /// Below this size, meters, the grid also has a line every 10 centimeters.
 const FINE_GRID_BELOW: f32 = 3.0;
 
@@ -130,23 +147,166 @@ impl Facts {
     }
 }
 
-/// The viewer's state.
-#[derive(Resource)]
-pub struct ModelView {
+/// How two models stand when they are compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// The second model stands beside the first, further along X.
+    SideBySide,
+    /// Both models stand at the same origin.
+    Overlay,
+}
+
+impl Layout {
+    fn key(self) -> &'static str {
+        match self {
+            Layout::SideBySide => "side",
+            Layout::Overlay => "overlay",
+        }
+    }
+}
+
+/// One model the viewer shows, as read, at its own origin.
+struct Part {
     game: Game,
     name: String,
     /// For a KOTOR model that only a level's own archives hold: that level.
     level: Option<String>,
+    scene: LoadedScene,
     facts: Facts,
+}
+
+impl Part {
+    /// `name` of `game` read into a scene of its own. `level` names the
+    /// KOTOR level whose archives hold the model, for a model of one level
+    /// only.
+    fn read(game: Game, name: &str, level: Option<&str>) -> Result<Part, String> {
+        let discovery = kjk_game::discover();
+        let scene = match game {
+            Game::JediAcademy if name.to_ascii_lowercase().ends_with(".md3") => {
+                let stack = kjk_game::viewer_ja::stack(&discovery)?;
+                let files = kjk_game::viewer_ja::Files::new(&stack);
+                let model = kjk_game::project_props::read(&files, name)?;
+                let missing = (model.ir.meshes.iter())
+                    .filter_map(|mesh| mesh.texture.clone())
+                    .filter(|texture| !model.textures.contains_key(texture))
+                    .collect();
+                LoadedScene {
+                    name: name.to_string(),
+                    models: vec![Placed::at(model.ir, [0.0; 3])],
+                    textures: model.textures,
+                    missing,
+                    ..LoadedScene::default()
+                }
+            }
+            Game::JediAcademy => kjk_game::viewer_ja::load(&discovery, name, None, None)?,
+            Game::Kotor1 | Game::Kotor2 => {
+                kjk_game::viewer::load_model(&discovery, game.key(), name, level)?
+            }
+        };
+        Ok(Part {
+            game,
+            name: name.to_string(),
+            level: level.map(str::to_string),
+            facts: Facts::of(&scene),
+            scene,
+        })
+    }
+
+    /// The name the panel gives the model: a Jedi Academy model's file
+    /// name without its folders.
+    fn short(&self) -> &str {
+        self.name.rsplit('/').next().unwrap_or(&self.name)
+    }
+}
+
+/// What the catalog's thread sends: one game's models.
+type CatalogRead = std::sync::mpsc::Receiver<(Game, Vec<Listed>)>;
+
+/// Every installed game's models, read on a thread of their own, for the
+/// names the Compare field suggests.
+#[derive(Default)]
+struct Catalog {
+    read: Option<std::sync::Mutex<CatalogRead>>,
+    models: Vec<(Game, Vec<Listed>)>,
+}
+
+impl Catalog {
+    fn start() -> Catalog {
+        let (send, read) = std::sync::mpsc::channel();
+        let started = std::thread::Builder::new()
+            .name("model catalog".into())
+            .spawn(move || {
+                let discovery = kjk_game::discover();
+                for game in [Game::Kotor1, Game::Kotor2] {
+                    let base = (discovery.get(game))
+                        .and_then(|install| vfs::DirIndex::of_install(install).ok())
+                        .and_then(|index| {
+                            vfs::resolver::Resolver::base(game, &index, TextureQuality::High).ok()
+                        });
+                    if let Some(base) = base
+                        && send.send((game, model_list::kotor_shared(&base))).is_err()
+                    {
+                        return;
+                    }
+                }
+                if let Ok(stack) = kjk_game::viewer_ja::stack(&discovery) {
+                    let files = kjk_game::viewer_ja::Files::new(&stack);
+                    // The viewer may have closed; nothing then waits for it.
+                    let _ = send.send((Game::JediAcademy, model_list::ja(files.names())));
+                }
+            });
+        Catalog {
+            read: started.ok().map(|_| std::sync::Mutex::new(read)),
+            models: Vec::new(),
+        }
+    }
+
+    fn take(&mut self) {
+        let Some(read) = &self.read else { return };
+        if let Ok(read) = read.lock() {
+            self.models.extend(read.try_iter());
+        }
+    }
+
+    /// Up to `most` models of `game` whose names hold `search`.
+    fn matching(&self, game: Game, search: &str, most: usize) -> Vec<&Listed> {
+        let search = search.to_ascii_lowercase();
+        (self.models.iter())
+            .filter(|(of, _)| *of == game)
+            .flat_map(|(_, models)| models)
+            .filter(|model| model.name.contains(&search))
+            .take(most)
+            .collect()
+    }
+}
+
+/// The viewer's state.
+#[derive(Resource)]
+pub struct ModelView {
+    /// The model opened, then the model it is compared with, if any.
+    parts: Vec<Part>,
+    layout: Layout,
+    /// The facts of everything shown, both models together: the box the
+    /// grid and the framing go by.
+    shown: Facts,
     orbit: Orbit,
+    /// The scene and the grid to build again, after a change of models or
+    /// of layout.
+    scene_stale: bool,
+    grid_stale: bool,
+    /// The Compare field: the game and the name typed.
+    compare_game: Game,
+    compare_name: String,
+    message: Option<String>,
+    catalog: Catalog,
     /// Whether the pointer is over a panel, or a panel has the keys.
     pointer_on_panel: bool,
     keys_on_panel: bool,
     fonts_set: bool,
 }
 
-/// `name` of `game` read into a scene of its own. `level` names the
-/// KOTOR level whose archives hold the model, for a model of one level
+/// `name` of `game` read into a viewer and its first scene. `level` names
+/// the KOTOR level whose archives hold the model, for a model of one level
 /// only.
 pub fn open(
     game: &str,
@@ -155,45 +315,129 @@ pub fn open(
 ) -> Result<(ModelView, LoadedScene), String> {
     let game =
         Game::from_key(&game.to_ascii_lowercase()).ok_or(format!("{game} is not k1, tsl or ja"))?;
-    let discovery = kjk_game::discover();
-    let scene = match game {
-        Game::JediAcademy if name.to_ascii_lowercase().ends_with(".md3") => {
-            let stack = kjk_game::viewer_ja::stack(&discovery)?;
-            let files = kjk_game::viewer_ja::Files::new(&stack);
-            let model = kjk_game::project_props::read(&files, name)?;
-            let missing = (model.ir.meshes.iter())
-                .filter_map(|mesh| mesh.texture.clone())
-                .filter(|texture| !model.textures.contains_key(texture))
-                .collect();
-            LoadedScene {
-                name: name.to_string(),
-                models: vec![Placed::at(model.ir, [0.0; 3])],
-                textures: model.textures,
-                missing,
-                ..LoadedScene::default()
-            }
-        }
-        Game::JediAcademy => kjk_game::viewer_ja::load(&discovery, name, None, None)?,
-        Game::Kotor1 | Game::Kotor2 => {
-            kjk_game::viewer::load_model(&discovery, game.key(), name, level)?
-        }
-    };
-    let facts = Facts::of(&scene);
-    let view = ModelView {
-        game,
-        name: name.to_string(),
-        level: level.map(str::to_string),
-        orbit: facts.framing(),
-        facts,
+    let part = Part::read(game, name, level)?;
+    let mut view = ModelView {
+        parts: vec![part],
+        layout: Layout::SideBySide,
+        shown: Facts::default(),
+        orbit: Facts::default().framing(),
+        scene_stale: false,
+        grid_stale: true,
+        compare_game: game,
+        compare_name: String::new(),
+        message: None,
+        catalog: Catalog::default(),
         pointer_on_panel: false,
         keys_on_panel: false,
         fonts_set: false,
     };
+    let scene = view.compose();
+    view.shown = Facts::of(&scene);
+    view.orbit = view.shown.framing();
     Ok((view, scene))
 }
 
+impl ModelView {
+    /// Where the model at `at` in `parts` stands: the first at the origin,
+    /// the second beside it along X with a gap, or at the origin too.
+    fn shift(&self, at: usize) -> Vec3 {
+        let (Some(first), Some(part)) = (self.parts.first(), self.parts.get(at)) else {
+            return Vec3::ZERO;
+        };
+        if at == 0 || self.layout == Layout::Overlay {
+            return Vec3::ZERO;
+        }
+        let widest = first.facts.size().x.max(part.facts.size().x);
+        let gap = (widest * SIDE_GAP).max(MIN_SIDE_GAP);
+        Vec3::new(first.facts.max.x - part.facts.min.x + gap, 0.0, 0.0)
+    }
+
+    /// One scene of every model shown, each where `shift` stands it. A
+    /// texture of the second model whose name another game's model already
+    /// uses is renamed, with its game before it, so KOTOR 1's and KOTOR 2's
+    /// textures of one name both show.
+    fn compose(&self) -> LoadedScene {
+        let names: Vec<&str> = self.parts.iter().map(|part| part.name.as_str()).collect();
+        let mut scene = LoadedScene {
+            name: names.join(" + "),
+            ..LoadedScene::default()
+        };
+        let mut owners: BTreeMap<String, Game> = BTreeMap::new();
+        for (at, part) in self.parts.iter().enumerate() {
+            let shift = self.shift(at);
+            let first_model = scene.models.len();
+            let mut renamed: BTreeMap<String, String> = BTreeMap::new();
+            for (name, texture) in &part.scene.textures {
+                let key = match owners.get(name) {
+                    Some(owner) if *owner != part.game => {
+                        let key = format!("{}:{name}", part.game.key());
+                        renamed.insert(name.clone(), key.clone());
+                        key
+                    }
+                    _ => name.clone(),
+                };
+                owners.entry(key.clone()).or_insert(part.game);
+                scene.textures.entry(key).or_insert_with(|| texture.clone());
+            }
+            let rename = |name: &mut Option<String>| {
+                if let Some(new) = name.as_ref().and_then(|name| renamed.get(name)) {
+                    *name = Some(new.clone());
+                }
+            };
+            for placed in &part.scene.models {
+                let mut placed = placed.clone();
+                placed.offset = (Vec3::from_array(placed.offset) + shift).to_array();
+                placed.hook = placed.hook.map(|(model, node)| (model + first_model, node));
+                for mesh in &mut placed.ir.meshes {
+                    rename(&mut mesh.texture);
+                    rename(&mut mesh.lightmap);
+                }
+                scene.models.push(placed);
+            }
+            scene.blades.extend(part.scene.blades.iter().map(|blade| {
+                let mut blade = blade.clone();
+                blade.model += first_model;
+                blade
+            }));
+            scene.missing.extend(part.scene.missing.iter().cloned());
+            scene.ambient = part.scene.ambient;
+        }
+        scene
+    }
+
+    /// Reads `name` of `game` and shows it beside the first model, in the
+    /// place of any model compared before.
+    fn compare(&mut self, game: Game, name: &str, level: Option<&str>) {
+        match Part::read(game, name, level) {
+            Ok(part) => {
+                self.parts.truncate(1);
+                self.parts.push(part);
+                self.scene_stale = true;
+                self.message = None;
+            }
+            Err(why) => self.message = Some(format!("Failed to load: {why}")),
+        }
+    }
+
+    fn stop_comparing(&mut self) {
+        self.message = None;
+        if self.parts.len() > 1 {
+            self.parts.truncate(1);
+            self.scene_stale = true;
+        }
+    }
+
+    fn set_layout(&mut self, layout: Layout) {
+        if self.layout != layout {
+            self.layout = layout;
+            self.scene_stale = self.parts.len() > 1;
+        }
+    }
+}
+
 /// Adds the viewer to the game's app.
-pub fn install(app: &mut App, view: ModelView) {
+pub fn install(app: &mut App, mut view: ModelView) {
+    view.catalog = Catalog::start();
     app.insert_resource(view)
         .insert_resource(kjk_game::rolloff::LightingMode::Enhanced)
         // The viewer moves the camera itself (`orbit`).
@@ -207,26 +451,59 @@ pub fn install(app: &mut App, view: ModelView) {
             ..default()
         })
         .add_plugins(EguiPlugin::default())
-        .add_systems(Startup, (crate::ui::egui_writes_gamma, grid))
+        .add_systems(Startup, crate::ui::egui_writes_gamma)
         .add_systems(
             Update,
-            (crate::ui::attach_egui, commands, orbit, place_camera).chain(),
+            (
+                crate::ui::attach_egui,
+                commands,
+                rebuild,
+                grid,
+                orbit,
+                place_camera,
+            )
+                .chain(),
         )
         .add_systems(EguiPrimaryContextPass, window)
         .add_systems(Update, publish);
 }
 
+/// After a change of models or of layout: the scene drawn anew, the camera
+/// framing everything shown.
+fn rebuild(mut view: ResMut<ModelView>, mut commands: Commands) {
+    view.catalog.take();
+    if !std::mem::take(&mut view.scene_stale) {
+        return;
+    }
+    let scene = view.compose();
+    view.shown = Facts::of(&scene);
+    view.orbit = view.shown.framing();
+    view.grid_stale = true;
+    commands.insert_resource(SceneContent(Box::new(scene)));
+}
+
+/// A line of the grid or of an axis.
+#[derive(Component)]
+struct GridLine;
+
 /// The grid on the ground (Z = 0), with a line every meter, a line every
-/// 10 centimeters for a small model, and the X, Y and Z axes from the
-/// model's origin in red, green and blue. It reaches a meter past the
-/// model on every side.
+/// 10 centimeters for small models, and the X, Y and Z axes from the
+/// origin in red, green and blue. It reaches a meter past every model
+/// shown on every side.
 fn grid(
-    view: Res<ModelView>,
+    mut view: ResMut<ModelView>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    old: Query<Entity, With<GridLine>>,
 ) {
-    let facts = &view.facts;
+    if !std::mem::take(&mut view.grid_stale) {
+        return;
+    }
+    for line in &old {
+        commands.entity(line).despawn();
+    }
+    let facts = &view.shown;
     let reach = [facts.min.x, facts.min.y, facts.max.x, facts.max.y]
         .iter()
         .fold(0.0f32, |reach, value| reach.max(value.abs()))
@@ -263,6 +540,7 @@ fn grid(
             })),
             Transform::from_rotation(game_to_bevy()),
             Name::new("model view grid"),
+            GridLine,
         ));
     };
     if fine {
@@ -290,7 +568,7 @@ fn orbit(
 ) {
     let view = &mut *view;
     if !view.keys_on_panel && keys.just_pressed(KeyCode::KeyF) {
-        view.orbit = view.facts.framing();
+        view.orbit = view.shown.framing();
     }
     if view.pointer_on_panel {
         return;
@@ -324,15 +602,25 @@ fn place_camera(view: Res<ModelView>, mut cameras: Query<&mut Transform, With<Fl
     }
 }
 
-/// `edit frame` frames the model again. `edit orbit YAW PITCH [DISTANCE]`
-/// places the camera: its turn around the model from the +X axis and its
-/// height angle in degrees, and its distance in meters.
+/// `edit frame` frames the models again. `edit orbit YAW PITCH [DISTANCE]`
+/// places the camera: its turn around the models from the +X axis and its
+/// height angle in degrees, and its distance in meters. `edit compare GAME
+/// MODEL [LEVEL]` shows a second model, `edit uncompare` takes it away, and
+/// `edit layout side` or `edit layout overlay` stands it beside the first
+/// or over it.
 fn commands(mut view: ResMut<ModelView>, mut requests: ResMut<console::EditRequests>) {
     for words in std::mem::take(&mut requests.0) {
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let number = |word: &str| word.parse::<f32>().ok().filter(|value| value.is_finite());
         match words.as_slice() {
-            ["frame"] => view.orbit = view.facts.framing(),
+            ["frame"] => view.orbit = view.shown.framing(),
+            ["compare", game, name, rest @ ..] => match Game::from_key(game) {
+                Some(game) => view.compare(game, name, rest.first().copied()),
+                None => view.message = Some(format!("{game} is not k1, tsl or ja")),
+            },
+            ["uncompare"] => view.stop_comparing(),
+            ["layout", "side"] => view.set_layout(Layout::SideBySide),
+            ["layout", "overlay"] => view.set_layout(Layout::Overlay),
             ["orbit", yaw, pitch, rest @ ..] => {
                 let distance = rest.first().map(|word| number(word));
                 match (number(yaw), number(pitch), distance) {
@@ -360,6 +648,12 @@ fn game_label(game: Game) -> &'static str {
     }
 }
 
+/// A part's size or count beside the first model's, as the second over the
+/// first ("×0.37"); `None` when the first is nothing.
+fn ratio(second: f32, first: f32) -> Option<String> {
+    (first > 0.0).then(|| format!("×{:.2}", second / first))
+}
+
 fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
     let ctx = ctx.clone();
@@ -377,71 +671,189 @@ fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
             .layer_id(egui::LayerId::background())
             .max_rect(ctx.viewport_rect()),
     );
+    // A model to compare with, picked this frame: its game and name.
+    let mut picked: Option<(Game, String)> = None;
+    let mut remove = false;
+    let mut layout = view.layout;
     egui::Panel::right("model")
         .resizable(true)
-        .default_size(300.0)
+        .default_size(340.0)
         .show(&mut root, |ui| {
-            let facts = &view.facts;
-            ui.heading(&view.name);
-            let from = match &view.level {
-                Some(level) => format!("{}, level {level}", game_label(view.game)),
-                None => game_label(view.game).to_string(),
-            };
-            ui.label(egui::RichText::new(from).weak());
-            ui.separator();
-            let size = facts.size();
-            egui::Grid::new("model facts")
-                .num_columns(2)
-                .striped(true)
-                .show(ui, |ui| {
-                    for (label, value) in [
-                        ("Width (X)", format!("{:.3} m", size.x)),
-                        ("Depth (Y)", format!("{:.3} m", size.y)),
-                        ("Height (Z)", format!("{:.3} m", size.z)),
-                        ("Triangles", facts.triangles.to_string()),
-                        ("Vertices", facts.vertices.to_string()),
-                        ("Meshes", facts.meshes.to_string()),
-                    ] {
-                        ui.label(label);
-                        ui.label(value);
-                        ui.end_row();
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                facts_table(ui, view);
+                ui.separator();
+                textures(ui, view);
+                ui.separator();
+                ui.strong("Compare");
+                ui.horizontal(|ui| {
+                    for game in [Game::Kotor1, Game::Kotor2, Game::JediAcademy] {
+                        ui.selectable_value(&mut view.compare_game, game, game_label(game));
                     }
                 });
-            ui.separator();
-            ui.label(format!("Textures ({})", facts.textures.len()));
-            egui::ScrollArea::vertical()
-                .max_height(200.0)
-                .show(ui, |ui| {
-                    for texture in &facts.textures {
-                        if facts.missing.contains(texture) {
-                            ui.colored_label(
-                                ui.visuals().warn_fg_color,
-                                format!("{texture} (missing)"),
-                            );
-                        } else {
-                            ui.label(texture);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut view.compare_name)
+                            .hint_text("Model name")
+                            .desired_width(220.0),
+                    );
+                    let ready = !view.compare_name.trim().is_empty();
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Add"))
+                        .on_hover_text("Show this model beside the first one.")
+                        .clicked()
+                    {
+                        picked = Some((view.compare_game, view.compare_name.trim().to_string()));
+                    }
+                });
+                // The installed models whose names hold what was typed.
+                let typed = view.compare_name.trim().to_ascii_lowercase();
+                if !typed.is_empty() {
+                    let matches = view
+                        .catalog
+                        .matching(view.compare_game, &typed, SUGGESTIONS);
+                    let exact = matches.iter().any(|model| model.name == typed);
+                    if !exact {
+                        for model in matches {
+                            let label = format!("{}   {}", model.name, model.kind.single());
+                            if ui.small_button(label).clicked() {
+                                picked = Some((view.compare_game, model.name.clone()));
+                            }
                         }
                     }
-                });
-            ui.separator();
-            let fine = size.max_element() < FINE_GRID_BELOW;
-            ui.label(
-                egui::RichText::new(if fine {
-                    "Grid lines are 1 m and 10 cm apart."
-                } else {
-                    "Grid lines are 1 m apart."
-                })
-                .weak(),
-            );
-            ui.label(
-                egui::RichText::new(
-                    "Drag to orbit. Right-drag to pan. Scroll to zoom. Press F to frame the model.",
-                )
-                .weak(),
-            );
+                }
+                if view.parts.len() > 1 {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut layout, Layout::SideBySide, "Side by side");
+                        ui.radio_value(&mut layout, Layout::Overlay, "Overlay");
+                        if ui
+                            .button("Remove")
+                            .on_hover_text("Stop showing the second model.")
+                            .clicked()
+                        {
+                            remove = true;
+                        }
+                    });
+                }
+                if let Some(message) = &view.message {
+                    ui.colored_label(ui.visuals().warn_fg_color, message);
+                }
+                ui.separator();
+                let fine = view.shown.size().max_element() < FINE_GRID_BELOW;
+                ui.label(
+                    egui::RichText::new(if fine {
+                        "Grid lines are 1 m and 10 cm apart."
+                    } else {
+                        "Grid lines are 1 m apart."
+                    })
+                    .weak(),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Drag to orbit. Right-drag to pan. Scroll to zoom. Press F to frame \
+                         the models.",
+                    )
+                    .weak(),
+                );
+            });
         });
     view.pointer_on_panel = ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui();
     view.keys_on_panel = ctx.egui_wants_keyboard_input();
+    if let Some((game, name)) = picked {
+        view.compare_name = name.clone();
+        view.compare(game, &name, None);
+    }
+    if remove {
+        view.stop_comparing();
+    }
+    view.set_layout(layout);
+}
+
+/// The table of each model's size and counts, and with two models, the
+/// second's against the first's.
+fn facts_table(ui: &mut egui::Ui, view: &ModelView) {
+    for (at, part) in view.parts.iter().enumerate() {
+        let from = match &part.level {
+            Some(level) => format!("{}, level {level}", game_label(part.game)),
+            None => game_label(part.game).to_string(),
+        };
+        let place = match (at, view.layout) {
+            (0, _) => "At the origin",
+            (_, Layout::SideBySide) => "Beside the first, along X",
+            (_, Layout::Overlay) => "At the origin, over the first",
+        };
+        ui.label(egui::RichText::new(&part.name).strong());
+        ui.label(egui::RichText::new(format!("{from}. {place}.")).weak());
+    }
+    let first = &view.parts[0].facts;
+    let second = view.parts.get(1).map(|part| &part.facts);
+    let rows = |facts: &Facts| {
+        let size = facts.size();
+        [
+            (size.x, format!("{:.3} m", size.x)),
+            (size.y, format!("{:.3} m", size.y)),
+            (size.z, format!("{:.3} m", size.z)),
+            (facts.triangles as f32, facts.triangles.to_string()),
+            (facts.vertices as f32, facts.vertices.to_string()),
+            (facts.meshes as f32, facts.meshes.to_string()),
+        ]
+    };
+    let labels = [
+        "Width (X)",
+        "Depth (Y)",
+        "Height (Z)",
+        "Triangles",
+        "Vertices",
+        "Meshes",
+    ];
+    ui.add_space(4.0);
+    egui::Grid::new("model facts")
+        .num_columns(if second.is_some() { 4 } else { 2 })
+        .striped(true)
+        .show(ui, |ui| {
+            if second.is_some() {
+                ui.label("");
+                for part in &view.parts {
+                    ui.strong(part.short());
+                }
+                ui.strong("Ratio")
+                    .on_hover_text("The second model's size over the first's.");
+                ui.end_row();
+            }
+            let firsts = rows(first);
+            let seconds = second.map(rows);
+            for (row, label) in labels.iter().enumerate() {
+                ui.label(*label);
+                ui.label(&firsts[row].1);
+                if let Some(seconds) = &seconds {
+                    ui.label(&seconds[row].1);
+                    ui.label(ratio(seconds[row].0, firsts[row].0).unwrap_or_else(String::new));
+                }
+                ui.end_row();
+            }
+        });
+}
+
+/// Each model's textures, a missing one marked.
+fn textures(ui: &mut egui::Ui, view: &ModelView) {
+    for part in &view.parts {
+        let facts = &part.facts;
+        let title = format!("Textures of {} ({})", part.short(), facts.textures.len());
+        egui::CollapsingHeader::new(title)
+            .id_salt(&part.name)
+            .default_open(view.parts.len() == 1)
+            .show(ui, |ui| {
+                for texture in &facts.textures {
+                    if facts.missing.contains(texture) {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!("{texture} (missing)"),
+                        );
+                    } else {
+                        ui.label(texture);
+                    }
+                }
+            });
+    }
 }
 
 /// The viewer's facts for `dump`.
@@ -449,14 +861,13 @@ fn publish(view: Res<ModelView>, mut facts: ResMut<console::DumpFacts>) {
     if !facts.wanted() {
         return;
     }
-    let model = &view.facts;
-    let orbit = &view.orbit;
-    facts.0.insert(
-        "model_view".into(),
+    let part = |at: usize, part: &Part| {
+        let model = &part.facts;
         serde_json::json!({
-            "game": view.game.key(),
-            "name": view.name,
-            "level": view.level,
+            "game": part.game.key(),
+            "name": part.name,
+            "level": part.level,
+            "at": view.shift(at).to_array(),
             "size": model.size().to_array(),
             "min": model.min.to_array(),
             "max": model.max.to_array(),
@@ -465,6 +876,19 @@ fn publish(view: Res<ModelView>, mut facts: ResMut<console::DumpFacts>) {
             "meshes": model.meshes,
             "textures": model.textures,
             "missing": model.missing,
+        })
+    };
+    let orbit = &view.orbit;
+    facts.0.insert(
+        "model_view".into(),
+        serde_json::json!({
+            "models": view.parts.iter().enumerate().map(|(at, p)| part(at, p)).collect::<Vec<_>>(),
+            "layout": view.layout.key(),
+            "shown": { "min": view.shown.min.to_array(), "max": view.shown.max.to_array() },
+            "message": view.message,
+            "catalog": view.catalog.models.iter()
+                .map(|(game, models)| (game.key().to_string(), models.len().into()))
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
             "orbit": {
                 "target": orbit.target.to_array(),
                 "yaw": orbit.yaw.to_degrees(),

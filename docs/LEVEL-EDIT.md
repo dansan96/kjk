@@ -123,6 +123,29 @@ X axis and its height angle, in degrees, and its distance in meters.
 `dump` reports the model's size, box, counts, textures and the camera
 (`model_view`).
 
+A second model can be shown with the first to compare them. The panel's
+Compare section picks its game, KOTOR 1, KOTOR 2 or Jedi Academy, and
+takes its name. As a name is typed, the section suggests up to 12 models
+of that game whose names hold what is typed. A click on a suggestion, or
+Add, shows the model. The suggestions come from each game's shared data
+and Jedi Academy's archives, read on a separate thread as the viewer
+opens, so a model that only one level holds is not suggested.
+
+The second model stands beside the first along the X axis (Side by side),
+or at the same origin over it (Overlay). The table then has a column for
+each model and a Ratio column: the second model's width, depth, height
+and counts over the first's. A Ratio of ×0.37 under Depth means the
+second model is 37% as deep as the first. Remove stops showing the second
+model. A model that fails to load leaves what is shown as it was, and the
+panel says why. When both models name a texture of the same name but
+come from different games, each is drawn with its own game's texture.
+
+In a script, `edit compare GAME MODEL [LEVEL]` shows a second model,
+`edit uncompare` takes it away, and `edit layout side` or `edit layout
+overlay` stands it beside the first or over it. `dump` lists both models,
+each with where it stands, and how many models each game's suggestions
+hold.
+
 `kjk-level-editor GAME MODULE` opens the module's entry area at once. `--project
 NAME` names the project. Without it, the project is named after the
 module. When the project does not exist yet, the editor creates it first: it

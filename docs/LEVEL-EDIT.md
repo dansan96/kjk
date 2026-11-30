@@ -161,7 +161,8 @@ longest side), `edit turn x|y|z DEGREES` (any angle), `edit origin
 center`, `edit origin bottom`, `edit origin X Y Z` and `edit reset` do
 the same. `dump` gives each model's adjustment (`adjust`: its scale, its
 turn as a quaternion, and the point of the file's model that is its
-origin). The adjustment is not kept yet when the viewer closes.
+origin). The adjustment is kept when the model is a model project
+("Model projects", below).
 
 A second model can be shown with the first to compare them. The panel's
 Compare section picks its game, KOTOR 1, KOTOR 2 or Jedi Academy, and
@@ -195,6 +196,39 @@ the picker each have an Agent link box. With it ticked, an agent on the
 same computer can read the window and send it commands, as it can with
 the level editor (`docs/LEVEL-EDIT-AGENT.md`, "The picker and the model
 viewer").
+
+### Model projects
+
+A model imported from a file is kept as a model project, a project of its
+own apart from the level editor's projects. A level project can use it
+later, for example to place a new prop in a KOTOR level.
+
+The Adjust section of the viewer names the project. A model from a file
+that is not kept yet has a Project name field and Create project. The
+name is 1 to 64 lowercase letters, digits, hyphens and underscores. Create
+project makes the project with the adjustment the model has then. Every
+later change of the adjustment is saved in the project at once. Until a
+project is created, the adjustment is lost when the viewer closes.
+
+The model projects are folders in `model-projects` in kjk's own folder
+(Windows `%APPDATA%\kjk\model-projects`), beside the level editor's
+`projects`. `KJK_MODEL_PROJECTS` names another folder. Each project's
+folder holds:
+
+- `model.toml`: the project's name, its source file inside the folder,
+  and its adjustment (its scale, its turn as a quaternion, and the point
+  of the file's model that is its origin).
+- `source/`: a copy of the FBX file, and of each texture file it named
+  beside it. The project reads its copy, so it stays as it was when the
+  original files move or change.
+
+While the Models tab is shown, the picker's left panel lists the model
+projects, the most recently changed first, each with its source file and
+its scale. A click opens the project in the viewer.
+`kjk-level-editor --models project NAME` opens it too, and `edit compare
+project NAME` shows a project beside another model. In a script, `edit
+project create NAME` creates a project in the viewer, and `edit
+model-project NAME` opens one from the picker.
 
 `kjk-level-editor GAME MODULE` opens the module's entry area at once. `--project
 NAME` names the project. Without it, the project is named after the

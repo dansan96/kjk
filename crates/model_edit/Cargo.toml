@@ -10,6 +10,10 @@ description = "Models made in other programs (FBX) read into kjk's own model des
 [dependencies]
 asset_odyssey.workspace = true
 image.workspace = true
+# The model projects' folder, in kjk's own folder.
+store.workspace = true
+# A model project's `model.toml`, read and written.
+toml_edit = { workspace = true, features = ["display"] }
 # FBX files read (and OBJ): MIT or public domain, built from C with `cc`.
 ufbx = "0.11.5"
 

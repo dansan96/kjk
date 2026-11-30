@@ -18,6 +18,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+pub mod project;
+
 use asset_odyssey::model::{IDENTITY, MeshIr, ModelIr, NodeIr};
 use asset_odyssey::texture::{Encoding, TextureFacts, TextureIr};
 
@@ -36,6 +38,9 @@ pub struct Imported {
     /// Texture files a material names that could not be found or read,
     /// each with the reason.
     pub missing: Vec<String>,
+    /// The texture files read from disk, beside the model or where it
+    /// named them. A texture inside the model's file is not among them.
+    pub texture_files: Vec<PathBuf>,
 }
 
 /// What the file says about itself.
@@ -83,6 +88,7 @@ pub fn import(path: &Path) -> Result<Imported, String> {
     // Each material's maps, and its base color texture read.
     let mut textures = BTreeMap::new();
     let mut missing = Vec::new();
+    let mut texture_files = Vec::new();
     let mut materials = Vec::new();
     let mut drawn_by_material: HashMap<u32, Option<String>> = HashMap::new();
     for material in scene.materials.iter() {
@@ -103,8 +109,9 @@ pub fn import(path: &Path) -> Result<Imported, String> {
                 return Some(key);
             }
             match read_texture(texture, folder) {
-                Ok(read) => {
+                Ok((read, file)) => {
                     textures.insert(key.clone(), read);
+                    texture_files.extend(file);
                     Some(key)
                 }
                 Err(why) => {
@@ -180,6 +187,7 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         },
         materials,
         missing,
+        texture_files,
     })
 }
 
@@ -288,9 +296,13 @@ fn file_stem(texture: &ufbx::Texture) -> String {
 
 /// A texture's image: the one inside the FBX file when it has one, else
 /// the file it names, found where the file says, then beside the FBX file.
-fn read_texture(texture: &ufbx::Texture, folder: &Path) -> Result<TextureIr, String> {
+/// The path of the file read, when it was one.
+fn read_texture(
+    texture: &ufbx::Texture,
+    folder: &Path,
+) -> Result<(TextureIr, Option<PathBuf>), String> {
     let inside: &[u8] = &texture.content;
-    let bytes = if inside.is_empty() {
+    let (bytes, file) = if inside.is_empty() {
         let absolute: &str = texture.absolute_filename.as_ref();
         let relative: &str = texture.relative_filename.as_ref();
         let candidates = [
@@ -300,15 +312,15 @@ fn read_texture(texture: &ufbx::Texture, folder: &Path) -> Result<TextureIr, Str
         ];
         (candidates.iter())
             .filter(|path| !path.as_os_str().is_empty())
-            .find_map(|path| std::fs::read(path).ok())
+            .find_map(|path| Some((std::fs::read(path).ok()?, Some(path.clone()))))
             .ok_or("the file is not where the model says, nor beside the model")?
     } else {
-        inside.to_vec()
+        (inside.to_vec(), None)
     };
     let decoded = image::load_from_memory(&bytes).map_err(|error| error.to_string())?;
     let alpha = decoded.color().has_alpha();
     let rgba = decoded.to_rgba8();
-    Ok(TextureIr {
+    let read = TextureIr {
         width: rgba.width(),
         height: rgba.height(),
         encoding: Encoding::Rgba8,
@@ -321,7 +333,8 @@ fn read_texture(texture: &ufbx::Texture, folder: &Path) -> Result<TextureIr, Str
         },
         faces: Vec::new(),
         frame_mips: Vec::new(),
-    })
+    };
+    Ok((read, file))
 }
 
 /// The file's up axis before ufbx converted it: the program's own, as the

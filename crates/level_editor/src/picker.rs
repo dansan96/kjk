@@ -66,6 +66,8 @@ struct Picker {
     games: Vec<(Game, Vec<Module>)>,
     tab: usize,
     projects: Vec<Found>,
+    /// The model projects (`model_edit::project`), the newest first.
+    model_projects: Vec<model_edit::project::ModelProject>,
     /// The modules' names and the models as the thread reads them.
     names: std::sync::Mutex<Receiver<Read>>,
     search: String,
@@ -146,6 +148,7 @@ pub fn install(app: &mut App, headless: bool) {
         games,
         tab: 0,
         projects: projects(),
+        model_projects: model_projects(),
         names: std::sync::Mutex::new(names),
         search: String::new(),
         showing_models: false,
@@ -406,10 +409,37 @@ fn say(picker: &mut Picker, answer: Result<Option<String>, String>) {
     }
 }
 
+/// The model projects in their folder, the newest first.
+fn model_projects() -> Vec<model_edit::project::ModelProject> {
+    model_edit::project::root(|var| std::env::var(var).ok())
+        .map(|root| model_edit::project::list(&root))
+        .unwrap_or_else(Vec::new)
+}
+
+/// The viewer started on the model project `name` (`model_view`), and the
+/// picker closed. A headless picker (a check) names what it would start.
+fn open_model_project(
+    picker: &Picker,
+    exit: &mut MessageWriter<AppExit>,
+    name: &str,
+) -> Result<Option<String>, String> {
+    if !picker
+        .model_projects
+        .iter()
+        .any(|project| project.name == name)
+    {
+        return Err(format!("No model project is named {name}."));
+    }
+    let args = ["--models", "--", "project", name]
+        .map(str::to_string)
+        .to_vec();
+    start(picker, exit, args, "viewer")
+}
+
 /// `edit open GAME MODULE [PROJECT]`, `edit search TEXT`, `edit tab GAME`,
 /// `edit models`, `edit levels`, `edit kind KIND`, `edit model NAME` (in
-/// the tab's game), `edit view` (the selected model) and `edit import PATH`
-/// (an FBX file), for checks.
+/// the tab's game), `edit view` (the selected model), `edit import PATH`
+/// (an FBX file) and `edit model-project NAME`, for checks.
 fn commands(
     mut picker: ResMut<Picker>,
     mut requests: ResMut<console::EditRequests>,
@@ -474,6 +504,7 @@ fn command(
         }
         ["view"] => view_model(picker, exit),
         ["import", rest @ ..] if !rest.is_empty() => import_model(picker, exit, &rest.join(" ")),
+        ["model-project", name] => open_model_project(picker, exit, name),
         // Every model of a game, or of the tab's game, as the Models tab
         // lists them.
         ["list", rest @ ..] => {
@@ -554,10 +585,18 @@ fn window(
     let mut opening: Option<(Game, String, String)> = None;
     // A new map to make: its game, the level it starts from and its name.
     let mut making: Option<(Game, String, String)> = None;
+    // A model project clicked in the left panel, to open in the viewer.
+    let mut opening_model: Option<String> = None;
     egui::Panel::left("projects")
         .resizable(true)
         .default_size(320.0)
         .show(&mut root, |ui| {
+            if picker.showing_models {
+                if let Some(name) = model_project_list(ui, picker) {
+                    opening_model = Some(name);
+                }
+                return;
+            }
             ui.heading("Projects");
             if picker.projects.is_empty() {
                 ui.label("No projects yet. Select a level on the right to create one.");
@@ -789,6 +828,10 @@ fn window(
         let answer = view_model(picker, &mut exit);
         say(picker, answer);
     }
+    if let Some(name) = opening_model {
+        let answer = open_model_project(picker, &mut exit, &name);
+        say(picker, answer);
+    }
     if let Some(path) = picker.importing.take() {
         let answer = import_model(picker, &mut exit, &path);
         say(picker, answer);
@@ -914,6 +957,52 @@ fn import_model(
     start(picker, exit, args, "viewer")
 }
 
+/// The model projects, in the left panel while the Models tab is shown:
+/// the one clicked, if any.
+fn model_project_list(ui: &mut egui::Ui, picker: &Picker) -> Option<String> {
+    ui.heading("Model projects");
+    if picker.model_projects.is_empty() {
+        ui.label(
+            "No model projects yet. Import an FBX file, then create a project in the model \
+             viewer.",
+        );
+    }
+    let mut clicked = None;
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for project in &picker.model_projects {
+            let source = project.source.rsplit('/').next().unwrap_or(&project.source);
+            let mut text = egui::text::LayoutJob::default();
+            text.append(
+                &project.name,
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(15.0),
+                    color: ui.visuals().strong_text_color(),
+                    ..Default::default()
+                },
+            );
+            text.append(
+                &format!("\n{source}, scale ×{:.3}", project.adjust.scale),
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(12.0),
+                    color: ui.visuals().weak_text_color(),
+                    ..Default::default()
+                },
+            );
+            let row = ui.add(
+                egui::Button::new(text)
+                    .wrap_mode(egui::TextWrapMode::Wrap)
+                    .min_size(egui::vec2(ui.available_width(), 0.0)),
+            );
+            if row.clicked() {
+                clicked = Some(project.name.clone());
+            }
+        }
+    });
+    clicked
+}
+
 /// The Models tab's bottom bar: Import FBX, the model selected, where it is
 /// from, and Open.
 fn model_bar(ui: &mut egui::Ui, picker: &mut Picker) {
@@ -1016,6 +1105,11 @@ fn live(picker: &Picker) -> serde_json::Value {
             game.to_string(),
             serde_json::json!({ "count": models.listed.len(), "done": models.done }),
         )).collect::<serde_json::Map<String, serde_json::Value>>(),
+        "model_projects": picker.model_projects.iter().map(|project| serde_json::json!({
+            "name": project.name,
+            "folder": project.folder,
+            "source": project.source,
+        })).collect::<Vec<_>>(),
         "projects": picker.projects.iter().map(|p| serde_json::json!({
             "name": p.name, "game": p.game, "module": p.module,
         })).collect::<Vec<_>>(),

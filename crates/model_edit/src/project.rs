@@ -1,0 +1,239 @@
+//! Model projects: an imported model kept with how it is fitted to the
+//! games, so the model viewer opens it again as it was left, and a level
+//! project can use it later (`docs/LEVEL-EDIT.md`, "Model projects").
+//!
+//! Each model project is a folder of its own in the model projects' folder
+//! (`root`), apart from the level editor's projects. The folder holds:
+//!
+//! - `model.toml`: the project's name, the path of its source file inside
+//!   the folder, and the adjustment (`Adjustment`).
+//! - `source/`: a copy of the file the model was imported from, and of
+//!   each texture file it named beside it. The import reads the copy, so
+//!   the project does not change when the original files move or change.
+
+use std::path::{Path, PathBuf};
+
+/// The file that marks a folder as a model project.
+pub const PROJECT_FILE: &str = "model.toml";
+
+/// The folder in a project that holds its copies of the source files.
+pub const SOURCE_FOLDER: &str = "source";
+
+/// The folder that holds the model projects: `KJK_MODEL_PROJECTS` when it
+/// is set, else `model-projects` in kjk's own folder, beside the level
+/// editor's `projects`.
+pub fn root(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    var("KJK_MODEL_PROJECTS")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| store::kjk_folder(&var).map(|folder| folder.join("model-projects")))
+}
+
+/// What is wrong with `name` as a model project's name, if anything is.
+/// The name is a folder's name: 1 to 64 characters, each a lowercase
+/// letter, a digit, `-` or `_`.
+pub fn name_problem(name: &str) -> Option<String> {
+    if name.is_empty() || name.len() > 64 {
+        return Some("use 1 to 64 characters".to_string());
+    }
+    let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
+    (!name.chars().all(allowed))
+        .then(|| "use lowercase letters, digits, hyphens and underscores".to_string())
+}
+
+/// How a model is fitted to the games: the point of the model as read, in
+/// meters, that is its origin; then a turn around that origin, as a
+/// quaternion (x, y, z, w); then a scale.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Adjustment {
+    pub origin: [f32; 3],
+    pub turn: [f32; 4],
+    pub scale: f32,
+}
+
+impl Default for Adjustment {
+    fn default() -> Adjustment {
+        Adjustment {
+            origin: [0.0; 3],
+            turn: [0.0, 0.0, 0.0, 1.0],
+            scale: 1.0,
+        }
+    }
+}
+
+/// A model project, as its `model.toml` has it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelProject {
+    pub name: String,
+    pub folder: PathBuf,
+    /// The source file's path inside the folder, with `/` between parts.
+    pub source: String,
+    pub adjust: Adjustment,
+}
+
+impl ModelProject {
+    /// A new project named `name` in `root`, made from the model file at
+    /// `file`, with copies of it and of `textures` (the texture files the
+    /// model named beside it) in its `source/` folder. Refused when the
+    /// name is not one, or a folder of that name is there already.
+    pub fn create(
+        root: &Path,
+        name: &str,
+        file: &Path,
+        textures: &[PathBuf],
+    ) -> Result<ModelProject, String> {
+        if let Some(problem) = name_problem(name) {
+            return Err(format!("Invalid project name {name:?}: {problem}."));
+        }
+        let folder = root.join(name);
+        if folder.exists() {
+            return Err(format!("A model project named {name} already exists."));
+        }
+        let file_name = file
+            .file_name()
+            .ok_or(format!("{}: not a file", file.display()))?
+            .to_string_lossy()
+            .into_owned();
+        let sources = folder.join(SOURCE_FOLDER);
+        let made = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(&sources)?;
+            std::fs::copy(file, sources.join(&file_name))?;
+            for texture in textures {
+                if let Some(texture_name) = texture.file_name() {
+                    std::fs::copy(texture, sources.join(texture_name))?;
+                }
+            }
+            Ok(())
+        })();
+        let project = ModelProject {
+            name: name.to_string(),
+            folder: folder.clone(),
+            source: format!("{SOURCE_FOLDER}/{file_name}"),
+            adjust: Adjustment::default(),
+        };
+        let saved = made
+            .map_err(|error| format!("{}: {error}", folder.display()))
+            .and_then(|()| project.save());
+        if let Err(why) = saved {
+            // What was copied before the failure goes again, so the name
+            // is free for the next try. A folder that cannot be removed
+            // stays, and the error says what failed first.
+            let _ = std::fs::remove_dir_all(&folder);
+            return Err(why);
+        }
+        Ok(project)
+    }
+
+    /// The project in `folder`, read from its `model.toml`.
+    pub fn open(folder: &Path) -> Result<ModelProject, String> {
+        let path = folder.join(PROJECT_FILE);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let document: toml_edit::DocumentMut = text
+            .parse()
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let text_of = |key: &str| {
+            (document.get(key).and_then(toml_edit::Item::as_str))
+                .map(str::to_string)
+                .ok_or(format!("{}: no {key}", path.display()))
+        };
+        let numbers = |key: &str| -> Option<Vec<f32>> {
+            let list = document.get("adjust")?.get(key)?.as_array()?;
+            (list.iter())
+                .map(|value| {
+                    (value.as_float())
+                        .or_else(|| value.as_integer().map(|whole| whole as f64))
+                        .map(|value| value as f32)
+                })
+                .collect()
+        };
+        let source = text_of("source")?;
+        // The source is a file inside the folder, never a path out of it.
+        if source
+            .split('/')
+            .any(|part| part.is_empty() || part == "..")
+            || source.contains('\\')
+        {
+            return Err(format!(
+                "{}: source {source:?} is not inside the project",
+                path.display()
+            ));
+        }
+        let mut adjust = Adjustment::default();
+        if let Some(origin) = numbers("origin").and_then(|list| <[f32; 3]>::try_from(list).ok()) {
+            adjust.origin = origin;
+        }
+        if let Some(turn) = numbers("turn").and_then(|list| <[f32; 4]>::try_from(list).ok()) {
+            adjust.turn = turn;
+        }
+        if let Some(scale) = (document.get("adjust"))
+            .and_then(|table| table.get("scale"))
+            .and_then(|value| {
+                value
+                    .as_float()
+                    .or_else(|| value.as_integer().map(|n| n as f64))
+            })
+        {
+            adjust.scale = scale as f32;
+        }
+        Ok(ModelProject {
+            name: text_of("name")?,
+            folder: folder.to_path_buf(),
+            source,
+            adjust,
+        })
+    }
+
+    /// The source file's path on disk.
+    pub fn source_path(&self) -> PathBuf {
+        self.source
+            .split('/')
+            .fold(self.folder.clone(), |path, part| path.join(part))
+    }
+
+    /// Writes `model.toml`, beside then over the old one.
+    pub fn save(&self) -> Result<(), String> {
+        let list = |values: &[f32]| {
+            let mut array = toml_edit::Array::new();
+            for value in values {
+                array.push(f64::from(*value));
+            }
+            toml_edit::value(array)
+        };
+        let mut document = toml_edit::DocumentMut::new();
+        document["name"] = toml_edit::value(self.name.as_str());
+        document["source"] = toml_edit::value(self.source.as_str());
+        let mut adjust = toml_edit::Table::new();
+        adjust["scale"] = toml_edit::value(f64::from(self.adjust.scale));
+        adjust["turn"] = list(&self.adjust.turn);
+        adjust["origin"] = list(&self.adjust.origin);
+        document["adjust"] = toml_edit::Item::Table(adjust);
+        let text = format!(
+            "# A model project of kjk's level editor (docs/LEVEL-EDIT.md, \"Model projects\").\n{document}"
+        );
+        let path = self.folder.join(PROJECT_FILE);
+        let fresh = self.folder.join(format!("{PROJECT_FILE}.new"));
+        std::fs::write(&fresh, text)
+            .and_then(|()| std::fs::rename(&fresh, &path))
+            .map_err(|error| format!("{}: {error}", path.display()))
+    }
+}
+
+/// The model projects in `root`, by name, the most recently changed
+/// first. A folder without a `model.toml` that reads is left out.
+pub fn list(root: &Path) -> Vec<ModelProject> {
+    let mut found: Vec<(Option<std::time::SystemTime>, ModelProject)> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let project = ModelProject::open(&entry.path()).ok()?;
+            let changed = std::fs::metadata(entry.path().join(PROJECT_FILE))
+                .and_then(|meta| meta.modified())
+                .ok();
+            Some((changed, project))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.cmp(&b.1.name)));
+    found.into_iter().map(|(_, project)| project).collect()
+}

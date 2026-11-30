@@ -14023,3 +14023,81 @@ fn model_import_fbx() {
 
     assert!(model_edit::import(&folder.join("no box.fbx")).is_err());
 }
+
+/// `model_edit::project`, model projects (`docs/LEVEL-EDIT.md`, "Model
+/// projects"), made in a temporary folder from the box in
+/// `crates/approved_tests/models/`. No installs.
+///
+/// A project made from the box holds a copy of the box's file and of its
+/// texture in `source/`, and a `model.toml` that names the copy. Its
+/// adjustment, saved, reads back the same, and the copy imports as the box
+/// does. Its folder is listed among the model projects. A second project of
+/// the same name, a name with a capital or a dot, and an empty name are
+/// refused. A `model.toml` whose source points out of its folder is
+/// refused.
+#[test]
+fn model_projects_round_trip() {
+    use model_edit::project::{self, Adjustment, ModelProject};
+
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+    let root = std::env::temp_dir().join(format!("kjk-model-projects-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+
+    let imported = model_edit::import(&models.join("box.fbx")).unwrap();
+    // Only the file name is compared: the folder is spelled as ufbx joins it.
+    let read: Vec<_> = (imported.texture_files.iter())
+        .filter_map(|file| file.file_name())
+        .collect();
+    assert_eq!(read, ["box_color.png"]);
+    let mut made = ModelProject::create(
+        &root,
+        "box",
+        &models.join("box.fbx"),
+        &imported.texture_files,
+    )
+    .unwrap();
+    assert_eq!(made.source, "source/box.fbx");
+    assert!(root.join("box/source/box.fbx").is_file());
+    assert!(root.join("box/source/box_color.png").is_file());
+    assert_eq!(made.adjust, Adjustment::default());
+
+    made.adjust = Adjustment {
+        origin: [0.0, -0.1, -0.25],
+        turn: [
+            0.0,
+            0.0,
+            -std::f32::consts::FRAC_1_SQRT_2,
+            std::f32::consts::FRAC_1_SQRT_2,
+        ],
+        scale: 0.5,
+    };
+    made.save().unwrap();
+    let opened = ModelProject::open(&root.join("box")).unwrap();
+    assert_eq!(opened, made);
+    let copy = model_edit::import(&opened.source_path()).unwrap();
+    assert_eq!(copy.model.meshes[0].indices.len(), 36);
+    assert!(copy.missing.is_empty(), "{:?}", copy.missing);
+    assert_eq!(
+        project::list(&root)
+            .iter()
+            .map(|found| found.name.as_str())
+            .collect::<Vec<_>>(),
+        ["box"]
+    );
+
+    assert!(ModelProject::create(&root, "box", &models.join("box.fbx"), &[]).is_err());
+    for name in ["Box", "box.v2", ""] {
+        assert!(project::name_problem(name).is_some(), "{name:?}");
+        assert!(ModelProject::create(&root, name, &models.join("box.fbx"), &[]).is_err());
+    }
+    std::fs::create_dir_all(root.join("away")).unwrap();
+    std::fs::write(
+        root.join("away/model.toml"),
+        "name = \"away\"\nsource = \"../box/source/box.fbx\"\n",
+    )
+    .unwrap();
+    assert!(ModelProject::open(&root.join("away")).is_err());
+
+    std::fs::remove_dir_all(&root).unwrap();
+}

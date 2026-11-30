@@ -33,6 +33,7 @@ use vfs::Game;
 use vfs::resolver::TextureQuality;
 
 use crate::model_list::{self, Listed};
+use model_edit::project::{Adjustment, ModelProject};
 
 /// How far the camera turns for each pixel the mouse is dragged, radians.
 const TURN_PER_PIXEL: f32 = 0.008;
@@ -173,6 +174,9 @@ impl Layout {
 /// What `--models` and `edit compare` take in place of a game, for a model
 /// read from a file of another program.
 const FILE_KEY: &str = "fbx";
+/// What `--models` and `edit compare` take in place of a game, for a model
+/// project (`model_edit::project`).
+const PROJECT_KEY: &str = "project";
 
 /// Where a model the viewer shows comes from.
 enum From {
@@ -214,6 +218,23 @@ impl Adjust {
             * Mat4::from_translation(-self.origin)
     }
 
+    /// The adjustment a model project keeps.
+    fn from_saved(saved: Adjustment) -> Adjust {
+        Adjust {
+            origin: Vec3::from_array(saved.origin),
+            turn: Quat::from_array(saved.turn).normalize(),
+            scale: saved.scale,
+        }
+    }
+
+    fn to_saved(self) -> Adjustment {
+        Adjustment {
+            origin: self.origin.to_array(),
+            turn: self.turn.to_array(),
+            scale: self.scale,
+        }
+    }
+
     /// The adjustment that keeps this one's turn and scale and makes the
     /// point now shown at `shown` the origin.
     fn with_origin_at(self, shown: Vec3) -> Adjust {
@@ -250,6 +271,12 @@ struct Part {
     /// A model from a file: how it is fitted to the games. Always the
     /// default for a game's model.
     adjust: Adjust,
+    /// A model from a file: the texture files read beside it, which a new
+    /// project copies.
+    texture_files: Vec<std::path::PathBuf>,
+    /// A model from a file kept in a model project: that project. Each
+    /// adjustment is saved into it at once.
+    project: Option<ModelProject>,
 }
 
 impl Part {
@@ -287,6 +314,8 @@ impl Part {
             facts: Facts::of(&scene),
             scene,
             adjust: Adjust::default(),
+            texture_files: Vec::new(),
+            project: None,
         })
     }
 
@@ -320,7 +349,22 @@ impl Part {
             facts: Facts::of(&scene),
             scene,
             adjust: Adjust::default(),
+            texture_files: imported.texture_files,
+            project: None,
         })
+    }
+
+    /// The model project named `name`, its model read from its copy of the
+    /// source file and shown as the project adjusts it.
+    fn from_project(name: &str) -> Result<Part, String> {
+        let root = model_edit::project::root(|var| std::env::var(var).ok())
+            .ok_or("no folder for model projects: set KJK_MODEL_PROJECTS or KJK_HOME")?;
+        let project = ModelProject::open(&root.join(name))?;
+        let source = project.source_path();
+        let mut part = Part::import(&source.display().to_string())?;
+        part.set_adjust(Adjust::from_saved(project.adjust));
+        part.project = Some(project);
+        Ok(part)
     }
 
     /// A model named as `--models` and `edit compare` name it: `fbx` and a
@@ -328,6 +372,9 @@ impl Part {
     fn open(key: &str, name: &str, level: Option<&str>) -> Result<Part, String> {
         if key.eq_ignore_ascii_case(FILE_KEY) {
             return Part::import(name);
+        }
+        if key.eq_ignore_ascii_case(PROJECT_KEY) {
+            return Part::from_project(name);
         }
         let game = Game::from_key(&key.to_ascii_lowercase())
             .ok_or(format!("{key} is not k1, tsl, ja or {FILE_KEY}"))?;
@@ -365,7 +412,10 @@ impl Part {
         match (&self.from, &self.level) {
             (From::Game(game), Some(level)) => format!("{}, level {level}", game_label(*game)),
             (From::Game(game), None) => game_label(*game).to_string(),
-            (From::File { .. }, _) => "File".to_string(),
+            (From::File { .. }, _) => match &self.project {
+                Some(project) => format!("Model project {}", project.name),
+                None => "File".to_string(),
+            },
         }
     }
 }
@@ -456,6 +506,8 @@ pub struct ModelView {
     /// as typed.
     scale_typed: f32,
     origin_typed: [f32; 3],
+    /// The name typed for a new model project.
+    project_typed: String,
     /// The Compare field: where from, and the name or the path typed.
     compare_from: CompareFrom,
     compare_name: String,
@@ -494,6 +546,7 @@ pub fn open(
         grid_stale: true,
         scale_typed: 1.0,
         origin_typed: [0.0; 3],
+        project_typed: String::new(),
         compare_from,
         compare_name: String::new(),
         message: None,
@@ -505,6 +558,9 @@ pub fn open(
         headless: false,
         to_picker: false,
     };
+    if let Some(at) = view.adjustable() {
+        view.scale_typed = view.parts[at].adjust.scale;
+    }
     let scene = view.compose();
     view.shown = Facts::of(&scene);
     view.orbit = view.shown.framing();
@@ -629,10 +685,44 @@ impl ModelView {
             .find(|(index, _)| *index != at)
             .map(|(_, part)| part);
         let adjust = change(&self.parts[at], other)?;
-        self.parts[at].set_adjust(adjust);
+        let part = &mut self.parts[at];
+        part.set_adjust(adjust);
+        let saved = match &mut part.project {
+            Some(project) => {
+                project.adjust = adjust.to_saved();
+                project.save()
+            }
+            None => Ok(()),
+        };
         self.scale_typed = adjust.scale;
         self.recompose();
-        Ok(())
+        saved.map_err(|why| format!("Failed to save project: {why}"))
+    }
+
+    /// The model from a file kept as a new model project named `name`,
+    /// with its adjustment as it is now. What to say when it is made.
+    fn create_project(&mut self, name: &str) -> Result<String, String> {
+        let at = (self.adjustable()).ok_or("only a model from a file can be kept as a project")?;
+        let part = &mut self.parts[at];
+        if let Some(project) = &part.project {
+            return Err(format!(
+                "The model is kept in model project {} already.",
+                project.name
+            ));
+        }
+        let root = model_edit::project::root(|var| std::env::var(var).ok())
+            .ok_or("no folder for model projects: set KJK_MODEL_PROJECTS or KJK_HOME")?;
+        let mut project = ModelProject::create(
+            &root,
+            name,
+            std::path::Path::new(&part.name),
+            &part.texture_files,
+        )?;
+        project.adjust = part.adjust.to_saved();
+        project.save()?;
+        let folder = project.folder.display().to_string();
+        part.project = Some(project);
+        Ok(format!("Model project {name} created in {folder}."))
     }
 
     /// The adjustment command of `words`: `scale FACTOR`, `scale length
@@ -712,6 +802,9 @@ impl ModelView {
                     self.adjust(|part, _| Ok(part.adjust.with_origin_at(point)))
                 }),
             ["reset"] => self.adjust(|_, _| Ok(Adjust::default())),
+            ["project", "create", name] => self.create_project(name).map(|done| {
+                self.message = Some(done);
+            }),
             _ => return None,
         };
         Some(done)
@@ -1228,6 +1321,44 @@ fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
 /// `asked`.
 fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
     ui.strong("Adjust");
+    let project = (view.adjustable())
+        .and_then(|at| view.parts[at].project.as_ref())
+        .map(|project| (project.name.clone(), project.folder.display().to_string()));
+    match project {
+        Some((name, folder)) => {
+            ui.label(format!("Model project {name}"))
+                .on_hover_text(folder);
+            ui.label(egui::RichText::new("Every change is saved in the project at once.").weak());
+        }
+        None => {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut view.project_typed)
+                        .hint_text("Project name")
+                        .desired_width(160.0),
+                );
+                let problem = model_edit::project::name_problem(&view.project_typed);
+                if ui
+                    .add_enabled(problem.is_none(), egui::Button::new("Create project"))
+                    .on_hover_text(
+                        "Keep this model and its adjustment as a model project of its own.",
+                    )
+                    .on_disabled_hover_text(
+                        "Enter a name: lowercase letters, digits, hyphens and underscores.",
+                    )
+                    .clicked()
+                {
+                    asked.push(format!("project create {}", view.project_typed));
+                }
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Changes are lost when the viewer closes, until a project is created.",
+                )
+                .weak(),
+            );
+        }
+    }
     let two = view.parts.len() > 1;
     ui.horizontal(|ui| {
         ui.label("Scale");
@@ -1509,6 +1640,10 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "game": part.key(),
             "name": part.name,
             "level": part.level,
+            "project": part.project.as_ref().map(|project| serde_json::json!({
+                "name": project.name,
+                "folder": project.folder,
+            })),
             "adjust": {
                 "scale": part.adjust.scale,
                 "turn": part.adjust.turn.to_array(),

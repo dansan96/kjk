@@ -367,7 +367,10 @@ The picker takes `models` and `levels` (the list to show), `tab GAME`,
 `kind KIND` or `kind all`, `search TEXT`, `model NAME` (selects a model of
 the tab's game), `view` (opens the selected model in the viewer), and the
 level commands `open GAME MODULE [PROJECT]` and `new GAME BASE NAME`.
-`import PATH` opens the FBX file at `PATH` in the viewer. It
+`import PATH` opens the FBX file at `PATH` in the viewer, and
+`model-project NAME` opens a model project. `model_projects` in
+`live.json` lists the model projects, each with its `name`, `folder` and
+`source`. It
 also takes `list [GAME]`, which writes `models.json`: every model of that
 game, or of the tab's game, with its `name`, `kind`, `level` and
 `from_mod`, and `done` saying whether the list is whole. Send `list` again
@@ -407,7 +410,12 @@ longest side as long as the other model's), `scale length METERS` (its
 longest side that long), `turn x|y|z DEGREES` (around the origin, any
 angle), `origin center`, `origin bottom` (the middle of its box's
 bottom), `origin X Y Z` (the point now shown there becomes the origin)
-and `reset`. Each frames the camera again, as a change of models does. A
+and `reset`. `project create NAME` keeps the model from a file as a model
+project (`docs/LEVEL-EDIT.md`, "Model projects"), and from then on each
+adjustment is saved in it at once. A model's `project` in `live.json`
+gives the project's `name` and `folder`, or is null. `compare project
+NAME` and `--models project NAME` show a project. Each frames the camera
+again, as a change of models does. A
 command that would leave no model from a file to fit, a scale of 0 or
 less or past 1000, and an axis that is not x, y or z are refused. For a
 weapon, the origin is the grip, as the games hold their weapons by it.

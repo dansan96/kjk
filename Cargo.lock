@@ -4385,6 +4385,8 @@ version = "0.0.0"
 dependencies = [
  "asset_odyssey",
  "image",
+ "store",
+ "toml_edit",
  "ufbx",
 ]
 

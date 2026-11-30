@@ -14065,6 +14065,14 @@ fn model_fbx_written() {
 /// are there with their parents (the model's node, then `bone_a`) and their
 /// places (1 m up, and 1 m up and 0.5 m along Y), and each vertex is moved
 /// by the same bones with the same weights, within 0.0001.
+///
+/// The model also has a weapon node `rhand` 0.1 m along `bone_b`'s X, a
+/// `headhook` 0.5 m above `bone_a`, and an empty node `loose` under the
+/// model's node, outside the skeleton. Read back, `rhand` hangs under
+/// `bone_b` at (0, 0.6, 1), where the bone's turn puts it, and `headhook`
+/// under `bone_a` at (0, 0, 1.5), and it is the model's one hook. `loose`
+/// comes back under the model's node at (0.3, 0, 0), as kjk's export marks
+/// every empty node of a model as one of the body.
 #[test]
 fn model_fbx_skin_written() {
     use asset_odyssey::model::{IDENTITY, MeshIr, ModelIr, NodeIr, SkinIr};
@@ -14097,6 +14105,9 @@ fn model_fbx_skin_written() {
                 [0.0, 0.5, 0.0],
                 [0.0, 0.0, quarter, quarter],
             ),
+            node("rhand", Some(2), [0.1, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+            node("headhook", Some(1), [0.0, 0.0, 0.5], [0.0, 0.0, 0.0, 1.0]),
+            node("loose", Some(0), [0.3, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
         ],
         meshes: vec![MeshIr {
             node: 0,
@@ -14167,6 +14178,23 @@ fn model_fbx_skin_written() {
         "{:?}",
         place(b)
     );
+    // The empty nodes under the bones come back under them, at their
+    // places; the one outside the skeleton does not.
+    let (hand, hook) = (index("rhand"), index("headhook"));
+    assert_eq!(nodes[hand].parent, Some(b));
+    assert_eq!(nodes[hook].parent, Some(a));
+    assert!(!nodes[hand].animated, "an empty node is no bone");
+    let at =
+        |node: usize, wanted: [f32; 3]| place(node).iter().zip(wanted).all(|(x, y)| near(*x, y));
+    assert!(at(hand, [0.0, 0.6, 1.0]), "{:?}", place(hand));
+    assert!(at(hook, [0.0, 0.0, 1.5]), "{:?}", place(hook));
+    // kjk's export marks every empty node of a model, so the one beside
+    // the skeleton comes back too, under the model's node.
+    let loose = index("loose");
+    assert_eq!(nodes[loose].parent, Some(0));
+    assert!(at(loose, [0.3, 0.0, 0.0]), "{:?}", place(loose));
+    assert_eq!(read.hooks.len(), 1);
+    assert_eq!(read.hooks[0].0, "headhook");
 
     let mesh = &read.model.meshes[0];
     let skin = mesh.skin.as_ref().expect("the mesh is skinned");

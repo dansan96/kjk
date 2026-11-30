@@ -305,6 +305,10 @@ pub enum Custom {
 /// `bullethook`.
 pub const ROLE: &str = "kjk_role";
 pub const HOOK_ROLE: &str = "hook";
+/// The role of any other empty node of a KOTOR model, such as a weapon
+/// node (`rhand`) or a dummy (`impact`): one the game finds by its name, to
+/// be kept under its bone.
+pub const NODE_ROLE: &str = "node";
 /// The custom properties of a mesh's KOTOR settings: its self-illumination
 /// color (three numbers from 0 to 1, as text), its transparency hint, whether
 /// it casts a shadow (1 or 0), and its alpha.
@@ -1182,10 +1186,19 @@ fn model_files(
         node.bone = bone && node.mesh.is_none();
     }
     // A node with no mesh, named as the games name their hooks, is a hook.
-    for node in &mut scene.nodes {
-        if node.mesh.is_none() && node.name.to_ascii_lowercase().ends_with("hook") {
-            node.custom = vec![(ROLE.to_string(), Custom::Text(HOOK_ROLE.to_string()))];
+    // Any other empty node that is no bone is marked as a node of its own,
+    // so a skeleton read back keeps it under its bone.
+    // The model's own node (the first) is the model, not a node of it.
+    for node in scene.nodes.iter_mut().skip(1) {
+        if node.mesh.is_some() || node.bone {
+            continue;
         }
+        let role = if node.name.to_ascii_lowercase().ends_with("hook") {
+            HOOK_ROLE
+        } else {
+            NODE_ROLE
+        };
+        node.custom = vec![(ROLE.to_string(), Custom::Text(role.to_string()))];
     }
     files.insert(0, (model_file(&model.name), scene.fbx()));
     Ok(files)

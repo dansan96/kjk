@@ -403,7 +403,9 @@ panel:
 
 - A hook's empty object has `kjk_role` set to `hook`. A game model's
   empty object whose name ends in `hook`, such as `bullethook`, is marked
-  the same way.
+  the same way. Every other empty object of a game model, such as a
+  weapon node (`rhand`) or a dummy (`impact`, `headconjure`), has
+  `kjk_role` set to `node`.
 - A mesh's object has its KOTOR settings: `kjk_self_illum` (its
   self-illumination color, three numbers from 0 to 1), `kjk_transparency_hint`,
   `kjk_shadow` (1 when it casts a shadow, 0 when not) and `kjk_alpha`.
@@ -435,8 +437,11 @@ new body is rigged by hand on KOTOR's own skeleton:
 4. Export with Custom Properties ticked, and open the file in the viewer.
 
 When the viewer reads an FBX file with an armature, it keeps the bones
-under their names, with their parents and places, and each mesh keeps its
-weights for them: at most four bones for each vertex, their weights made
+under their names, with their parents and places. It also keeps every
+empty object under a bone, and every empty object kjk marked, each under
+the nearest bone above it, or under the model's own node. A body rigged on
+K1's Sith trooper so keeps the trooper's weapon nodes, hooks and dummies,
+which the game needs. Each mesh keeps its weights for the bones: at most four bones for each vertex, their weights made
 to add up to one. Bones named `..._end`, which Blender's FBX export adds
 at the end of each chain, are left out. A scale on the armature, which
 Blender's export adds for its centimeters, is taken out of the bones'

@@ -148,32 +148,51 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         });
     }
 
-    // The skeleton: each bone of the file, and each node a skin binds,
-    // after the model's own node. A bone Blender adds at the end of a chain
-    // (named `_end`) moves nothing and is left out.
+    // The skeleton: each bone of the file, each node a skin binds, each
+    // empty object under one of them (a hook, a weapon node such as
+    // `rhand`, a dummy), and each empty object kjk's export marked in a
+    // file with a skeleton, after the model's own node, each under the
+    // nearest of them above it. A bone Blender adds at the end of a chain (named
+    // `_end`) moves nothing and is left out.
     let mut skeleton: Vec<(u32, NodeIr)> = Vec::new();
     let mut worlds: Vec<ufbx::Matrix> = vec![identity_matrix()];
     let binds: std::collections::HashSet<u32> = (scene.skin_clusters.iter())
         .filter_map(|cluster| cluster.bone_node.as_ref().map(|bone| bone.element.typed_id))
         .collect();
+    let has_skeleton = !binds.is_empty() || scene.nodes.iter().any(|node| node.bone.is_some());
     for node in scene.nodes.iter() {
         let name: &str = node.element.name.as_ref();
         let is_bone = node.bone.is_some() || binds.contains(&node.element.typed_id);
-        if !is_bone || node.is_root || name.to_ascii_lowercase().ends_with("_end") {
+        if node.is_root
+            || node.mesh.is_some()
+            || (is_bone && name.to_ascii_lowercase().ends_with("_end"))
+        {
             continue;
         }
         // The nearest node above it in the skeleton, else the model's node.
-        let mut parent = 0;
+        let (mut parent, mut under) = (0, false);
         let mut above = node.parent.as_ref();
         while let Some(up) = above {
             if let Some(at) = skeleton
                 .iter()
                 .position(|(id, _)| *id == up.element.typed_id)
             {
-                parent = at + 1;
+                (parent, under) = (at + 1, true);
                 break;
             }
             above = up.parent.as_ref();
+        }
+        // An empty object outside every skeleton is no part of a body,
+        // unless kjk's export marked it as a node of a body that has a
+        // skeleton (a hook or a dummy hanging from the model's own node,
+        // such as `headconjure`).
+        let marked = node
+            .element
+            .props
+            .find_prop(fbx::ROLE)
+            .is_some_and(|prop| !prop.value_str.as_ref().is_empty());
+        if !is_bone && !under && !(marked && has_skeleton) {
+            continue;
         }
         // Without its scale: Blender's FBX export scales an armature 100
         // times (its centimeters), which would shrink every bone's place in
@@ -192,7 +211,7 @@ pub fn import(path: &Path) -> Result<Imported, String> {
                 translation: [t.x as f32, t.y as f32, t.z as f32],
                 rotation: [q.x as f32, q.y as f32, q.z as f32, q.w as f32],
                 world: rows(&world),
-                animated: true,
+                animated: is_bone,
             },
         ));
         worlds.push(world);

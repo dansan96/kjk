@@ -130,9 +130,13 @@ missing.
 A drag with the left mouse button turns the camera around the model. A
 drag with the right or middle button moves the point the camera turns
 around. The wheel moves the camera closer or further. F frames the model
-again. In a script, `edit frame` frames the model, and `edit orbit YAW
-PITCH [DISTANCE]` places the camera: its angle around the model from the
-X axis and its height angle, in degrees, and its distance in meters.
+again. The point the camera turns around stands in the middle of the part
+of the window the panel leaves free, not under the panel. In a script,
+`edit frame` frames the model, and `edit orbit YAW PITCH [DISTANCE]`
+places the camera: its angle around the model from the X axis and its
+height angle, in degrees, and its distance in meters. `edit target X Y Z`
+makes the camera turn around that point, in meters, so a script can look
+closely at a hook or a grip.
 `dump` reports the model's size, box, counts, textures and the camera
 (`model_view`).
 

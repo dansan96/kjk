@@ -408,8 +408,14 @@ The viewer takes `compare GAME MODEL [LEVEL]` (shows a second model, in
 the place of one compared before; `compare fbx PATH` for a file),
 `uncompare`, `layout side` or `layout
 overlay`, `frame` (the camera frames everything shown), `orbit YAW PITCH
-[DISTANCE]`, `picker` (closes the viewer and opens the picker) and `close`
-(closes the viewer). A model that fails to load answers why and leaves
+[DISTANCE]`, `target X Y Z` (the camera turns around that point, in
+meters, without moving its angles or distance), `picker` (closes the
+viewer and opens the picker) and `close` (closes the viewer). The point
+the camera turns around is drawn in the middle of the part of the window
+the panel leaves free, not in the middle of the window. In a window of
+1920 by 1080 pixels with the panel at its default width, that middle is
+about pixel (728, 540) of `view.png`. A `pick` there picks the point the
+camera turns around. A model that fails to load answers why and leaves
 what is shown as it was. A change of models or of layout frames the
 camera again, so send `orbit` after it.
 
@@ -433,7 +439,8 @@ says that the pixel missed the model. `pick origin` and `pick hook NAME`
 without a pixel wait for the person's click, `pick off` stops waiting,
 and `picking` in `live.json` says what the next click sets. A pick works
 while a character holds the model too: with the camera framed on his
-hand, the middle pixel of `view.png` picks the point he holds. A move of the origin alone
+hand, the middle of the free part of the window picks the point he
+holds. A move of the origin alone
 that moves the model 10 cm or less keeps the camera's angles and
 distance. `hook NAME muzzle` sets a hook at the far end of the
 model's longest side, `hook NAME X Y Z` at a point as the model is

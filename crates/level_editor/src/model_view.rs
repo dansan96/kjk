@@ -771,6 +771,10 @@ pub struct ModelView {
     undo: Vec<Adjust>,
     /// The more names the Export section's field holds, as typed.
     also_typed: String,
+    /// The part of the window the panel leaves free, in physical pixels:
+    /// the camera's view is centered on it (`fit_viewport`). None until the
+    /// panel is first drawn, and in a run without a window.
+    free: Option<URect>,
     /// An export running on a thread of its own: what it will say when it
     /// is done (`export_done`).
     exporting: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Result<String, String>>>>,
@@ -892,6 +896,7 @@ pub fn open(
         gizmo_busy: false,
         undo: Vec::new(),
         also_typed: String::new(),
+        free: None,
         exporting: None,
     };
     if let Some(at) = view.adjustable() {
@@ -1067,7 +1072,7 @@ impl ModelView {
     fn pick_at(&mut self, picked: &Picked, cursor: Vec2) -> Result<String, String> {
         let (camera, eye) = self.camera.as_ref().ok_or("the view has no camera yet")?;
         let ray = camera
-            .viewport_to_world(eye, cursor)
+            .viewport_to_world(eye, cursor - viewport_corner(camera))
             .map_err(|why| format!("no ray through that point: {why:?}"))?;
         let to_game = game_to_bevy().inverse();
         let point = self.pick_point((to_game * ray.origin, to_game * *ray.direction))?;
@@ -1819,6 +1824,7 @@ pub fn install(app: &mut App, mut view: ModelView, headless: bool) {
                 gizmo_keys,
                 drag_model,
                 orbit,
+                fit_viewport,
                 place_camera,
             )
                 .chain(),
@@ -1919,6 +1925,7 @@ fn hook_labels(
     let grips = (view.compared_origins().into_iter()).map(|(name, at)| (name, at, GRIP_COLOR));
     for (name, at, [r, g, b]) in hooks.chain(grips) {
         if let Ok(spot) = camera.world_to_viewport(eye, game_to_bevy() * at) {
+            let spot = spot + viewport_corner(camera);
             painter.text(
                 egui::pos2(spot.x + 6.0, spot.y - 6.0),
                 egui::Align2::LEFT_BOTTOM,
@@ -2268,6 +2275,45 @@ fn pick_clicks(
     }
 }
 
+/// Where the camera's viewport begins in the window, in logical pixels:
+/// a point of the viewport is that far from a point of the window.
+fn viewport_corner(camera: &Camera) -> Vec2 {
+    camera
+        .logical_viewport_rect()
+        .map_or(Vec2::ZERO, |area| area.min)
+}
+
+/// The camera's view centered on the part of the window the panel leaves
+/// free, so the models are framed in the middle of what is seen and not
+/// under the panel. The camera still draws the whole window, as egui draws
+/// the panel through it. Its picture is a part of a larger one, whose
+/// middle is the free part's middle (`SubCameraView`).
+fn fit_viewport(
+    view: Res<ModelView>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    mut cameras: Query<&mut Camera, With<FlyCamera>>,
+) {
+    let (Some(free), Ok(window)) = (view.free, windows.single()) else {
+        return;
+    };
+    let whole = UVec2::new(window.physical_width(), window.physical_height()).max(UVec2::ONE);
+    let middle = ((free.min + free.max).as_vec2() / 2.0).min(whole.as_vec2());
+    // The larger picture reaches as far past the middle on each side as the
+    // window does on its farther side.
+    let half = middle.max(whole.as_vec2() - middle);
+    let full = (half * 2.0).ceil().as_uvec2().max(UVec2::ONE);
+    let sub = bevy::camera::SubCameraView {
+        full_size: full,
+        offset: full.as_vec2() / 2.0 - middle,
+        size: whole,
+    };
+    for mut camera in &mut cameras {
+        if camera.sub_camera_view != Some(sub) {
+            camera.sub_camera_view = Some(sub);
+        }
+    }
+}
+
 fn place_camera(view: Res<ModelView>, mut cameras: Query<&mut Transform, With<FlyCamera>>) {
     let transform = view.orbit.transform();
     for mut camera in &mut cameras {
@@ -2289,7 +2335,8 @@ fn commands(
     }
 }
 
-/// One of the viewer's commands. `frame` frames the models again.
+/// One of the viewer's commands. `frame` frames the models again, and
+/// `target X Y Z` turns the camera around that point (game space, meters).
 /// `orbit YAW PITCH [DISTANCE]` places the camera: its turn around the
 /// models from the +X axis and its height angle in degrees, and its
 /// distance in meters. `compare GAME MODEL [LEVEL]` shows a second model,
@@ -2311,6 +2358,9 @@ fn command(
     };
     match words {
         ["frame"] => view.orbit = view.framing(),
+        ["target", x, y, z] => {
+            view.orbit.target = Vec3::new(number(x)?, number(y)?, number(z)?);
+        }
         ["compare", key, name, rest @ ..] => view.compare(key, name, rest.first().copied())?,
         ["uncompare"] => view.stop_comparing(),
         ["layout", "side"] => view.set_layout(Layout::SideBySide),
@@ -2587,6 +2637,14 @@ fn window(
             });
         });
     let free = root.available_rect_before_wrap();
+    let pixels = ctx.pixels_per_point();
+    let (low, high) = (free.min, free.max);
+    view.free = Some(URect::new(
+        (low.x * pixels).round().max(0.0) as u32,
+        (low.y * pixels).round().max(0.0) as u32,
+        (high.x * pixels).round().max(0.0) as u32,
+        (high.y * pixels).round().max(0.0) as u32,
+    ));
     hook_labels(&ctx, view, &cameras, free);
     view.pointer_on_panel = ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui();
     view.keys_on_panel = ctx.egui_wants_keyboard_input();

@@ -1,0 +1,917 @@
+//! Models written as binary FBX 7.4, for Blender and other programs
+//! (`docs/LEVEL-EDIT.md`, "Exporting to FBX").
+//!
+//! A binary FBX file is a tree of records. Each record has a name, a list
+//! of values (numbers, strings, raw bytes, or arrays of numbers) and the
+//! records nested in it. `Record` builds such a tree and `binary` writes it
+//! as the format lays it out: a 27-byte header, the top-level records, an
+//! empty record that ends them, and a footer.
+//!
+//! On top of that tree an FBX scene is a set of objects (models, meshes,
+//! materials, textures and videos) and the links between them. `Scene`
+//! holds what kjk writes: nodes in a tree, each with its place and turn
+//! and perhaps a mesh, and materials with their maps. `Scene::fbx` lays it
+//! out as the objects and links that ufbx and Blender read.
+//!
+//! The scene is in meters with Z up and X to the right, as the KOTOR games
+//! are. The file says so (`UnitScaleFactor` 100, `UpAxis` 2), so Blender
+//! shows a model at its true size, the right way up. Texture places count
+//! up from the image's bottom row, as FBX keeps them, and the textures are
+//! PNG files beside the model, written top row first.
+
+use std::collections::BTreeMap;
+
+use asset_odyssey::model::ModelIr;
+use asset_odyssey::texture::TextureIr;
+
+use crate::MapKind;
+use crate::project::ModelProject;
+
+/// The FBX version written: 7.4, which ufbx and Blender read.
+const VERSION: u32 = 7400;
+/// What the file says made it.
+const CREATOR: &str = "kjk model workbench";
+
+/// A value of a record.
+#[derive(Debug, Clone)]
+enum Value {
+    Bool(bool),
+    I32(i32),
+    I64(i64),
+    F64(f64),
+    Text(String),
+    Raw(Vec<u8>),
+    I32s(Vec<i32>),
+    F64s(Vec<f64>),
+}
+
+impl From<&str> for Value {
+    fn from(text: &str) -> Value {
+        Value::Text(text.to_string())
+    }
+}
+
+impl From<String> for Value {
+    fn from(text: String) -> Value {
+        Value::Text(text)
+    }
+}
+
+impl From<i32> for Value {
+    fn from(number: i32) -> Value {
+        Value::I32(number)
+    }
+}
+
+impl From<i64> for Value {
+    fn from(number: i64) -> Value {
+        Value::I64(number)
+    }
+}
+
+impl From<f64> for Value {
+    fn from(number: f64) -> Value {
+        Value::F64(number)
+    }
+}
+
+/// A record of the tree: its name, its values and the records nested in it.
+#[derive(Debug, Clone)]
+struct Record {
+    name: &'static str,
+    values: Vec<Value>,
+    nested: Vec<Record>,
+}
+
+impl Record {
+    fn new(name: &'static str, values: Vec<Value>) -> Record {
+        Record {
+            name,
+            values,
+            nested: Vec::new(),
+        }
+    }
+
+    fn with(mut self, nested: Record) -> Record {
+        self.nested.push(nested);
+        self
+    }
+
+    fn with_all(mut self, nested: impl IntoIterator<Item = Record>) -> Record {
+        self.nested.extend(nested);
+        self
+    }
+}
+
+/// A record holding one value.
+fn one(name: &'static str, value: impl Into<Value>) -> Record {
+    Record::new(name, vec![value.into()])
+}
+
+/// A property of a `Properties70` record: its name, its type as FBX names
+/// it twice, its flags, and its values.
+fn property(name: &str, kind: &str, label: &str, values: Vec<Value>) -> Record {
+    let mut all: Vec<Value> = vec![name.into(), kind.into(), label.into(), "A".into()];
+    all.extend(values);
+    Record::new("P", all)
+}
+
+/// A property that is not animated (no `A` flag), as the scene's settings
+/// are.
+fn setting(name: &str, kind: &str, label: &str, value: Value) -> Record {
+    Record::new(
+        "P",
+        vec![name.into(), kind.into(), label.into(), "".into(), value],
+    )
+}
+
+/// Three numbers as a property's values.
+fn three(values: [f64; 3]) -> Vec<Value> {
+    values.into_iter().map(Value::F64).collect()
+}
+
+// The binary layout.
+
+/// The array values longer than this many bytes are compressed with zlib.
+const COMPRESS_FROM: usize = 128;
+
+fn put_value(out: &mut Vec<u8>, value: &Value) {
+    let array = |out: &mut Vec<u8>, kind: u8, count: usize, bytes: Vec<u8>| {
+        out.push(kind);
+        out.extend_from_slice(&(count as u32).to_le_bytes());
+        if bytes.len() > COMPRESS_FROM {
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 6);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&packed);
+        } else {
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bytes);
+        }
+    };
+    match value {
+        Value::Bool(on) => {
+            out.push(b'C');
+            out.push(u8::from(*on));
+        }
+        Value::I32(number) => {
+            out.push(b'I');
+            out.extend_from_slice(&number.to_le_bytes());
+        }
+        Value::I64(number) => {
+            out.push(b'L');
+            out.extend_from_slice(&number.to_le_bytes());
+        }
+        Value::F64(number) => {
+            out.push(b'D');
+            out.extend_from_slice(&number.to_le_bytes());
+        }
+        Value::Text(text) => {
+            out.push(b'S');
+            out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            out.extend_from_slice(text.as_bytes());
+        }
+        Value::Raw(bytes) => {
+            out.push(b'R');
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        Value::I32s(numbers) => {
+            let bytes = numbers
+                .iter()
+                .flat_map(|number| number.to_le_bytes())
+                .collect();
+            array(out, b'i', numbers.len(), bytes);
+        }
+        Value::F64s(numbers) => {
+            let bytes = numbers
+                .iter()
+                .flat_map(|number| number.to_le_bytes())
+                .collect();
+            array(out, b'd', numbers.len(), bytes);
+        }
+    }
+}
+
+/// The empty record that ends a list of nested records: 13 zero bytes in
+/// FBX 7.4.
+const END: [u8; 13] = [0; 13];
+
+/// `record` written at the end of `out`: its end's offset, its values'
+/// count and length, its name, its values, then its nested records and the
+/// empty record that ends them. A record with neither values nor nested
+/// records is ended the same way.
+fn put_record(out: &mut Vec<u8>, record: &Record) {
+    let start = out.len();
+    out.extend_from_slice(&[0; 12]);
+    out.push(record.name.len() as u8);
+    out.extend_from_slice(record.name.as_bytes());
+    let values_start = out.len();
+    for value in &record.values {
+        put_value(out, value);
+    }
+    let values_length = out.len() - values_start;
+    for nested in &record.nested {
+        put_record(out, nested);
+    }
+    if !record.nested.is_empty() || record.values.is_empty() {
+        out.extend_from_slice(&END);
+    }
+    let end = out.len() as u32;
+    out[start..start + 4].copy_from_slice(&end.to_le_bytes());
+    out[start + 4..start + 8].copy_from_slice(&(record.values.len() as u32).to_le_bytes());
+    out[start + 8..start + 12].copy_from_slice(&(values_length as u32).to_le_bytes());
+}
+
+/// The bytes the FBX footer ends with, after the version and its padding.
+const FOOTER_MAGIC: [u8; 16] = [
+    0xf8, 0x5a, 0x8c, 0x6a, 0xde, 0xf5, 0xd9, 0x7e, 0xec, 0xe9, 0x0c, 0xe3, 0x75, 0x8f, 0x29, 0x0b,
+];
+
+/// The top-level `records` as a binary FBX 7.4 file.
+fn binary(records: &[Record]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"Kaydara FBX Binary  \x00\x1a\x00");
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    for record in records {
+        put_record(&mut out, record);
+    }
+    out.extend_from_slice(&END);
+    // The footer: an identifying block, padding to a multiple of 16 bytes,
+    // the version, 120 zero bytes and the closing bytes.
+    out.extend_from_slice(&[0xfa, 0xbc, 0xab, 0x09, 0xd0, 0xc8, 0xd4, 0x66]);
+    out.extend_from_slice(&[0xb1, 0x76, 0xfb, 0x83, 0x1c, 0xf7, 0x26, 0x7e]);
+    let pad = (16 - out.len() % 16) % 16;
+    out.extend(std::iter::repeat_n(0u8, if pad == 0 { 16 } else { pad }));
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.extend_from_slice(&[0; 120]);
+    out.extend_from_slice(&FOOTER_MAGIC);
+    out
+}
+
+// The scene.
+
+/// A mesh of a node: its vertices, each with a normal and one or two
+/// texture places, its triangles, and its material (an index into
+/// `Scene::materials`). Texture places count up from the image's bottom
+/// row, as FBX keeps them.
+#[derive(Debug, Clone, Default)]
+pub struct Mesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uv: Vec<[f32; 2]>,
+    /// A second set of texture places, such as a lightmap's. Empty when
+    /// the mesh has none.
+    pub uv2: Vec<[f32; 2]>,
+    pub triangles: Vec<[u32; 3]>,
+    pub material: usize,
+}
+
+/// A node of the scene's tree: its name, its parent (an index into
+/// `Scene::nodes`, before it), its place and turn (a quaternion, x y z w)
+/// in its parent's space, and its mesh. A node without a mesh is an empty
+/// object in Blender, such as a hook.
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub mesh: Option<Mesh>,
+}
+
+/// A map of a material, and the FBX property that links it: its color,
+/// normal, metallic or roughness map, as Blender's FBX writer and reader
+/// name them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    Color,
+    Normal,
+    Metallic,
+    Roughness,
+}
+
+impl Slot {
+    fn property(self) -> &'static str {
+        match self {
+            Slot::Color => "DiffuseColor",
+            Slot::Normal => "NormalMap",
+            Slot::Metallic => "ReflectionFactor",
+            Slot::Roughness => "ShininessExponent",
+        }
+    }
+
+    /// The slot a map of `kind` goes into, if any.
+    pub fn of(kind: MapKind) -> Option<Slot> {
+        match kind {
+            MapKind::Color => Some(Slot::Color),
+            MapKind::Normal => Some(Slot::Normal),
+            MapKind::Metallic => Some(Slot::Metallic),
+            MapKind::Roughness => Some(Slot::Roughness),
+            MapKind::Other => None,
+        }
+    }
+}
+
+/// A material: its name, its color, and the file of each map it has, by
+/// name beside the FBX file.
+#[derive(Debug, Clone)]
+pub struct Material {
+    pub name: String,
+    pub color: [f32; 3],
+    pub maps: Vec<(Slot, String)>,
+}
+
+/// What kjk writes as FBX.
+#[derive(Debug, Clone, Default)]
+pub struct Scene {
+    pub nodes: Vec<Node>,
+    pub materials: Vec<Material>,
+}
+
+/// An object's name as FBX writes it: the name, two separator bytes, and
+/// the object's class.
+fn object_name(name: &str, class: &str) -> String {
+    format!("{name}\u{0}\u{1}{class}")
+}
+
+/// A quaternion (x y z w) as FBX's rotation: degrees about X, then Y, then
+/// Z (the turn is Z × Y × X).
+fn euler_degrees([x, y, z, w]: [f32; 4]) -> [f64; 3] {
+    let [x, y, z, w] = [x, y, z, w].map(f64::from);
+    let length = (x * x + y * y + z * z + w * w).sqrt().max(f64::EPSILON);
+    let [x, y, z, w] = [x, y, z, w].map(|value| value / length);
+    let m20 = 2.0 * (x * z - w * y);
+    let (about_x, about_y, about_z) = if m20.abs() < 0.999_999 {
+        (
+            (2.0 * (y * z + w * x)).atan2(1.0 - 2.0 * (x * x + y * y)),
+            (-m20).asin(),
+            (2.0 * (x * y + w * z)).atan2(1.0 - 2.0 * (y * y + z * z)),
+        )
+    } else {
+        // Turned a quarter about Y: only X and Z together are known.
+        (
+            0.0,
+            (-m20).signum() * std::f64::consts::FRAC_PI_2,
+            (-2.0 * (x * y - w * z)).atan2(1.0 - 2.0 * (x * x + z * z)),
+        )
+    };
+    [about_x, about_y, about_z].map(f64::to_degrees)
+}
+
+impl Scene {
+    /// The scene as a binary FBX 7.4 file.
+    pub fn fbx(&self) -> Vec<u8> {
+        let mut next_id: i64 = 1_000_000;
+        let mut id = || {
+            next_id += 1;
+            next_id
+        };
+        let mut objects = Vec::new();
+        let mut links: Vec<Record> = Vec::new();
+        let link = |child: i64, parent: i64| {
+            Record::new("C", vec!["OO".into(), child.into(), parent.into()])
+        };
+
+        let material_ids: Vec<i64> = self.materials.iter().map(|_| id()).collect();
+        let mut used_materials = vec![false; self.materials.len()];
+        let mut counts: BTreeMap<&'static str, i32> = BTreeMap::new();
+        let mut count = |kind: &'static str| *counts.entry(kind).or_insert(0) += 1;
+
+        let node_ids: Vec<i64> = self.nodes.iter().map(|_| id()).collect();
+        for (at, node) in self.nodes.iter().enumerate() {
+            let kind = if node.mesh.is_some() { "Mesh" } else { "Null" };
+            let place = node.translation.map(f64::from);
+            let turn = euler_degrees(node.rotation);
+            objects.push(
+                Record::new(
+                    "Model",
+                    vec![
+                        node_ids[at].into(),
+                        object_name(&node.name, "Model").into(),
+                        kind.into(),
+                    ],
+                )
+                .with(one("Version", 232))
+                .with(Record::new("Properties70", Vec::new()).with_all([
+                    property("Lcl Translation", "Lcl Translation", "", three(place)),
+                    property("Lcl Rotation", "Lcl Rotation", "", three(turn)),
+                    property("Lcl Scaling", "Lcl Scaling", "", three([1.0; 3])),
+                ]))
+                .with(Record::new("Shading", vec![Value::Bool(true)]))
+                .with(one("Culling", "CullingOff")),
+            );
+            count("Model");
+            let parent = node.parent.and_then(|parent| node_ids.get(parent).copied());
+            links.push(link(node_ids[at], parent.unwrap_or(0)));
+            if let Some(mesh) = &node.mesh {
+                let geometry = id();
+                objects.push(geometry_record(geometry, &node.name, mesh));
+                count("Geometry");
+                links.push(link(geometry, node_ids[at]));
+                if let Some(&material) = material_ids.get(mesh.material) {
+                    links.push(link(material, node_ids[at]));
+                    used_materials[mesh.material] = true;
+                }
+            }
+        }
+
+        for (at, material) in self.materials.iter().enumerate() {
+            if !used_materials[at] {
+                continue;
+            }
+            let [r, g, b] = material.color.map(f64::from);
+            objects.push(
+                Record::new(
+                    "Material",
+                    vec![
+                        material_ids[at].into(),
+                        object_name(&material.name, "Material").into(),
+                        "".into(),
+                    ],
+                )
+                .with(one("Version", 102))
+                .with(one("ShadingModel", "phong"))
+                .with(one("MultiLayer", 0))
+                .with(Record::new("Properties70", Vec::new()).with_all([
+                    property("DiffuseColor", "Color", "", three([r, g, b])),
+                    property("DiffuseFactor", "Number", "", vec![1.0.into()]),
+                ])),
+            );
+            count("Material");
+            for (slot, file) in &material.maps {
+                let (texture, video) = (id(), id());
+                let stem = file
+                    .rsplit_once('.')
+                    .map_or(file.as_str(), |(stem, _)| stem);
+                objects.push(
+                    Record::new(
+                        "Video",
+                        vec![
+                            video.into(),
+                            object_name(stem, "Video").into(),
+                            "Clip".into(),
+                        ],
+                    )
+                    .with(one("Type", "Clip"))
+                    .with(Record::new("Properties70", Vec::new()).with(setting(
+                        "Path",
+                        "KString",
+                        "XRefUrl",
+                        file.as_str().into(),
+                    )))
+                    .with(one("UseMipMap", 0))
+                    .with(one("Filename", file.as_str()))
+                    .with(one("RelativeFilename", file.as_str())),
+                );
+                count("Video");
+                objects.push(
+                    Record::new(
+                        "Texture",
+                        vec![
+                            texture.into(),
+                            object_name(stem, "Texture").into(),
+                            "".into(),
+                        ],
+                    )
+                    .with(one("Type", "TextureVideoClip"))
+                    .with(one("Version", 202))
+                    .with(one("TextureName", object_name(stem, "Texture")))
+                    .with(Record::new("Properties70", Vec::new()).with(setting(
+                        "UseMaterial",
+                        "bool",
+                        "",
+                        Value::I32(1),
+                    )))
+                    .with(one("Media", object_name(stem, "Video")))
+                    .with(one("FileName", file.as_str()))
+                    .with(one("RelativeFilename", file.as_str()))
+                    .with(Record::new(
+                        "ModelUVTranslation",
+                        vec![0.0.into(), 0.0.into()],
+                    ))
+                    .with(Record::new("ModelUVScaling", vec![1.0.into(), 1.0.into()]))
+                    .with(one("Texture_Alpha_Source", "None"))
+                    .with(Record::new(
+                        "Cropping",
+                        vec![0.into(), 0.into(), 0.into(), 0.into()],
+                    )),
+                );
+                count("Texture");
+                links.push(link(video, texture));
+                links.push(Record::new(
+                    "C",
+                    vec![
+                        "OP".into(),
+                        texture.into(),
+                        material_ids[at].into(),
+                        slot.property().into(),
+                    ],
+                ));
+            }
+        }
+
+        let total: i32 = counts.values().sum::<i32>() + 1;
+        let mut definitions = Record::new("Definitions", Vec::new())
+            .with(one("Version", 100))
+            .with(one("Count", total))
+            .with(Record::new("ObjectType", vec!["GlobalSettings".into()]).with(one("Count", 1)));
+        for (kind, count) in &counts {
+            definitions = definitions
+                .with(Record::new("ObjectType", vec![(*kind).into()]).with(one("Count", *count)));
+        }
+
+        let header = Record::new("FBXHeaderExtension", Vec::new())
+            .with(one("FBXHeaderVersion", 1003))
+            .with(one("FBXVersion", VERSION as i32))
+            .with(one("EncryptionType", 0))
+            .with(one("Creator", CREATOR));
+        let axis = |name: &str, value: i32| setting(name, "int", "Integer", Value::I32(value));
+        let scale = |name: &str| setting(name, "double", "Number", Value::F64(100.0));
+        let global = Record::new("GlobalSettings", Vec::new())
+            .with(one("Version", 1000))
+            .with(Record::new("Properties70", Vec::new()).with_all([
+                axis("UpAxis", 2),
+                axis("UpAxisSign", 1),
+                axis("FrontAxis", 1),
+                axis("FrontAxisSign", -1),
+                axis("CoordAxis", 0),
+                axis("CoordAxisSign", 1),
+                axis("OriginalUpAxis", 2),
+                axis("OriginalUpAxisSign", 1),
+                scale("UnitScaleFactor"),
+                scale("OriginalUnitScaleFactor"),
+            ]));
+        let documents = Record::new("Documents", Vec::new())
+            .with(one("Count", 1))
+            .with(
+                Record::new("Document", vec![id().into(), "".into(), "Scene".into()])
+                    .with(Record::new("Properties70", Vec::new()))
+                    .with(one("RootNode", 0i64)),
+            );
+        binary(&[
+            header,
+            one("FileId", Value::Raw(vec![0; 16])),
+            one("CreationTime", "1970-01-01 10:00:00:000"),
+            one("Creator", CREATOR),
+            global,
+            documents,
+            Record::new("References", Vec::new()),
+            definitions,
+            Record::new("Objects", Vec::new()).with_all(objects),
+            Record::new("Connections", Vec::new()).with_all(links),
+        ])
+    }
+}
+
+/// A mesh's geometry object: its vertices, its triangles (each third
+/// corner's index written as `-(index + 1)`, as FBX ends a face), and its
+/// layers: a normal for each vertex, one or two sets of texture places,
+/// and one material for every face.
+fn geometry_record(id: i64, name: &str, mesh: &Mesh) -> Record {
+    let flat3 = |values: &[[f32; 3]]| -> Vec<f64> {
+        values.iter().flat_map(|v| v.map(f64::from)).collect()
+    };
+    let flat2 = |values: &[[f32; 2]]| -> Vec<f64> {
+        values.iter().flat_map(|v| v.map(f64::from)).collect()
+    };
+    let mut corners: Vec<i32> = Vec::with_capacity(mesh.triangles.len() * 3);
+    for &[a, b, c] in &mesh.triangles {
+        corners.extend([a as i32, b as i32, -(c as i32) - 1]);
+    }
+    // One normal for each vertex, as kjk's vertices have, so a program
+    // that joins corners by their normal joins them as kjk had them.
+    let normals: Vec<[f32; 3]> = (0..mesh.positions.len())
+        .map(|vertex| mesh.normals.get(vertex).copied().unwrap_or([0.0, 0.0, 1.0]))
+        .collect();
+    let uv_indices: Vec<i32> = mesh
+        .triangles
+        .iter()
+        .flat_map(|corner| corner.map(|vertex| vertex as i32))
+        .collect();
+    let uv_layer = |index: i32, set: &str, places: &[[f32; 2]]| {
+        Record::new("LayerElementUV", vec![index.into()])
+            .with(one("Version", 101))
+            .with(one("Name", set))
+            .with(one("MappingInformationType", "ByPolygonVertex"))
+            .with(one("ReferenceInformationType", "IndexToDirect"))
+            .with(Record::new("UV", vec![Value::F64s(flat2(places))]))
+            .with(Record::new(
+                "UVIndex",
+                vec![Value::I32s(uv_indices.clone())],
+            ))
+    };
+    let element = |kind: &str, index: i32| {
+        Record::new("LayerElement", Vec::new())
+            .with(one("Type", kind))
+            .with(one("TypedIndex", index))
+    };
+    let mut record = Record::new(
+        "Geometry",
+        vec![
+            id.into(),
+            object_name(name, "Geometry").into(),
+            "Mesh".into(),
+        ],
+    )
+    .with(Record::new("Properties70", Vec::new()))
+    .with(one("GeometryVersion", 124))
+    .with(Record::new(
+        "Vertices",
+        vec![Value::F64s(flat3(&mesh.positions))],
+    ))
+    .with(Record::new(
+        "PolygonVertexIndex",
+        vec![Value::I32s(corners)],
+    ))
+    .with(
+        Record::new("LayerElementNormal", vec![0.into()])
+            .with(one("Version", 101))
+            .with(one("Name", ""))
+            .with(one("MappingInformationType", "ByVertice"))
+            .with(one("ReferenceInformationType", "Direct"))
+            .with(Record::new("Normals", vec![Value::F64s(flat3(&normals))])),
+    )
+    .with(uv_layer(0, "UVMap", &mesh.uv));
+    let second = mesh.uv2.len() == mesh.positions.len() && !mesh.uv2.is_empty();
+    if second {
+        record = record.with(uv_layer(1, "LightMap", &mesh.uv2));
+    }
+    record = record
+        .with(
+            Record::new("LayerElementMaterial", vec![0.into()])
+                .with(one("Version", 101))
+                .with(one("Name", ""))
+                .with(one("MappingInformationType", "AllSame"))
+                .with(one("ReferenceInformationType", "IndexToDirect"))
+                .with(Record::new("Materials", vec![Value::I32s(vec![0])])),
+        )
+        .with(
+            Record::new("Layer", vec![0.into()])
+                .with(one("Version", 100))
+                .with(element("LayerElementNormal", 0))
+                .with(element("LayerElementMaterial", 0))
+                .with(element("LayerElementUV", 0)),
+        );
+    if second {
+        record = record.with(
+            Record::new("Layer", vec![1.into()])
+                .with(one("Version", 100))
+                .with(element("LayerElementUV", 1)),
+        );
+    }
+    record
+}
+
+// What kjk exports.
+
+/// A texture's first level as a PNG file's bytes, top row first. `bottom_up`
+/// says that the texture keeps its bottom row first, as the games' TGA and
+/// TPC textures do.
+fn texture_png(texture: &TextureIr, bottom_up: bool) -> Result<Vec<u8>, String> {
+    let decoded = texture.decoded();
+    let first = decoded.mips.first().ok_or("the texture has no pixels")?;
+    let mut image = image::RgbaImage::from_raw(decoded.width, decoded.height, first.clone())
+        .ok_or("the texture's size does not match its pixels")?;
+    if bottom_up {
+        image::imageops::flip_vertical_in_place(&mut image);
+    }
+    crate::export::png(&image::DynamicImage::ImageRgba8(image))
+}
+
+/// A file name made of `name`: letters, digits, `-` and `_` kept, anything
+/// else made `_`.
+fn file_safe(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// A model of KOTOR 1 or KOTOR 2 as FBX, with its textures as PNG files:
+/// each file's name and bytes, the FBX file first. The node tree is kept,
+/// each node with its place and turn. `textures` holds the textures the
+/// meshes name, by name, as the viewer read them. A texture not among them
+/// is left out, and its material has no map.
+pub fn game_files(
+    model: &ModelIr,
+    textures: &BTreeMap<String, TextureIr>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut scene = Scene::default();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut material_of: BTreeMap<String, usize> = BTreeMap::new();
+    for node in &model.nodes {
+        scene.nodes.push(Node {
+            name: node.name.clone(),
+            parent: node.parent,
+            translation: node.translation,
+            rotation: node.rotation,
+            mesh: None,
+        });
+    }
+    for mesh in &model.meshes {
+        if mesh.indices.is_empty() {
+            continue;
+        }
+        let key = mesh
+            .texture
+            .clone()
+            .unwrap_or_else(String::new)
+            .to_ascii_lowercase();
+        let material = match material_of.get(&key) {
+            Some(&at) => at,
+            None => {
+                let mut maps = Vec::new();
+                let named = mesh.texture.as_deref().unwrap_or("");
+                if let Some(texture) = textures.get(named).or_else(|| textures.get(&key)) {
+                    let file = format!("{}.png", file_safe(&key));
+                    files.push((file.clone(), texture_png(texture, true)?));
+                    maps.push((Slot::Color, file));
+                }
+                scene.materials.push(Material {
+                    name: if key.is_empty() {
+                        "untextured".to_string()
+                    } else {
+                        key.clone()
+                    },
+                    color: mesh.diffuse,
+                    maps,
+                });
+                material_of.insert(key, scene.materials.len() - 1);
+                scene.materials.len() - 1
+            }
+        };
+        let built = Mesh {
+            positions: mesh.positions.clone(),
+            normals: mesh.normals.clone(),
+            uv: mesh.uv1.clone(),
+            uv2: mesh.uv2.clone(),
+            triangles: mesh.indices.as_chunks::<3>().0.to_vec(),
+            material,
+        };
+        // A node keeps its first mesh. Another mesh of the same node hangs
+        // under it as a node of its own.
+        let count = scene.nodes.len();
+        let holder = &mut scene.nodes[mesh.node];
+        if holder.mesh.is_none() {
+            holder.mesh = Some(built);
+        } else {
+            let name = format!("{}_{count}", holder.name);
+            scene.nodes.push(Node {
+                name,
+                parent: Some(mesh.node),
+                translation: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                mesh: Some(built),
+            });
+        }
+    }
+    files.insert(0, (format!("{}.fbx", file_safe(&model.name)), scene.fbx()));
+    Ok(files)
+}
+
+/// A model project as FBX, with its textures and maps as PNG files: each
+/// file's name and bytes, the FBX file first. The model is as the viewer
+/// shows it: its adjustment (scale, turn and origin) is in its vertices,
+/// so in Blender it stands at the origin the game holds it by. Its meshes
+/// hang under one node named after the project, and each hook is an empty
+/// object under it, at its point.
+pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let source = project.source_path();
+    let imported = crate::import(&source)?;
+    let model = &imported.model;
+    let adjust = &project.adjust;
+    let mut scene = Scene::default();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    scene.nodes.push(Node {
+        name: project.name.clone(),
+        parent: None,
+        translation: [0.0; 3],
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        mesh: None,
+    });
+    let maps = crate::map_images(&source)?;
+    let mut material_of: BTreeMap<String, usize> = BTreeMap::new();
+    for (number, mesh) in model.meshes.iter().enumerate() {
+        let key = mesh.texture.clone().unwrap_or_else(String::new);
+        let material = match material_of.get(&key) {
+            Some(&at) => at,
+            None => {
+                let facts = (imported.materials.iter())
+                    .find(|material| material.drawn.as_deref() == Some(key.as_str()));
+                let stem = file_safe(key.strip_prefix(crate::TEXTURE_PREFIX).unwrap_or(&key));
+                let mut slots = Vec::new();
+                if let Some(texture) = imported.textures.get(&key) {
+                    let file = format!("{stem}.png");
+                    files.push((file.clone(), texture_png(texture, false)?));
+                    slots.push((Slot::Color, file));
+                }
+                for map in maps
+                    .iter()
+                    .filter(|map| facts.is_some_and(|facts| facts.name == map.material))
+                {
+                    let Some(slot) = Slot::of(map.kind).filter(|slot| *slot != Slot::Color) else {
+                        continue;
+                    };
+                    let suffix = match slot {
+                        Slot::Normal => "normal",
+                        Slot::Metallic => "metallic",
+                        _ => "roughness",
+                    };
+                    let file = format!("{stem}_{suffix}.png");
+                    if slots.iter().any(|(_, known)| *known == file) {
+                        continue;
+                    }
+                    let image = image::load_from_memory(&map.bytes)
+                        .map_err(|error| format!("{}: {error}", map.property))?;
+                    files.push((file.clone(), crate::export::png(&image)?));
+                    slots.push((slot, file));
+                }
+                scene.materials.push(Material {
+                    name: facts.map_or_else(|| "material".to_string(), |facts| facts.name.clone()),
+                    color: [1.0; 3],
+                    maps: slots,
+                });
+                material_of.insert(key, scene.materials.len() - 1);
+                scene.materials.len() - 1
+            }
+        };
+        let world = model.nodes.get(mesh.node).map(|node| node.world);
+        let built = Mesh {
+            positions: (mesh.positions.iter())
+                .map(|point| {
+                    let point = world
+                        .as_ref()
+                        .map_or(*point, |world| crate::export::through(world, *point));
+                    adjust.apply(point)
+                })
+                .collect(),
+            normals: (mesh.normals.iter())
+                .map(|normal| {
+                    let normal = (world.as_ref()).map_or(*normal, |world| {
+                        crate::export::through_direction(world, *normal)
+                    });
+                    crate::export::unit(adjust.turned(normal))
+                })
+                .collect(),
+            // The import counted texture places down from the top row; FBX
+            // counts them up from the bottom row.
+            uv: mesh.uv1.iter().map(|[u, v]| [*u, 1.0 - v]).collect(),
+            uv2: Vec::new(),
+            triangles: mesh.indices.as_chunks::<3>().0.to_vec(),
+            material,
+        };
+        scene.nodes.push(Node {
+            name: format!("{}_mesh{number}", project.name),
+            parent: Some(0),
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            mesh: Some(built),
+        });
+    }
+    for (name, point) in &project.hooks {
+        scene.nodes.push(Node {
+            name: name.clone(),
+            parent: Some(0),
+            translation: adjust.apply(*point),
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            mesh: None,
+        });
+    }
+    files.insert(
+        0,
+        (format!("{}.fbx", file_safe(&project.name)), scene.fbx()),
+    );
+    Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turns_become_degrees() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+        assert!(near(euler_degrees([0.0, 0.0, 0.0, 1.0]), [0.0; 3]));
+        assert!(near(
+            euler_degrees([0.0, 0.0, half, half]),
+            [0.0, 0.0, 90.0]
+        ));
+        assert!(near(
+            euler_degrees([half, 0.0, 0.0, half]),
+            [90.0, 0.0, 0.0]
+        ));
+        assert!(near(
+            euler_degrees([0.0, half, 0.0, half]),
+            [0.0, 90.0, 0.0]
+        ));
+    }
+}

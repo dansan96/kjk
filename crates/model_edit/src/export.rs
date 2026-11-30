@@ -48,7 +48,7 @@ impl Adjustment {
 
 /// A point through a node's world matrix, which the games keep as
 /// `[row][column]` with the place in the last column.
-fn through(matrix: &asset_odyssey::model::Matrix, point: [f32; 3]) -> [f32; 3] {
+pub(crate) fn through(matrix: &asset_odyssey::model::Matrix, point: [f32; 3]) -> [f32; 3] {
     [0, 1, 2].map(|row| {
         matrix[row][0] * point[0]
             + matrix[row][1] * point[1]
@@ -58,13 +58,16 @@ fn through(matrix: &asset_odyssey::model::Matrix, point: [f32; 3]) -> [f32; 3] {
 }
 
 /// A direction through a node's world matrix, without its place.
-fn through_direction(matrix: &asset_odyssey::model::Matrix, vector: [f32; 3]) -> [f32; 3] {
+pub(crate) fn through_direction(
+    matrix: &asset_odyssey::model::Matrix,
+    vector: [f32; 3],
+) -> [f32; 3] {
     [0, 1, 2].map(|row| {
         matrix[row][0] * vector[0] + matrix[row][1] * vector[1] + matrix[row][2] * vector[2]
     })
 }
 
-fn unit(vector: [f32; 3]) -> [f32; 3] {
+pub(crate) fn unit(vector: [f32; 3]) -> [f32; 3] {
     let length = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
     if length > 0.0 {
         vector.map(|value| value / length)
@@ -169,7 +172,7 @@ fn fitted(image: image::DynamicImage, size: Option<u32>) -> image::DynamicImage 
     }
 }
 
-fn png(image: &image::DynamicImage) -> Result<Vec<u8>, String> {
+pub(crate) fn png(image: &image::DynamicImage) -> Result<Vec<u8>, String> {
     let mut bytes = std::io::Cursor::new(Vec::new());
     image
         .write_to(&mut bytes, image::ImageFormat::Png)

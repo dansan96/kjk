@@ -532,6 +532,10 @@ fn mod_readme(settings: &ExportSettings) -> String {
     )
 }
 
+/// A job that makes an export's files on a thread of its own: each file's
+/// name and bytes.
+type FilesJob = dyn FnOnce() -> Result<Vec<(String, Vec<u8>)>, String> + Send;
+
 /// The version a model's mod manifest gives.
 const MOD_VERSION: &str = "1";
 
@@ -771,6 +775,9 @@ pub struct ModelView {
     undo: Vec<Adjust>,
     /// The more names the Export section's field holds, as typed.
     also_typed: String,
+    /// The folder the FBX section writes into, as typed. Empty for the
+    /// default (`ModelView::fbx_folder`).
+    fbx_typed: String,
     /// The part of the window the panel leaves free, in physical pixels:
     /// the camera's view is centered on it (`fit_viewport`). None until the
     /// panel is first drawn, and in a run without a window.
@@ -896,6 +903,7 @@ pub fn open(
         gizmo_busy: false,
         undo: Vec::new(),
         also_typed: String::new(),
+        fbx_typed: String::new(),
         free: None,
         exporting: None,
     };
@@ -1340,16 +1348,85 @@ impl ModelView {
             return Err("An export is running already.".into());
         }
         let (project, settings) = self.saved_for_export()?;
+        self.in_background(move || run_export(&project, &settings, &to))
+    }
+
+    /// `job` run on a thread of its own, so the window keeps drawing. What
+    /// it says when it is done becomes the panel's message (`export_done`).
+    /// One job runs at a time.
+    fn in_background(
+        &mut self,
+        job: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) -> Result<(), String> {
+        if self.exporting.is_some() {
+            return Err("An export is running already.".into());
+        }
         let (send, done) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("model export".into())
             .spawn(move || {
-                let _ = send.send(run_export(&project, &settings, &to));
+                let _ = send.send(job());
             })
             .map_err(|error| format!("Failed to start the export: {error}"))?;
         self.exporting = Some(std::sync::Mutex::new(done));
         self.message = Some("Exporting…".to_string());
         Ok(())
+    }
+
+    /// The folder the FBX section writes the first model into when none is
+    /// typed: `fbx/` in a model project's folder, and for a game's model
+    /// `model-fbx/<model>/` in kjk's own folder.
+    fn fbx_folder(&self) -> Result<std::path::PathBuf, String> {
+        let part = self.parts.first().ok_or("no model is shown")?;
+        if let Some(project) = &part.project {
+            return Ok(project.folder.join("fbx"));
+        }
+        let kjk = store::kjk_folder(|var| std::env::var(var).ok())
+            .ok_or("kjk's folder is not known (set KJK_HOME)")?;
+        Ok(kjk.join("model-fbx").join(part.short()))
+    }
+
+    /// The first model written as FBX into `folder` (or `fbx_folder`), with
+    /// its textures as PNG files beside it, on a thread of its own
+    /// (`model_edit::fbx`). A game's model of KOTOR 1 or KOTOR 2 is written
+    /// with its node tree. A model from a file is written from its model
+    /// project, as the viewer shows it.
+    fn export_fbx(&mut self, folder: Option<String>) -> Result<(), String> {
+        let folder = match folder.filter(|folder| !folder.trim().is_empty()) {
+            Some(folder) => std::path::PathBuf::from(folder),
+            None => self.fbx_folder()?,
+        };
+        let part = self.parts.first().ok_or("no model is shown")?;
+        let files: Box<FilesJob> = match (&part.from, &part.project) {
+            (From::File { .. }, Some(project)) => {
+                let project = project.clone();
+                Box::new(move || model_edit::fbx::project_files(&project))
+            }
+            (From::File { .. }, None) => {
+                return Err("Create a model project first: an FBX export is made from one.".into());
+            }
+            (From::Game(Game::JediAcademy), _) => {
+                return Err("Jedi Academy models cannot be written as FBX yet.".into());
+            }
+            (From::Game(_), _) => {
+                let model = (part.scene.models.first())
+                    .ok_or("the model has nothing to write")?
+                    .ir
+                    .clone();
+                let textures = part.scene.textures.clone();
+                Box::new(move || model_edit::fbx::game_files(&model, &textures))
+            }
+        };
+        self.in_background(move || {
+            let files = files()?;
+            let written = model_edit::export::write(&folder, &files)?;
+            let main = files.first().map_or("", |(name, _)| name.as_str());
+            Ok(format!(
+                "Wrote {main} and {} more files into {}.",
+                written.len().saturating_sub(1),
+                folder.display()
+            ))
+        })
     }
 
     /// The model names of the games that are variants of the Export
@@ -1387,6 +1464,11 @@ impl ModelView {
     /// `export level PROJECT`. `None` when the words are none of these.
     fn export_command(&mut self, words: &[&str]) -> Option<Result<Option<String>, String>> {
         let done = match words {
+            ["export", "fbx", rest @ ..] => {
+                let folder = (!rest.is_empty()).then(|| rest.join(" "));
+                self.export_fbx(folder)
+                    .map(|()| Some("Writing FBX in the background.".to_string()))
+            }
             ["export", "name", model, texture] => {
                 self.export_typed.model = model.to_string();
                 self.export_typed.texture = texture.to_string();
@@ -2507,6 +2589,8 @@ fn window(
                 ui.separator();
                 hold_section(ui, view, &mut asked);
                 ui.separator();
+                fbx_section(ui, view, &mut asked);
+                ui.separator();
                 if view.adjustable().is_some() {
                     adjust_section(ui, view, &mut asked);
                     ui.separator();
@@ -2732,6 +2816,49 @@ fn stance_word(stance: Stance) -> &'static str {
         Stance::Ready => "ready",
         Stance::Aimed => "aimed",
         Stance::Shot => "firing",
+    }
+}
+
+/// The FBX section: the first model written as FBX for Blender, with its
+/// textures beside it, into the folder typed or the default one. Each
+/// control asks for the command an agent would send, into `asked`.
+fn fbx_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
+    ui.strong("FBX");
+    let default = view
+        .fbx_folder()
+        .map_or_else(|why| why, |folder| folder.display().to_string());
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut view.fbx_typed)
+                .hint_text(default)
+                .desired_width(200.0),
+        );
+        if ui.button("Browse").clicked()
+            && let Some(folder) = rfd::FileDialog::new()
+                .set_title("Write FBX into folder")
+                .pick_folder()
+        {
+            view.fbx_typed = folder.display().to_string();
+        }
+    });
+    let label = if view.exporting.is_some() {
+        "Exporting…"
+    } else {
+        "Export FBX"
+    };
+    if ui
+        .add_enabled(view.exporting.is_none(), egui::Button::new(label))
+        .on_hover_text(
+            "Write the model as FBX for Blender, in meters with Z up, with its textures as PNG \
+             files beside it.",
+        )
+        .clicked()
+    {
+        asked.push(
+            format!("export fbx {}", view.fbx_typed.trim())
+                .trim_end()
+                .to_string(),
+        );
     }
 }
 

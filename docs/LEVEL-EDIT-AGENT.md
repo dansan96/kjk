@@ -456,7 +456,13 @@ viewer opens. `export also none` clears the names. Then `export mod
 own (`docs/LEVEL-EDIT.md`, "Exporting a model"). `exporting` in
 `live.json` is true until it ends. Then `message` says how many files it
 wrote, and where, or why it failed. A model's `export` in `live.json`
-gives the project's export settings, with `also`. `project create NAME` keeps the model from a file as a model
+gives the project's export settings, with `also`.
+
+`export fbx [FOLDER]` writes the first model as FBX with its textures as
+PNG files, into FOLDER or the default folder (`docs/LEVEL-EDIT.md`,
+"Exporting to FBX"). It works for a game's model of KOTOR 1 or KOTOR 2
+and for a model project, and runs in the background as `export mod`
+does: wait until `exporting` is false, then read `message`. `project create NAME` keeps the model from a file as a model
 project (`docs/LEVEL-EDIT.md`, "Model projects"), and from then on each
 adjustment is saved in it at once. A model's `project` in `live.json`
 gives the project's `name` and `folder`, or is null. `compare project

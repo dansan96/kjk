@@ -4391,6 +4391,7 @@ dependencies = [
  "asset_odyssey",
  "fmt_odyssey",
  "image",
+ "miniz_oxide 0.9.1",
  "store",
  "toml_edit",
  "ufbx",

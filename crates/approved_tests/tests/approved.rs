@@ -13923,6 +13923,125 @@ fn lent_powers_deduplicate_master_force_barrier_by_display_name() {
     );
 }
 
+/// `model_edit::fbx::project_files`, a model project written as FBX for
+/// Blender (`docs/LEVEL-EDIT.md`, "Exporting to FBX"), then read back with
+/// `model_edit::import`. The project is made from the box in
+/// `crates/approved_tests/models/` in a temporary folder. No installs.
+///
+/// The project is scaled 2 times with its origin at the box's +X end, so
+/// the box is written from X = -2 to 0, Y = -0.2 to 0.2 and Z = -0.5 to
+/// 0.5. The files are `box.fbx`, the color texture `box_color.png`, and the
+/// normal and metallic maps `box_color_normal.png` and
+/// `box_color_metallic.png`. Read back, the file says kjk wrote it, in
+/// meters with Z up. It holds the box's 12 triangles and 24 corners at
+/// those places, each triangle facing out of the box. The front face's top
+/// right corner keeps its texture place, so the texture is not flipped by
+/// the trip. The material draws the color texture, whose top row is still
+/// red, and names the normal and metallic maps as Blender's writer does.
+#[test]
+fn model_fbx_written() {
+    use model_edit::project::{Adjustment, ModelProject};
+
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+    let root = std::env::temp_dir().join(format!("kjk-model-fbx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let imported = model_edit::import(&models.join("box.fbx")).unwrap();
+    let mut project = ModelProject::create(
+        &root,
+        "box",
+        &models.join("box.fbx"),
+        &imported.texture_files,
+    )
+    .unwrap();
+    project.adjust = Adjustment {
+        origin: [0.5, 0.0, 0.0],
+        turn: [0.0, 0.0, 0.0, 1.0],
+        scale: 2.0,
+    };
+    project.hooks = vec![("bullethook".to_string(), [-0.5, 0.0, 0.0])];
+
+    let files = model_edit::fbx::project_files(&project).unwrap();
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "box.fbx",
+            "box_color.png",
+            "box_color_normal.png",
+            "box_color_metallic.png"
+        ]
+    );
+    let out = root.join("fbx");
+    model_edit::export::write(&out, &files).unwrap();
+
+    let read = model_edit::import(&out.join("box.fbx")).expect("the written FBX reads back");
+    assert_eq!(read.source.creator, "kjk model workbench");
+    assert!((read.source.unit_meters - 1.0).abs() < 1e-9);
+    assert_eq!(read.source.up, "+Z");
+    let model = &read.model;
+    assert_eq!(model.meshes.len(), 1);
+    let mesh = &model.meshes[0];
+    assert_eq!(mesh.indices.len(), 36);
+    assert_eq!(mesh.positions.len(), 24);
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+    let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for point in &mesh.positions {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+    for (axis, (low, high)) in [(-2.0, 0.0), (-0.2, 0.2), (-0.5, 0.5)]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            near(min[axis], low) && near(max[axis], high),
+            "axis {axis}: {min:?} {max:?}"
+        );
+    }
+    let middle = [-1.0, 0.0, 0.0];
+    for triangle in mesh.indices.chunks(3) {
+        let [a, b, c] = [0, 1, 2].map(|at| mesh.positions[triangle[at] as usize]);
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let facing = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let centre = [0, 1, 2].map(|axis| (a[axis] + b[axis] + c[axis]) / 3.0 - middle[axis]);
+        let outward: f32 = (0..3).map(|axis| facing[axis] * centre[axis]).sum();
+        assert!(outward > 0.0, "a triangle faces into the box: {triangle:?}");
+    }
+    // The front face's top right corner, (0.5, -0.1, 0.25) in the box as
+    // read, is (0, -0.2, 0.5) as written, with the same texture place.
+    assert!(
+        (mesh.positions.iter().zip(&mesh.uv1)).any(|(point, uv)| near(point[0], 0.0)
+            && near(point[1], -0.2)
+            && near(point[2], 0.5)
+            && *uv == [1.0, 0.0]),
+        "the corner keeps its texture place"
+    );
+    let key = mesh.texture.as_deref().expect("the mesh draws a texture");
+    let texture = &read.textures[key];
+    assert_eq!(
+        &texture.mips[0][..4],
+        &[255, 0, 0, 255],
+        "the top row is red"
+    );
+    assert!(read.missing.is_empty(), "{:?}", read.missing);
+    let material = &read.materials[0];
+    let properties: Vec<&str> = (material.maps.iter())
+        .map(|(property, _)| property.as_str())
+        .collect();
+    for wanted in ["DiffuseColor", "NormalMap", "ReflectionFactor"] {
+        assert!(properties.contains(&wanted), "{properties:?}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// `model_edit::import`, a model made in another program read into kjk's
 /// own model description for the level editor's model viewer
 /// (`docs/LEVEL-EDIT.md`, "The model viewer"), on the box in

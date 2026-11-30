@@ -12,6 +12,8 @@ asset_odyssey.workspace = true
 # The KOTOR model an export writes (`fmt_odyssey::mdl::written_with_hooks`).
 fmt_odyssey.workspace = true
 image.workspace = true
+# The FBX writer's arrays packed with zlib (`fbx`).
+miniz_oxide.workspace = true
 # The model projects' folder, in kjk's own folder.
 store.workspace = true
 # A model project's `model.toml`, read and written.

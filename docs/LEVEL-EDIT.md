@@ -367,6 +367,37 @@ full|PIXELS`, `edit export shine on|off`, `edit export also NAME...`,
 `edit export also variants` and `edit export also none` set the export,
 and `edit export mod [FOLDER]` or `edit export level PROJECT` writes it.
 
+### Exporting to FBX
+
+The viewer's FBX section writes the first model shown as an FBX file, for
+Blender or another 3D program. Export FBX writes it into the folder typed
+in the section. With no folder typed, a model project's model goes into
+`fbx/` in the project's folder, and a game's model into
+`model-fbx/<model>/` in kjk's own folder (Windows
+`%APPDATA%\kjk\model-fbx`). The export runs while the window goes on
+drawing, and the panel then says what it wrote.
+
+- **A model of KOTOR 1 or KOTOR 2** is written with its whole node tree.
+  Each node keeps its place and turn, and a node without a mesh, such as
+  a hook or a bone, becomes an empty object. Each texture the model's
+  meshes name becomes a PNG file beside the FBX file. A mesh's second set
+  of texture places, its lightmap's, is kept as a second UV map.
+- **A model project** is written as the viewer shows it, with its scale,
+  turn and origin in its vertices. In Blender the model stands at the
+  origin the game holds it by. Its meshes hang under one empty object
+  named after the project, and each hook is an empty object at its point.
+  Its color texture and its normal, metallic and roughness maps become
+  PNG files beside the FBX file, linked as Blender's own FBX export links
+  them.
+- **A Jedi Academy model** cannot be written as FBX yet.
+
+The file is binary FBX 7.4, in meters with Z up, as the KOTOR games are.
+Blender shows the model at its true size and the right way up. Blender
+5.3 reads it with both of its FBX importers. A model's skeleton comes as
+empty objects for now, not as an armature with skin weights. A game's
+model in the FBX is the creator's own copy for their work: it must not be
+shared. In a script, `edit export fbx [FOLDER]` writes the file.
+
 `kjk-level-editor GAME MODULE` opens the module's entry area at once. `--project
 NAME` names the project. Without it, the project is named after the
 module. When the project does not exist yet, the editor creates it first: it

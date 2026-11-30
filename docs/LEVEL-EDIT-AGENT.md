@@ -476,7 +476,11 @@ person wants Blender open. `blender` in `live.json` gives Blender's
 Blender has `changed` it, and the command line it was `started` with.
 When `changed` is true, `blender import` takes the file in and answers
 with the size and triangles before and after, and `blender ignore` leaves
-it. `blender path PATH` sets Blender's program and keeps it. `project create NAME` keeps the model from a file as a model
+it. `blender path PATH` sets Blender's program and keeps it. `blender
+check` takes a model project's model through Blender with no window and
+back, and compares it with itself. It runs in the background: when
+`exporting` is false, `message` says whether the model came back
+unchanged, with the triangles matched and the largest differences. `project create NAME` keeps the model from a file as a model
 project (`docs/LEVEL-EDIT.md`, "Model projects"), and from then on each
 adjustment is saved in it at once. A model's `project` in `live.json`
 gives the project's `name` and `folder`, or is null. `compare project

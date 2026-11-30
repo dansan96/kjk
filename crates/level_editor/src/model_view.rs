@@ -782,7 +782,7 @@ pub struct ModelView {
     /// default (`ModelView::fbx_folder`).
     fbx_typed: String,
     /// Blender's program as typed. Empty for the one found
-    /// (`find_blender`).
+    /// (`model_edit::blender::find`).
     blender_typed: String,
     /// The FBX file Blender was opened with, watched for Blender's saves.
     watch: Option<Watch>,
@@ -1479,11 +1479,11 @@ impl ModelView {
     }
 
     /// Blender's program: the one typed in the FBX section, else
-    /// `find_blender`'s.
+    /// `model_edit::blender::find`'s.
     fn blender(&self) -> Option<std::path::PathBuf> {
         let typed = self.blender_typed.trim();
         if typed.is_empty() {
-            find_blender()
+            model_edit::blender::find()
         } else {
             Some(std::path::PathBuf::from(typed))
         }
@@ -1499,19 +1499,7 @@ impl ModelView {
              `blender path PATH`.",
         )?;
         let (folder, files, path) = self.fbx_job(folder)?;
-        let shown = path.display().to_string();
-        if shown.contains(['\'', '\n']) {
-            return Err(format!(
-                "{shown}: Blender cannot be given a path with a quote in it"
-            ));
-        }
-        // Blender's newer FBX importer where it has one, else its older one.
-        let script = format!(
-            "import bpy\n\
-             for thing in list(bpy.data.objects):\n    bpy.data.objects.remove(thing)\n\
-             try:\n    bpy.ops.wm.fbx_import(filepath=r'{shown}')\n\
-             except Exception:\n    bpy.ops.import_scene.fbx(filepath=r'{shown}')\n"
-        );
+        let script = model_edit::blender::import_script(&path)?;
         let started = vec![
             blender.display().to_string(),
             "--python-expr".to_string(),
@@ -1599,10 +1587,46 @@ impl ModelView {
         Ok(said)
     }
 
+    /// The first model, a model project's, taken through Blender with no
+    /// window and compared with itself (`model_edit::blender`): written as
+    /// FBX, imported by Blender, exported by Blender with custom properties
+    /// ticked, then read back. Runs in the background. The files go into a
+    /// folder of their own in the system's temporary folder, and are removed
+    /// afterwards. What it found becomes the panel's message.
+    fn round_trip_check(&mut self) -> Result<(), String> {
+        let blender = self.blender().ok_or("Blender was not found.")?;
+        let project = (self.parts.first())
+            .and_then(|part| part.project.clone())
+            .ok_or("Only a model project's model can be checked.")?;
+        self.in_background(move || {
+            let folder = std::env::temp_dir().join(format!(
+                "kjk-blender-check-{}-{}",
+                std::process::id(),
+                project.name
+            ));
+            let checked = (|| {
+                let files = model_edit::fbx::project_files(&project)?;
+                model_edit::export::write(&folder, &files)?;
+                let out = folder.join(model_edit::fbx::project_file(&project.name));
+                let back = folder.join("back").join("back.fbx");
+                std::fs::create_dir_all(folder.join("back"))
+                    .map_err(|error| format!("{}: {error}", folder.display()))?;
+                model_edit::blender::through_blender(&blender, &out, &back)?;
+                let comparison = model_edit::blender::compare(
+                    &model_edit::import(&out)?,
+                    &model_edit::import(&back)?,
+                );
+                Ok(comparison.said())
+            })();
+            let _ = std::fs::remove_dir_all(&folder);
+            checked
+        })
+    }
+
     /// The `blender` command: `blender open [FOLDER]` (`open_in_blender`),
     /// `blender import` (`import_blender`), `blender ignore` (Blender's save
-    /// left as it is), and `blender path PATH` (Blender's program, kept for
-    /// the next time).
+    /// left as it is), `blender check` (`round_trip_check`), and `blender
+    /// path PATH` (Blender's program, kept for the next time).
     fn blender_command(&mut self, words: &[&str]) -> Result<Option<String>, String> {
         match words {
             ["open", rest @ ..] => {
@@ -1614,6 +1638,12 @@ impl ModelView {
                 let said = self.import_blender()?;
                 self.message = Some(said.clone());
                 Ok(Some(said))
+            }
+            ["check"] => {
+                self.round_trip_check()?;
+                Ok(Some(
+                    "Checking the trip through Blender in the background.".to_string(),
+                ))
             }
             ["ignore"] => {
                 if let Some(watch) = &mut self.watch {
@@ -1629,12 +1659,14 @@ impl ModelView {
                 self.blender_typed = path.clone();
                 if let Some(kjk) = store::kjk_folder(|var| std::env::var(var).ok()) {
                     std::fs::create_dir_all(&kjk)
-                        .and_then(|()| std::fs::write(kjk.join(BLENDER_PATH_FILE), &path))
+                        .and_then(|()| {
+                            std::fs::write(kjk.join(model_edit::blender::PATH_FILE), &path)
+                        })
                         .map_err(|error| format!("Failed to keep Blender's path: {error}"))?;
                 }
                 Ok(None)
             }
-            _ => Err("blender: give open, import, ignore or path PATH".into()),
+            _ => Err("blender: give open, import, ignore, check or path PATH".into()),
         }
     }
 
@@ -2509,57 +2541,6 @@ fn watch_blender(mut view: ResMut<ModelView>, time: Res<Time>) {
         }
         Some(_) => watch.before = Some(state),
     }
-}
-
-/// The file in kjk's folder that keeps the path of Blender's program, once
-/// it is set (`blender path PATH`).
-const BLENDER_PATH_FILE: &str = "blender-path.txt";
-
-/// Blender's program: the one `KJK_BLENDER` names, else the one kept in
-/// kjk's folder (`BLENDER_PATH_FILE`), else the newest Blender in the usual
-/// place of the system: `Program Files\Blender Foundation\` on Windows,
-/// `/Applications/Blender.app` on a Mac, and `blender` on the `PATH`
-/// elsewhere.
-fn find_blender() -> Option<std::path::PathBuf> {
-    let program = |path: std::path::PathBuf| path.is_file().then_some(path);
-    if let Some(named) = std::env::var_os("KJK_BLENDER").map(std::path::PathBuf::from) {
-        return program(named);
-    }
-    let kept = store::kjk_folder(|var| std::env::var(var).ok())
-        .and_then(|kjk| std::fs::read_to_string(kjk.join(BLENDER_PATH_FILE)).ok())
-        .map(|text| std::path::PathBuf::from(text.trim()));
-    if let Some(found) = kept.and_then(program) {
-        return Some(found);
-    }
-    if cfg!(windows) {
-        let root = std::env::var_os("ProgramFiles")
-            .map_or_else(
-                || std::path::PathBuf::from("C:\\Program Files"),
-                std::path::PathBuf::from,
-            )
-            .join("Blender Foundation");
-        // The newest version first: "Blender 5.3" before "Blender 4.5".
-        let mut versions: Vec<(Vec<u32>, std::path::PathBuf)> = std::fs::read_dir(&root)
-            .ok()?
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let numbers = (name.split(|c: char| !c.is_ascii_digit()))
-                    .filter_map(|part| part.parse().ok())
-                    .collect();
-                program(entry.path().join("blender.exe")).map(|path| (numbers, path))
-            })
-            .collect();
-        versions.sort();
-        return versions.pop().map(|(_, path)| path);
-    }
-    if cfg!(target_os = "macos") {
-        return program(std::path::PathBuf::from(
-            "/Applications/Blender.app/Contents/MacOS/Blender",
-        ));
-    }
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .find_map(|folder| program(folder.join("blender")))
 }
 
 /// An export on its own thread ended: what it says becomes the panel's

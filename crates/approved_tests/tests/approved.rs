@@ -14161,6 +14161,69 @@ fn model_fbx_kotor_settings() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// `model_edit::blender`, a model project's FBX taken through Blender and
+/// back (`docs/LEVEL-EDIT.md`, "Working on a model in Blender"). Blender
+/// runs with no window. Without Blender (`model_edit::blender::find`), as in
+/// CI, the test says so and passes.
+///
+/// The box project is scaled 2 times, turned a quarter about Z, with its
+/// origin at its +X end and a `bullethook` at its -X end, and written as
+/// FBX. Blender imports it as Open in Blender does and exports it with
+/// custom properties ticked, as kjk's help says. Read back, the box is
+/// unchanged: the same 12 triangles, each matched with one of the first
+/// read's in the same turning order, with places within 0.1 mm, normals
+/// within 0.01 and texture places within 0.0001. The `bullethook` is
+/// within 0.1 mm of where it was, and the mesh keeps its KOTOR settings.
+#[test]
+fn model_fbx_blender_round_trip() {
+    use model_edit::project::{Adjustment, ModelProject};
+
+    let Some(blender) = model_edit::blender::find() else {
+        println!("model_fbx_blender_round_trip skipped: Blender was not found");
+        return;
+    };
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+    let root = std::env::temp_dir().join(format!("kjk-model-blender-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let imported = model_edit::import(&models.join("box.fbx")).unwrap();
+    let mut project = ModelProject::create(
+        &root,
+        "box",
+        &models.join("box.fbx"),
+        &imported.texture_files,
+    )
+    .unwrap();
+    let quarter = std::f32::consts::FRAC_1_SQRT_2;
+    project.adjust = Adjustment {
+        origin: [0.5, 0.0, 0.0],
+        turn: [0.0, 0.0, quarter, quarter],
+        scale: 2.0,
+    };
+    project.hooks = vec![("bullethook".to_string(), [-0.5, 0.0, 0.0])];
+    let files = model_edit::fbx::project_files(&project).unwrap();
+    let out = root.join("fbx");
+    model_edit::export::write(&out, &files).unwrap();
+    let written = out.join("box.fbx");
+    let back = root.join("back").join("box.fbx");
+    std::fs::create_dir_all(root.join("back")).unwrap();
+    model_edit::blender::through_blender(&blender, &written, &back).unwrap();
+
+    let comparison = model_edit::blender::compare(
+        &model_edit::import(&written).unwrap(),
+        &model_edit::import(&back).unwrap(),
+    );
+    println!("{}", comparison.said());
+    assert_eq!(comparison.triangles, (12, 12));
+    assert_eq!(comparison.unmatched, (0, 0));
+    assert_eq!(comparison.hooks, (1, 1));
+    assert!(comparison.hooks_missing.is_empty());
+    assert!(comparison.most_hook <= model_edit::blender::PLACE_NEAR);
+    assert!(comparison.settings_differ.is_empty());
+    assert!(comparison.unchanged());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// `model_edit::import`, a model made in another program read into kjk's
 /// own model description for the level editor's model viewer
 /// (`docs/LEVEL-EDIT.md`, "The model viewer"), on the box in

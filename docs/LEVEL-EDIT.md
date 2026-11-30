@@ -451,8 +451,21 @@ offers two buttons:
   be kept as a new model project.
 - **Ignore** leaves Blender's save alone. The next save is offered again.
 
+The trip through Blender can also be checked without opening Blender's
+window. `edit blender check` writes a model project's model as FBX, lets
+Blender import it and export it again with custom properties ticked, as
+a creator would, and compares what comes back with what went out. Each
+triangle must come back with the same three corners in the same turning
+order, each corner's place within 0.1 mm, its normal within 0.01 and its
+texture place within 0.0001. The hooks must come back within 0.1 mm, and
+each mesh's KOTOR settings unchanged. The panel then says whether the
+model came back unchanged, and the largest differences. The Meshy rifle
+comes back unchanged: all 24,925 triangles match, and the largest
+difference is 0.0006 in a normal.
+
 In a script, `edit blender open [FOLDER]`, `edit blender import`, `edit
-blender ignore` and `edit blender path PATH` do the same.
+blender ignore`, `edit blender check` and `edit blender path PATH` do the
+same.
 
 `kjk-level-editor GAME MODULE` opens the module's entry area at once. `--project
 NAME` names the project. Without it, the project is named after the

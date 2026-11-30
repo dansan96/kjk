@@ -87,10 +87,41 @@ The KOTOR models are read on the same thread as the module names. The list
 of the shared data shows first. The models that only a level holds, and
 the rooms of each level's layout, follow within about 20 seconds. A model
 selected in the list is named in the bar at the bottom, with its kind and
-where it is found. Opening it in a viewer is not built yet.
+where it is found. Open (or a double-click on the model) opens it in the
+model viewer, as a separate program, and the picker closes.
 `edit models`, `edit levels`, `edit tab GAME`, `edit kind KIND` (or
-`edit kind all`) and `edit search TEXT` drive the tab in a script, and
+`edit kind all`), `edit search TEXT`, `edit model NAME` (a model of the
+selected tab's game) and `edit view` (Open) drive the tab in a script, and
 `dump` reports each game's count of models by kind.
+
+### The model viewer
+
+`kjk-level-editor --models GAME MODEL` shows one model on its own. MODEL is
+a KOTOR model's name, such as `w_blstrrfl_001`, or a Jedi Academy model's
+path, such as `models/weapons2/blaster_r/blaster_w.glm`. A KOTOR model
+that only one level's own files hold also needs `--level MODULE`. The
+picker passes it for such a model.
+
+The model is drawn as `kjk view` draws a lone model. It stands above a grid
+on the ground (Z = 0) with a line every meter, and a line every 10
+centimeters when the model is smaller than 3 meters. Red, green and blue
+lines run along the X, Y and Z axes from the model's origin. KOTOR, TSL
+and Jedi Academy models are all shown in meters, Z up, so two models of
+different games compare at their true sizes.
+
+The panel on the right gives the model's width (X), depth (Y) and height
+(Z) in meters, and its triangles, vertices and meshes. It lists the
+textures the model names and marks a texture the game's files lack as
+missing.
+
+A drag with the left mouse button turns the camera around the model. A
+drag with the right or middle button moves the point the camera turns
+around. The wheel moves the camera closer or further. F frames the model
+again. In a script, `edit frame` frames the model, and `edit orbit YAW
+PITCH [DISTANCE]` places the camera: its angle around the model from the
+X axis and its height angle, in degrees, and its distance in meters.
+`dump` reports the model's size, box, counts, textures and the camera
+(`model_view`).
 
 `kjk-level-editor GAME MODULE` opens the module's entry area at once. `--project
 NAME` names the project. Without it, the project is named after the

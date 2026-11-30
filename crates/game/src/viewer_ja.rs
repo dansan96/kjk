@@ -756,6 +756,12 @@ pub fn glm_and_gla(files: &Files, path: &str) -> Result<(Glm, Gla, String), Stri
     let glm_bytes = files.read(&path).ok_or(format!("{path}: not found"))?;
     let glm = Glm::parse(&glm_bytes).map_err(|error| format!("{path}: {error:?}"))?;
     let gla_path = format!("{}.gla", fmt_ja::game_path(&glm.animation));
+    // A weapon's or a hilt's model has no skeleton file: its bones are
+    // the one that `*default` names (`asset_ja::default_gla`).
+    if glm.animation.eq_ignore_ascii_case("*default") {
+        let gla = asset_ja::default_gla(&glm.name);
+        return Ok((glm, gla, gla_path));
+    }
     let gla_bytes = files
         .read(&gla_path)
         .ok_or(format!("{gla_path}: not found"))?;

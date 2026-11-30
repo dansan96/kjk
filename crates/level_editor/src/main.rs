@@ -4,6 +4,8 @@
 //! saves what the user changes into a project, which `kjk play --project
 //! NAME` plays. It never writes into a game install. Started with no
 //! module, it lists the projects and the levels to pick from (`picker`).
+//! Started with `--models`, it shows one model of the games
+//! (`model_view`).
 
 mod agent;
 mod bake;
@@ -18,6 +20,7 @@ mod links;
 mod listen;
 mod markers;
 mod model_list;
+mod model_view;
 mod picker;
 mod play_lighting;
 mod quest_links;
@@ -70,6 +73,15 @@ struct Cli {
     /// Run without a window, rendering into an off-screen image
     #[arg(long)]
     headless: bool,
+    /// Show one model instead of a level: MODULE names the model, such as
+    /// w_blstrrfl_001, or for `ja` its path, such as
+    /// models/weapons2/blaster_r/blaster_w.glm
+    #[arg(long)]
+    models: bool,
+    /// With --models: the KOTOR level whose own files hold the model, for a
+    /// model that only one level has
+    #[arg(long, requires = "models", value_name = "MODULE")]
+    level: Option<String>,
     /// The headless frame size, e.g. 1600x900
     #[arg(long, value_parser = parse_size)]
     size: Option<(u32, u32)>,
@@ -114,6 +126,30 @@ fn main() -> ExitCode {
     let size = cli.size.unwrap_or(kjk_game::scene::HEADLESS_SIZE);
     let script = cli.cmds.clone().unwrap_or_else(String::new);
     let (game, module) = match (&cli.game, &cli.module) {
+        (Some(game), Some(model)) if cli.models => {
+            let (view, scene) = match model_view::open(game, model, cli.level.as_deref()) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    eprintln!("kjk-level-editor: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            return run(runtime::RunOptions {
+                commands,
+                script,
+                headless: cli.headless,
+                size,
+                games: Box::new(|| serde_json::Value::Null),
+                scene: runtime::Scene::Loaded(Box::new(scene)),
+                plugins: Some(Box::new(move |app| model_view::install(app, view))),
+                asks_before_closing: false,
+                sound: false,
+            });
+        }
+        _ if cli.models => {
+            eprintln!("kjk-level-editor: --models needs GAME and MODEL");
+            return ExitCode::from(2);
+        }
         (Some(game), Some(module)) => (game.clone(), module.clone()),
         (None, None) => {
             let headless = cli.headless;

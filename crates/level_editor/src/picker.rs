@@ -78,6 +78,8 @@ struct Picker {
     kind: Option<Kind>,
     /// The model selected in the Models tab: its game and name.
     model: Option<(Game, String)>,
+    /// Whether to open the selected model in the viewer this frame.
+    view_model: bool,
     /// The module picked: its game and resref.
     picked: Option<(Game, String)>,
     project: String,
@@ -147,6 +149,7 @@ pub fn install(app: &mut App, headless: bool) {
         models,
         kind: None,
         model: None,
+        view_model: false,
         picked: None,
         project: String::new(),
         new_map: String::new(),
@@ -384,7 +387,8 @@ fn open(
 }
 
 /// `edit open GAME MODULE [PROJECT]`, `edit search TEXT`, `edit tab GAME`,
-/// `edit models`, `edit levels` and `edit kind KIND`, for checks.
+/// `edit models`, `edit levels`, `edit kind KIND`, `edit model NAME` (in
+/// the tab's game) and `edit view` (the selected model), for checks.
 fn commands(
     mut picker: ResMut<Picker>,
     mut requests: ResMut<console::EditRequests>,
@@ -422,6 +426,12 @@ fn commands(
                     picker.tab = at;
                 }
             }
+            ["model", name] => {
+                if let Some((game, _)) = picker.games.get(picker.tab) {
+                    picker.model = Some((*game, name.to_string()));
+                }
+            }
+            ["view"] => view_model(&mut picker, &mut exit),
             _ => picker.message = Some(format!("edit {}: not a picker command", words.join(" "))),
         }
     }
@@ -676,6 +686,9 @@ fn window(
             }
         }
     });
+    if picker.view_model {
+        view_model(picker, &mut exit);
+    }
     if let Some((game, base, name)) = making {
         open(picker, &mut exit, (game, &name, &name), Some(&base));
     }
@@ -737,7 +750,10 @@ fn model_list(ui: &mut egui::Ui, picker: &mut Picker, game: Game) {
                         })
                         .inner;
                     if row.clicked() {
-                        clicked = Some(model.name.clone());
+                        clicked = Some((model.name.clone(), false));
+                    }
+                    if row.double_clicked() {
+                        clicked = Some((model.name.clone(), true));
                     }
                     ui.allocate_ui(egui::vec2(90.0, 20.0), |ui| {
                         ui.set_min_width(90.0);
@@ -747,28 +763,83 @@ fn model_list(ui: &mut egui::Ui, picker: &mut Picker, game: Game) {
                 });
             }
         });
-    if let Some(name) = clicked {
+    if let Some((name, now)) = clicked {
         picker.model = Some((game, name));
+        picker.view_model |= now;
     }
 }
 
-/// The Models tab's bottom bar: the model selected and where it is from.
-fn model_bar(ui: &mut egui::Ui, picker: &Picker) {
+/// The selected model, as the Models tab lists it.
+fn selected_model(picker: &Picker) -> Option<(Game, &Listed)> {
+    let (game, name) = picker.model.as_ref()?;
+    let models = picker.models.get(game.key())?;
+    let model = models.listed.iter().find(|model| &model.name == name)?;
+    Some((*game, model))
+}
+
+/// The viewer started on the selected model (`model_view`), and the picker
+/// closed. A headless picker (a check) names what it would start.
+fn view_model(picker: &mut Picker, exit: &mut MessageWriter<AppExit>) {
+    picker.view_model = false;
+    let Some((game, model)) = selected_model(picker) else {
+        picker.message = Some("Select a model first.".to_string());
+        return;
+    };
+    let mut args = vec!["--models".to_string()];
+    args.extend(
+        model
+            .module
+            .as_ref()
+            .map(|level| format!("--level={level}")),
+    );
+    args.extend(["--".to_string(), game.key().to_string(), model.name.clone()]);
+    if picker.headless {
+        let message = format!("would start kjk-level-editor {}", args.join(" "));
+        info!(target: "editor", "{message}");
+        picker.message = Some(message);
+        return;
+    }
+    let me: Result<PathBuf, String> = std::env::current_exe().map_err(|error| error.to_string());
+    match me.and_then(|me| {
+        std::process::Command::new(me)
+            .args(args)
+            .spawn()
+            .map_err(|error| error.to_string())
+    }) {
+        Ok(_) => {
+            exit.write(AppExit::Success);
+        }
+        Err(why) => picker.message = Some(format!("Failed to launch viewer: {why}")),
+    }
+}
+
+/// The Models tab's bottom bar: the model selected, where it is from, and
+/// Open.
+fn model_bar(ui: &mut egui::Ui, picker: &mut Picker) {
     ui.horizontal(|ui| {
-        let found = picker.model.as_ref().and_then(|(game, name)| {
-            let models = picker.models.get(game.key())?;
-            let model = models.listed.iter().find(|model| &model.name == name)?;
-            Some((*game, model))
-        });
-        let Some((game, model)) = found else {
-            ui.label("No model selected");
-            return;
-        };
-        ui.label(format!("{} {}", game_label(game), model.name));
+        let found = selected_model(picker);
+        let open = ui
+            .add_enabled(found.is_some(), egui::Button::new("Open"))
+            .on_hover_text("Open the model in the model viewer (double-click a row).");
+        let open = open.clicked();
         ui.separator();
-        ui.label(model.kind.single());
-        ui.separator();
-        ui.label(source(model));
+        match found {
+            Some((game, model)) => {
+                ui.label(format!("{} {}", game_label(game), model.name));
+                ui.separator();
+                ui.label(model.kind.single());
+                ui.separator();
+                ui.label(source(model));
+            }
+            None => {
+                ui.label("No model selected");
+            }
+        }
+        if let Some(message) = &picker.message {
+            ui.separator();
+            ui.label(message);
+        }
+        picker.view_model |= open;
     });
 }
 

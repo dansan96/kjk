@@ -13,8 +13,10 @@
 //! - A shot pushes the gun and turns the body as `recoil` says.
 //!
 //! The probes of the aim pose (`aim_pose_probes`) and of the firing motion
-//! (`recoil::probes`) pose their bodies with the same parts. Walking,
-//! breathing and the ease of a raise over time are not posed here.
+//! (`recoil::probes`) pose their bodies with the same parts. A walk is
+//! posed as one moment of JA's walk (`Stance::Walking`), as the walking
+//! probe poses it. Breathing and the ease of a raise over time are not
+//! posed here.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -48,6 +50,10 @@ const AHEAD: f32 = 10.0;
 /// How long the stance is played before the pose is taken (sim ms after
 /// `AIM_FROM`): long enough for a raise to finish.
 const SETTLE_MS: u64 = 600;
+
+/// How long a walking body walks before its pose is taken (sim ms after
+/// `AIM_FROM`): a moment of the stride with one foot forward.
+const WALK_MS: u64 = 400;
 
 /// One sim step (ms): the sim advances at 125 steps a second.
 pub(crate) const STEP_MS: u64 = 8;
@@ -185,7 +191,8 @@ pub(crate) fn aimed(now: u64, from: u64, release: u64) -> Shooting {
 }
 
 /// Standing ready with `wield`'s gun, aiming from `AIM_FROM` until
-/// `release`.
+/// `release`. The probes pose their bodies so.
+#[cfg_attr(not(feature = "probes"), allow(dead_code))]
 pub(crate) fn standing(
     ja: &Ja,
     wield: Wield,
@@ -363,11 +370,15 @@ pub enum Stance {
     Aimed,
     /// It aims and fires: the moment the shot's kick is at its peak.
     Shot,
+    /// It walks with the gun held ready: one moment of JA's walk
+    /// (`BOTH_WALK1`), the left foot forward.
+    Walking,
 }
 
 /// A KOTOR body that holds guns, with JA's skeleton that poses it.
 pub struct Holder {
-    ja: Ja,
+    /// JA's skeleton, shared by every body posed through `with_body`.
+    ja: Arc<Ja>,
     body: BodyRig,
     /// The body (the first model) and its head, hung at its `headhook`
     /// node, with their textures.
@@ -380,7 +391,7 @@ impl Holder {
     /// The KOTOR 1 body `body` with the head `head`. This needs Jedi
     /// Academy installed, whose skeleton poses every body in kjk.
     pub fn load(discovery: &vfs::Discovery, (body, head): (&str, &str)) -> Result<Holder, String> {
-        let ja = Ja::load()?;
+        let ja = Arc::new(Ja::load()?);
         let resolver = crate::viewer::resolver(discovery, Game::Kotor1, None)?;
         let mut cache = BTreeMap::new();
         let body_ir = crate::viewer::cached(&mut cache, &resolver, body)?
@@ -418,6 +429,37 @@ impl Holder {
         })
     }
 
+    /// Another body, posed by the same JA skeleton as this one: `body`, a
+    /// model of `game` with a skeleton named as KOTOR's bodies name theirs,
+    /// and its supermodel's clips (`body.supermodel`), which close its
+    /// fingers. A body rigged on a KOTOR body in Blender is posed so. A body
+    /// without a right hand node (`rhand`) holds no gun and is refused.
+    pub fn with_body(
+        &self,
+        discovery: &vfs::Discovery,
+        game: Game,
+        body: &ModelIr,
+    ) -> Result<Holder, String> {
+        let hand = body
+            .node_index(hooks::HANDS[0])
+            .ok_or(format!("the body has no {} node", hooks::HANDS[0]))?;
+        let resolver = crate::viewer::resolver(discovery, game, None)?;
+        let mut cache = BTreeMap::new();
+        let hold = crate::viewer::clip(&mut cache, &resolver, game, body, HANDS_CLIP)?
+            .map_or_else(Vec::new, |clip| finger_hold(&clip));
+        let rig = BodyRig::new(body, &self.ja.rig, hold);
+        Ok(Holder {
+            ja: Arc::clone(&self.ja),
+            body: rig,
+            scene: LoadedScene {
+                name: body.name.clone(),
+                models: vec![Placed::at(body.clone(), [0.0; 3])],
+                ..LoadedScene::default()
+            },
+            hand,
+        })
+    }
+
     /// Each of the body's nodes, in its parent's space (position,
     /// rotation), with `gun` in its right hand held as `grip` and `stance`
     /// say. `place` puts the gun's model in the hand's space: the gun's
@@ -430,13 +472,28 @@ impl Holder {
         let shape = GunShape::of(&placed_model(gun, place))
             .ok_or("the model has no triangles for a hand to hold")?;
         let (wield, blaster) = grip.wield();
-        let release = if stance == Stance::Ready { 0 } else { NEVER };
-        let pose = run(
-            &self.ja,
-            (wield, true, 0..=AIM_FROM + SETTLE_MS),
-            standing(&self.ja, wield, release),
-            |figure, now| figure.pose(now as f64),
-        )?
+        let lowered = matches!(stance, Stance::Ready | Stance::Walking);
+        let release = if lowered { 0 } else { NEVER };
+        let (ready, ..) = self::gun(wield);
+        let legs = match stance {
+            Stance::Walking => Anim::BOTH_WALK1,
+            _ => Anim::BOTH_STAND1,
+        };
+        let ja = &self.ja;
+        let step = |now| -> Result<Step, String> {
+            Ok(Step {
+                legs: ja.part(legs, 0, true)?,
+                torso: ja.part(ready, 0, true)?,
+                shooting: aimed(now, AIM_FROM, release),
+            })
+        };
+        let end = match stance {
+            Stance::Walking => AIM_FROM + WALK_MS,
+            _ => AIM_FROM + SETTLE_MS,
+        };
+        let pose = run(ja, (wield, true, 0..=end), step, |figure, now| {
+            figure.pose(now as f64)
+        })?
         .pop()
         .ok_or("no pose")?;
         // The gun aims at a point ahead of where its muzzle stands in JA's
@@ -462,7 +519,7 @@ impl Holder {
                 before: [None; 2],
             },
             streak: Streak::default(),
-            raise: if stance == Stance::Ready { 0.0 } else { 1.0 },
+            raise: if lowered { 0.0 } else { 1.0 },
             looked_through: false,
             alive: true,
         };

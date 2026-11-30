@@ -95,6 +95,13 @@ const KEEP_CAMERA_BELOW: f32 = 0.1;
 /// The colors of a hook's marker and of a compared model's origin's.
 const HOOK_COLOR: [u8; 3] = [255, 140, 26];
 const GRIP_COLOR: [u8; 3] = [40, 210, 230];
+/// The color of the first model's bones (`bone_lines`). A compared
+/// model's bones are drawn in `GRIP_COLOR`.
+const BONE_COLOR: [u8; 3] = [255, 215, 60];
+/// The guns of K1 a posed body holds (`ModelView::pose_bodies`): its
+/// blaster rifle and its blaster pistol.
+const POSE_RIFLE: &str = "w_blstrrfl_001";
+const POSE_PISTOL: &str = "w_blstrpstl_001";
 /// How far the camera is from the hand that holds the model, meters
 /// (`ModelView::framing`).
 const HELD_DISTANCE: f32 = 1.6;
@@ -417,7 +424,12 @@ impl Part {
 
     /// The model in the file at `path`, made in another program.
     fn import(path: &str) -> Result<Part, String> {
-        let imported = model_edit::import(std::path::Path::new(path))?;
+        let mut imported = model_edit::import(std::path::Path::new(path))?;
+        // A body rigged on a KOTOR body names the supermodel its clips come
+        // from, as kjk's FBX export wrote it.
+        if imported.model.supermodel.is_none() {
+            imported.model.supermodel = imported.supermodel.clone();
+        }
         let scene = LoadedScene {
             name: path.to_string(),
             models: vec![Placed::at(imported.model, [0.0; 3])],
@@ -753,6 +765,19 @@ pub struct ModelView {
     /// The character as posed for `hold`: each body node in its parent's
     /// space, and the right hand's place in the body's space.
     held: Option<(Vec<(Vec3, Quat)>, Mat4)>,
+    /// Each body shown, posed for `hold` while the first model is a body
+    /// (`is_posable`): for each part, its first model's nodes in their
+    /// parents' space, or none for a part that is no body. Empty while no
+    /// body is posed.
+    posed: Vec<Option<Vec<(Vec3, Quat)>>>,
+    /// A poser for each body shown, by `body_key` (`Holder::with_body`).
+    posers: BTreeMap<String, Holder>,
+    /// The guns of K1 a posed body holds, read the first time.
+    guns: BTreeMap<&'static str, Part>,
+    /// Whether the bones of each body shown are drawn (`bones on`).
+    show_bones: bool,
+    /// The bones of each body shown, as it is shown now (`bones_of`).
+    bones: Vec<Bones>,
     /// What the next click on the model sets, while the viewer waits for
     /// one.
     picking: Option<Picked>,
@@ -915,6 +940,11 @@ pub fn open(
         holder: None,
         hold: None,
         held: None,
+        posed: Vec::new(),
+        posers: BTreeMap::new(),
+        guns: BTreeMap::new(),
+        show_bones: false,
+        bones: Vec::new(),
         picking: None,
         camera: None,
         scale_factor: 1.0,
@@ -1005,6 +1035,27 @@ impl ModelView {
                 }
                 scene.models.push(placed);
             }
+            if let Some(Some(locals)) = self.posed.get(at) {
+                let body = &mut scene.models[first_model];
+                for (node, (place, turn)) in body.ir.nodes.iter_mut().zip(locals) {
+                    node.translation = place.to_array();
+                    node.rotation = turn.to_array();
+                }
+                let hand = body.ir.node_index(asset_odyssey::hooks::HANDS[0]);
+                let gun = (self.hold).and_then(|(grip, _)| self.guns.get(gun_name(grip)));
+                if let (Some(hand), Some(gun)) = (hand, gun) {
+                    for placed in &gun.scene.models {
+                        let mut placed = placed.clone();
+                        placed.offset = [0.0; 3];
+                        placed.hook = Some((first_model, hand));
+                        placed.hook_local = placed.attach.take();
+                        scene.models.push(placed);
+                    }
+                    for (name, texture) in &gun.scene.textures {
+                        (scene.textures.entry(name.clone())).or_insert_with(|| texture.clone());
+                    }
+                }
+            }
             scene.blades.extend(part.scene.blades.iter().map(|blade| {
                 let mut blade = blade.clone();
                 blade.model += first_model;
@@ -1047,6 +1098,7 @@ impl ModelView {
             self.held = None;
         }
         let scene = self.compose();
+        self.bones = bones_of(&scene);
         self.shown = Facts::of(&scene);
         self.orbit = self.framing();
         self.pending = Some(scene);
@@ -1063,6 +1115,9 @@ impl ModelView {
         let at = self
             .adjustable()
             .ok_or("only a model from a file can be picked on")?;
+        if !self.posed.is_empty() {
+            return Err("a posed body cannot be picked on: set the pose to Off first".into());
+        }
         let part = &self.parts[at];
         // From the scene's space to the space the model is shown in at its
         // own origin.
@@ -1972,6 +2027,10 @@ impl ModelView {
             return Vec::new();
         };
         let part = &self.parts[at];
+        if !self.posed.is_empty() {
+            // The hooks stand where the body has them at rest.
+            return Vec::new();
+        }
         if let Some((_, hand)) = &self.held {
             // The model in the character's hand: only the first is shown.
             if at != 0 {
@@ -2002,9 +2061,13 @@ impl ModelView {
     /// shown now, or no pose while no character holds it.
     fn pose_held(&mut self) -> Result<(), String> {
         self.held = None;
+        self.posed.clear();
         let Some(hold) = self.hold else {
             return Ok(());
         };
+        if self.first_is_body() {
+            return self.pose_bodies(hold);
+        }
         let placed = (self.parts.first())
             .and_then(|part| part.scene.models.first())
             .ok_or("no model is shown")?
@@ -2014,6 +2077,74 @@ impl ModelView {
         let locals = holder.posed((&placed.ir, place), hold)?;
         let hand = node_place(&holder.scene.models[0].ir, &locals, holder.hand);
         self.held = Some((locals, hand));
+        Ok(())
+    }
+
+    /// Whether the first model shown is a body the viewer poses itself
+    /// (`is_posable`), in the place of the character that holds a model.
+    fn first_is_body(&self) -> bool {
+        (self.parts.first())
+            .and_then(|part| part.scene.models.first())
+            .is_some_and(|placed| is_posable(&placed.ir))
+    }
+
+    /// K1's gun for `grip`, read the first time.
+    fn gun(&mut self, grip: Grip) -> Result<&Part, String> {
+        let name = gun_name(grip);
+        if !self.guns.contains_key(name) {
+            let part = Part::read(Game::Kotor1, name, None)?;
+            self.guns.insert(name, part);
+        }
+        self.guns
+            .get(name)
+            .ok_or_else(|| format!("{name}: not read"))
+    }
+
+    /// Each body shown posed as `grip` and `stance` say, holding K1's gun
+    /// for `grip` in its right hand. The game's own code poses it, as it
+    /// poses the character that holds a model (`Holder::with_body`). A
+    /// model that is no body is shown as it is.
+    fn pose_bodies(&mut self, (grip, stance): (Grip, Stance)) -> Result<(), String> {
+        let gun = (self.gun(grip)?.scene.models.first())
+            .ok_or("the gun has no model")?
+            .ir
+            .clone();
+        let mut discovery = None;
+        let mut posed = Vec::new();
+        for at in 0..self.parts.len() {
+            let part = &self.parts[at];
+            let Some(body) = (part.scene.models.first())
+                .filter(|placed| is_posable(&placed.ir))
+                .map(|placed| placed.ir.clone())
+            else {
+                posed.push(None);
+                continue;
+            };
+            let game = match part.from {
+                From::Game(game @ (Game::Kotor1 | Game::Kotor2)) => game,
+                _ => Game::Kotor1,
+            };
+            let key = body_key(part);
+            if !self.posers.contains_key(&key) {
+                let discovery = discovery.get_or_insert_with(kjk_game::discover);
+                let poser = self.holder()?.with_body(discovery, game, &body)?;
+                self.posers.insert(key.clone(), poser);
+            }
+            let poser = self.posers.get(&key).ok_or("no poser")?;
+            posed.push(Some(poser.posed((&gun, Mat4::IDENTITY), (grip, stance))?));
+        }
+        self.posed = posed;
+        Ok(())
+    }
+
+    /// The `bones` command: `bones on` draws the bones of each body shown,
+    /// and `bones off` stops.
+    fn bones_command(&mut self, words: &[&str]) -> Result<(), String> {
+        self.show_bones = match words {
+            ["on"] => true,
+            ["off"] => false,
+            _ => return Err("bones: give on or off".into()),
+        };
         Ok(())
     }
 
@@ -2056,10 +2187,12 @@ impl ModelView {
     }
 
     /// The `hold` command: `hold off` lets go of the model, and `hold
-    /// ready`, `hold aimed` or `hold firing` puts it in the character's
-    /// right hand, standing ready, aiming, or at a shot's kick. `rifle` or
-    /// `pistol` after it says how the gun is held. Without it the grip is
-    /// kept, or guessed from the model's length (`guessed_grip`).
+    /// ready`, `hold aimed`, `hold firing` or `hold walking` puts it in the
+    /// character's right hand, standing ready, aiming, at a shot's kick, or
+    /// walking with it ready. A body shown first is posed itself
+    /// (`pose_bodies`). `rifle` or `pistol` after it says how the gun is
+    /// held. Without it the grip is kept, or guessed from the model's
+    /// length (`guessed_grip`).
     fn hold_command(&mut self, words: &[&str]) -> Result<(), String> {
         let (stance, grip) = match words {
             ["off"] => {
@@ -2069,13 +2202,22 @@ impl ModelView {
                 return Ok(());
             }
             [stance, rest @ ..] if rest.len() <= 1 => (*stance, rest.first().copied()),
-            _ => return Err("hold: give off, ready, aimed or firing, then rifle or pistol".into()),
+            _ => {
+                return Err(
+                    "hold: give off, ready, aimed, firing or walking, then rifle or pistol".into(),
+                );
+            }
         };
         let stance = match stance {
             "ready" => Stance::Ready,
             "aimed" => Stance::Aimed,
             "firing" => Stance::Shot,
-            other => return Err(format!("hold {other}: give off, ready, aimed or firing")),
+            "walking" => Stance::Walking,
+            other => {
+                return Err(format!(
+                    "hold {other}: give off, ready, aimed, firing or walking"
+                ));
+            }
         };
         let grip = match grip {
             Some("rifle") => Grip::Rifle,
@@ -2268,6 +2410,53 @@ fn hook_labels(
                 egui::FontId::proportional(13.0),
                 egui::Color32::from_rgb(r, g, b),
             );
+        }
+    }
+}
+
+/// The bones of each body shown, while `bones on`: a dot at each joint and
+/// a line to the joint it hangs from, drawn over the models. The first
+/// model's bones are yellow, a compared model's cyan. `view_rect` is the
+/// part of the window the panel leaves free.
+fn bone_lines(
+    ctx: &egui::Context,
+    view: &ModelView,
+    cameras: &Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
+    view_rect: egui::Rect,
+) {
+    if !view.show_bones {
+        return;
+    }
+    let Ok((camera, eye)) = cameras.single() else {
+        return;
+    };
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("bones"),
+        ))
+        .with_clip_rect(view_rect);
+    let corner = viewport_corner(camera);
+    for bones in &view.bones {
+        let [r, g, b] = if bones.first { BONE_COLOR } else { GRIP_COLOR };
+        let color = egui::Color32::from_rgb(r, g, b);
+        let spots: Vec<Option<egui::Pos2>> = (bones.joints.iter())
+            .map(|joint| {
+                let spot = camera
+                    .world_to_viewport(eye, game_to_bevy() * joint.at)
+                    .ok()?;
+                let spot = spot + corner;
+                Some(egui::pos2(spot.x, spot.y))
+            })
+            .collect();
+        for (joint, spot) in bones.joints.iter().zip(&spots) {
+            let above = joint.parent.and_then(|parent| spots[parent]);
+            if let (Some(spot), Some(above)) = (spot, above) {
+                painter.line_segment([*spot, above], egui::Stroke::new(2.0, color));
+            }
+        }
+        for spot in spots.iter().flatten() {
+            painter.circle_filled(*spot, 3.0, color);
         }
     }
 }
@@ -2743,6 +2932,7 @@ fn command(
             }
         }
         ["hold", rest @ ..] => view.hold_command(rest)?,
+        ["bones", rest @ ..] => view.bones_command(rest)?,
         ["pick", rest @ ..] => return view.pick_command(rest),
         ["blender", rest @ ..] => return view.blender_command(rest),
         ["picker"] => view.to_picker = true,
@@ -3016,6 +3206,7 @@ fn window(
         (high.y * pixels).round().max(0.0) as u32,
     ));
     hook_labels(&ctx, view, &cameras, free);
+    bone_lines(&ctx, view, &cameras, free);
     view.pointer_on_panel = ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui();
     view.keys_on_panel = ctx.egui_wants_keyboard_input();
     gizmo_in_view(&ctx, view, &cameras, free);
@@ -3032,6 +3223,7 @@ fn window(
         let words: Vec<&str> = line.split_whitespace().collect();
         let done = match words.as_slice() {
             ["hold", rest @ ..] => Some(view.hold_command(rest)),
+            ["bones", rest @ ..] => Some(view.bones_command(rest)),
             ["pick", rest @ ..] => Some(view.pick_command(rest).map(|_| ())),
             ["blender", rest @ ..] => Some(view.blender_command(rest).map(|_| ())),
             _ => view.adjust_command(&words),
@@ -3098,11 +3290,121 @@ fn grip_word(grip: Grip) -> &'static str {
 }
 
 /// The word for a stance in the `hold` command and in `dump`.
+/// K1's gun a posed body holds for `grip`.
+fn gun_name(grip: Grip) -> &'static str {
+    match grip {
+        Grip::Rifle => POSE_RIFLE,
+        Grip::Pistol => POSE_PISTOL,
+    }
+}
+
+/// Whether `ir` is a body the viewer can pose: it has bones, a mesh bound
+/// to them (`model_edit::export::is_body`), and a right hand node
+/// (`rhand`) a gun hangs from.
+fn is_posable(ir: &asset_odyssey::model::ModelIr) -> bool {
+    model_edit::export::is_body(ir) && ir.node_index(asset_odyssey::hooks::HANDS[0]).is_some()
+}
+
+/// What a body's poser is kept by: where its model is from, its name, and
+/// how many nodes and meshes it has, so a body read again from a changed
+/// file gets a new poser.
+fn body_key(part: &Part) -> String {
+    let (nodes, meshes) = (part.scene.models.first()).map_or((0, 0), |placed| {
+        (placed.ir.nodes.len(), placed.ir.meshes.len())
+    });
+    format!("{}:{}:{nodes}:{meshes}", part.key(), part.name)
+}
+
+/// A joint of a body shown (`bones_of`): its node's name, its place in
+/// game space, and the joint it hangs from, if it hangs from one.
+#[derive(Clone, Debug)]
+struct Joint {
+    name: String,
+    at: Vec3,
+    parent: Option<usize>,
+}
+
+/// The bones of a body shown: its model's name, whether it is the first
+/// model, and its joints.
+#[derive(Clone, Debug)]
+struct Bones {
+    model: String,
+    first: bool,
+    joints: Vec<Joint>,
+}
+
+/// The bones of each body in `scene`: each model that hangs from no other
+/// and has a mesh bound to bones. A bone is a node a skin moves, or a node
+/// above one, short of the model's own node. Each joint stands where the
+/// model's nodes stand now, posed or at rest.
+fn bones_of(scene: &LoadedScene) -> Vec<Bones> {
+    let mut all = Vec::new();
+    for (index, placed) in scene.models.iter().enumerate() {
+        let ir = &placed.ir;
+        if placed.hook.is_some() {
+            continue;
+        }
+        let mut bone = vec![false; ir.nodes.len()];
+        for skin in ir.meshes.iter().filter_map(|mesh| mesh.skin.as_ref()) {
+            for &joint in &skin.joints {
+                let mut at = Some(joint);
+                while let Some(node) = at {
+                    let Some(this) = ir.nodes.get(node) else {
+                        break;
+                    };
+                    if this.parent.is_none() || bone[node] {
+                        break;
+                    }
+                    bone[node] = true;
+                    at = this.parent;
+                }
+            }
+        }
+        if !bone.contains(&true) {
+            continue;
+        }
+        // Each node's place in the model's space, from its place and turn
+        // in its parent's. A node comes after its parent.
+        let mut worlds: Vec<Mat4> = Vec::with_capacity(ir.nodes.len());
+        for node in &ir.nodes {
+            let local = Mat4::from_rotation_translation(
+                Quat::from_array(node.rotation).normalize(),
+                Vec3::from_array(node.translation),
+            );
+            let above = (node.parent)
+                .and_then(|parent| worlds.get(parent).copied())
+                .unwrap_or(Mat4::IDENTITY);
+            worlds.push(above * local);
+        }
+        let place = kjk_game::scene::placement(placed);
+        let mut numbers: Vec<Option<usize>> = vec![None; ir.nodes.len()];
+        let mut joints = Vec::new();
+        for (node, this) in ir.nodes.iter().enumerate() {
+            if !bone[node] {
+                continue;
+            }
+            numbers[node] = Some(joints.len());
+            joints.push(Joint {
+                name: this.name.clone(),
+                at: place.transform_point3(worlds[node].w_axis.truncate()),
+                parent: (this.parent).and_then(|parent| numbers.get(parent).copied().flatten()),
+            });
+        }
+        all.push(Bones {
+            model: ir.name.clone(),
+            first: index == 0,
+            joints,
+        });
+    }
+    all
+}
+
 fn stance_word(stance: Stance) -> &'static str {
     match stance {
         Stance::Ready => "ready",
         Stance::Aimed => "aimed",
         Stance::Shot => "firing",
+        Stance::Walking => "walking",
     }
 }
 
@@ -3215,7 +3517,8 @@ fn fbx_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
 /// posed as the game poses a character holding a gun. Each control asks
 /// for the `hold` command an agent would send, into `asked`.
 fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
-    ui.strong("In hand");
+    let body = view.first_is_body();
+    ui.strong(if body { "Pose" } else { "In hand" });
     let shown = view.hold.map(|(_, stance)| stance);
     ui.horizontal(|ui| {
         for (stance, label, tip) in [
@@ -3234,6 +3537,11 @@ fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>
                 Some(Stance::Shot),
                 "Firing",
                 "The character fires. The gun is at the peak of its kick.",
+            ),
+            (
+                Some(Stance::Walking),
+                "Walking",
+                "The character walks with the gun held ready, one foot forward.",
             ),
         ] {
             if ui
@@ -3266,13 +3574,28 @@ fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>
                 }
             }
         });
-        ui.label(
-            egui::RichText::new(
-                "Carth holds the model at its origin, as the game holds a weapon. A compared \
-                 model is not shown while he holds it.",
+        let said = if body {
+            "Each body shown holds K1's blaster rifle or blaster pistol, posed by the game's \
+             own code. A weight that is wrong shows as a stretched or folded part."
+        } else {
+            "Carth holds the model at its origin, as the game holds a weapon. A compared \
+             model is not shown while he holds it."
+        };
+        ui.label(egui::RichText::new(said).weak());
+    }
+    if !view.bones.is_empty() {
+        let mut on = view.show_bones;
+        if ui
+            .checkbox(&mut on, "Bones")
+            .on_hover_text(
+                "Draw the bones of each body shown: a dot at each joint and a line to the \
+                 joint it hangs from. The first model's bones are yellow, a compared model's \
+                 cyan.",
             )
-            .weak(),
-        );
+            .changed()
+        {
+            asked.push(format!("bones {}", if on { "on" } else { "off" }));
+        }
     }
 }
 
@@ -4009,9 +4332,23 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "hold": view.hold.map(|(grip, stance)| serde_json::json!({
                 "grip": grip_word(grip),
                 "stance": stance_word(stance),
-                "body": held_pose::BODY.0,
+                "body": if view.posed.is_empty() { held_pose::BODY.0 } else { "shown" },
+                "gun": (!view.posed.is_empty()).then(|| gun_name(grip)),
+                "posed": view.posed.iter().filter(|posed| posed.is_some()).count(),
                 "hand": view.held.as_ref().map(|(_, hand)| hand.w_axis.truncate().to_array()),
             })),
+            "bones": {
+                "shown": view.show_bones,
+                "models": view.bones.iter().map(|bones| serde_json::json!({
+                    "model": bones.model,
+                    "first": bones.first,
+                    "joints": bones.joints.iter().map(|joint| serde_json::json!({
+                        "name": joint.name,
+                        "at": joint.at.to_array(),
+                        "parent": joint.parent.map(|parent| bones.joints[parent].name.clone()),
+                    })).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+            },
             "shown": { "min": view.shown.min.to_array(), "max": view.shown.max.to_array() },
             "message": view.message,
             "catalog": view.catalog.models.iter()

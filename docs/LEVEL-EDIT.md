@@ -222,6 +222,7 @@ That code needs Jedi Academy installed, as play does.
 - **Aimed** shows him aiming, the gun raised before his eyes and its
   stock at his cheek.
 - **Firing** shows him at the moment a shot's kick is at its peak.
+- **Walking** shows him in the middle of a step, the gun held ready.
 - **Rifle** holds the gun in both hands, the left hand under the barrel.
   **Pistol** holds it in the right hand alone. A model at least 0.45 m
   long is held as a rifle at first, and a shorter one as a pistol.
@@ -229,11 +230,31 @@ That code needs Jedi Academy installed, as play does.
 The camera then turns around his right hand, 1.6 m from it. The model's
 hooks are marked where they are in his hand. A change in the Adjust
 section poses him again at once. While he holds the model, a compared
-model is not shown. Walking, breathing and the gun's motion over time are
-not shown. In a script, `edit hold ready`, `edit hold aimed` and `edit
-hold firing` pose him, with `rifle` or `pistol` after it for the grip,
+model is not shown. A walk is shown as one moment of the stride, and
+breathing and the gun's motion over time are not shown. In a script,
+`edit hold ready`, `edit hold aimed`, `edit hold firing` and `edit hold
+walking` pose him, with `rifle` or `pistol` after it for the grip,
 and `edit hold off` lets go. `dump` gives the stance, the grip and where
 his right hand is (`hold`).
+
+When the first model is a body, the section is called Pose instead. A
+body here is a model with bones, a mesh bound to them, and a right hand
+node (`rhand`), such as K1's Sith trooper or a body rigged on it in
+Blender. Carth is then not shown. The body itself is posed by the game's
+own code, with the same Off, Ready, Aimed and Firing buttons. It holds
+K1's blaster rifle (`w_blstrrfl_001`) or blaster pistol
+(`w_blstrpstl_001`), as Rifle or Pistol says. A compared body is posed
+the same way beside it, so a new body and the KOTOR body it was rigged on
+can be checked side by side. A weight that is wrong shows as a stretched
+or folded part, and a hand that misses the gun shows that the mesh's arm
+does not lie along the arm bones. While a body is posed, its hooks are
+not marked and the model cannot be picked on.
+
+The Bones check box draws the bones of each body shown: a dot at each
+joint and a line to the joint it hangs from, over the models. The first
+model's bones are yellow, and a compared model's bones are cyan. The
+bones follow the pose. In a script, `edit bones on` and `edit bones off`
+show and hide them.
 
 A second model can be shown with the first to compare them. The panel's
 Compare section picks its game, KOTOR 1, KOTOR 2 or Jedi Academy, and

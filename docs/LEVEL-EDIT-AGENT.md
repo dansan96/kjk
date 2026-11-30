@@ -395,9 +395,15 @@ shown.
 model's origin, with its `name` (`grip of` and the model's name for a
 KOTOR weapon, `origin of` for any other) and where it is shown (`at`, in
 meters). It is empty while a character holds the model. `hold` is null, or says how a character
-holds the first model: its `stance` (`ready`, `aimed` or `firing`), its
+holds the first model: its `stance` (`ready`, `aimed`, `firing` or `walking`), its
 `grip` (`rifle` or `pistol`), the `body` model, and where the right hand
-is (`hand`, in meters). `shown` is the box of everything shown.
+is (`hand`, in meters). While the first model is a body, `body` is
+`shown`, `gun` names the K1 gun each body holds, and `posed` is how many
+bodies are posed. `bones` says whether the bones are drawn (`shown`), and
+lists each body shown (`models`): its `model` name, whether it is the
+first model (`first`), and its `joints`. Each joint has its `name`, its
+place (`at`, in meters, as it is shown now) and the joint it hangs from
+(`parent`). `shown` is the box of everything shown.
 `orbit` is the camera: the point it turns around (`target`), its angle
 around that point from the X axis (`yaw`) and its height angle (`pitch`),
 both in degrees, and its distance in meters. `catalog` counts the models
@@ -488,9 +494,10 @@ gives the project's `name` and `folder`, or is null. `compare project
 NAME` and `--models project NAME` show a project. Each frames the camera
 again, as a change of models does.
 
-`hold ready`, `hold aimed` and `hold firing` put the first model in
-Carth's right hand, posed as the game poses a character holding a gun:
-standing ready, aiming, or at a shot's kick. Add `rifle` or `pistol` for
+`hold ready`, `hold aimed`, `hold firing` and `hold walking` put the
+first model in Carth's right hand, posed as the game poses a character
+holding a gun: standing ready, aiming, at a shot's kick, or in the middle
+of a step with the gun ready. Add `rifle` or `pistol` for
 the grip. Without it, a model at least 0.45 m long is held as a rifle.
 `hold off` shows the model alone again. While he holds it, the camera
 turns around his right hand, and the hooks' markers are drawn where the
@@ -498,6 +505,18 @@ hooks are in his hand. Check a gun's grip this way after setting its
 origin. From the side (`orbit 0 0`), the hand should close round the
 handle with the gun's body above it. The first `hold` reads Jedi
 Academy's skeleton and takes a few seconds.
+
+When the first model is a body (it has bones, a mesh bound to them and
+an `rhand` node), `hold` poses the body itself instead of Carth. Each
+body shown, the first and a compared one, is posed the same way and holds
+K1's blaster rifle (`w_blstrrfl_001`) or blaster pistol
+(`w_blstrpstl_001`). Compare a body rigged in Blender with the KOTOR body
+it was rigged on this way. A stretched or folded part shows a wrong
+weight. While a body is posed, `pick` is refused and `hooks` is empty.
+
+`bones on` draws the bones of each body shown, and `bones off` hides
+them. The first model's bones are yellow, a compared model's cyan, and
+they follow the pose.
 
 A command that would leave no model from a file to fit, a scale of 0 or
 less or past 1000, and an axis that is not x, y or z are refused. For a

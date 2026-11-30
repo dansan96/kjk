@@ -150,6 +150,14 @@ changes how the model is shown, not the file.
   middle of the model's box, and Bottom center to the middle of the
   box's bottom. Set origin moves it to the point now shown at the X, Y
   and Z typed beside it, in meters.
+- **Pick** beside Origin waits for a click on the model, and sets the
+  origin at the point clicked. The point is the middle of the part
+  clicked, as seen from the camera: halfway between where the line from
+  the camera enters the model and where it next leaves it. A click on a
+  handle seen from the side therefore sets the origin in the middle of
+  the handle. A drag still turns the camera, and Esc stops waiting. The
+  panel says what the next click sets. A click works the same while a
+  character holds the model.
 - **Move origin along X, Y or Z** moves the origin by 1 cm or 1 mm either
   way along that axis. The model moves the other way. A move of the
   origin alone that moves the model 10 cm or less keeps the camera where
@@ -159,7 +167,9 @@ changes how the model is shown, not the file.
 - **Hooks** are points the game finds by name. A gun needs a
   `bullethook`, where its shots leave it. Type the hook's name (lowercase
   letters, digits and underscores, at most 31 characters), then press
-  Muzzle or Set hook. Muzzle puts the hook at the middle of the far end of
+  Muzzle, Pick or Set hook. Pick waits for a click on the model, as the
+  origin's Pick does, and sets the hook at the middle of the part
+  clicked. Muzzle puts the hook at the middle of the far end of
   the model's longest side, the end further from the origin, which is
   where a gun's barrel ends once its grip is the origin. Set hook puts it
   at the X, Y and Z typed beside it, in meters. Each hook is listed with
@@ -174,7 +184,8 @@ long along Y at a scale of ×0.3688, as K1's rifle is. In a script, `edit
 scale FACTOR`, `edit scale match`, `edit scale length METERS` (the
 longest side), `edit turn x|y|z DEGREES` (any angle), `edit origin
 center`, `edit origin bottom`, `edit origin X Y Z`, `edit origin move x|y|z
-METERS` and `edit reset` do
+METERS`, `edit pick origin ACROSS DOWN`, `edit pick hook NAME ACROSS
+DOWN` (a pixel of the window, across and down) and `edit reset` do
 the same. `dump` gives each model's adjustment (`adjust`: its scale, its
 turn as a quaternion, and the point of the file's model that is its
 origin). The adjustment is kept when the model is a model project

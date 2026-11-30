@@ -71,6 +71,12 @@ const SUGGESTIONS: usize = 12;
 /// grip is named (`ModelView::guessed_grip`). K1's blaster pistol is about
 /// 0.25 m long and its blaster rifle about 0.7 m.
 const RIFLE_LENGTH: f32 = 0.45;
+/// The farthest the cursor may move between the left button going down and
+/// coming up, in pixels, for a click rather than a drag (`pick_clicks`).
+const CLICK_MOST: f32 = 4.0;
+/// Hits along a pick's ray closer together than this, meters, are one
+/// surface: two triangles that share an edge (`ModelView::pick_point`).
+const SAME_HIT: f32 = 0.0005;
 /// The farthest a change of the origin alone may move the model, meters,
 /// for the camera to stay where it is (`ModelView::adjust`).
 const KEEP_CAMERA_BELOW: f32 = 0.1;
@@ -636,6 +642,33 @@ pub struct ModelView {
     /// The character as posed for `hold`: each body node in its parent's
     /// space, and the right hand's place in the body's space.
     held: Option<(Vec<(Vec3, Quat)>, Mat4)>,
+    /// What the next click on the model sets, while the viewer waits for
+    /// one.
+    picking: Option<Picked>,
+    /// The camera as of the last frame, and the window's scale factor: a
+    /// pick's ray is cast from them (`pick_at`).
+    camera: Option<(Camera, GlobalTransform)>,
+    scale_factor: f32,
+    /// Where the cursor was when the left button went down, to tell a
+    /// click from a drag.
+    pressed_at: Option<Vec2>,
+}
+
+/// What a point picked on the model sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Picked {
+    Origin,
+    Hook(String),
+}
+
+impl Picked {
+    /// The words for it in the `pick` command and in `dump`.
+    fn words(&self) -> String {
+        match self {
+            Picked::Origin => "origin".to_string(),
+            Picked::Hook(name) => format!("hook {name}"),
+        }
+    }
 }
 
 /// `name` of `game` read into a viewer and its first scene. `level` names
@@ -681,6 +714,10 @@ pub fn open(
         holder: None,
         hold: None,
         held: None,
+        picking: None,
+        camera: None,
+        scale_factor: 1.0,
+        pressed_at: None,
     };
     if let Some(at) = view.adjustable() {
         view.scale_typed = view.parts[at].adjust.scale;
@@ -798,6 +835,122 @@ impl ModelView {
         self.shown = Facts::of(&scene);
         self.orbit = self.framing();
         self.pending = Some(scene);
+    }
+
+    /// The point of the model from a file that a ray through the view hits,
+    /// as the model is shown at its own origin (as `origin X Y Z` and
+    /// `hook NAME X Y Z` take a point). The ray is in game space. The point
+    /// is halfway between where the ray first enters the model and where it
+    /// next leaves it, so a click on a handle seen from the side picks the
+    /// middle of the handle. Where the ray leaves nowhere, the point is
+    /// where it enters.
+    fn pick_point(&self, (from, way): (Vec3, Vec3)) -> Result<Vec3, String> {
+        let at = self
+            .adjustable()
+            .ok_or("only a model from a file can be picked on")?;
+        let part = &self.parts[at];
+        // From the scene's space to the space the model is shown in at its
+        // own origin.
+        let to_part = match &self.held {
+            Some(_) if at != 0 => return Err("the model is not shown".into()),
+            Some((_, hand)) => hand.inverse(),
+            None => Mat4::from_translation(-self.shift(at)),
+        };
+        let (from, way) = (
+            to_part.transform_point3(from),
+            to_part.transform_vector3(way).normalize_or_zero(),
+        );
+        let mut hits: Vec<f32> = Vec::new();
+        for placed in &part.scene.models {
+            for mesh in &placed.ir.meshes {
+                let world = placement(placed) * to_mat4(&placed.ir.nodes[mesh.node].world);
+                let points: Vec<Vec3> = (mesh.positions.iter())
+                    .map(|point| world.transform_point3(Vec3::from_array(*point)))
+                    .collect();
+                for &[a, b, c] in mesh.indices.as_chunks::<3>().0 {
+                    let corners = [a, b, c].map(|i| points.get(i as usize).copied());
+                    if let [Some(a), Some(b), Some(c)] = corners
+                        && let Some(distance) = ray_hits((from, way), [a, b, c])
+                    {
+                        hits.push(distance);
+                    }
+                }
+            }
+        }
+        hits.sort_by(f32::total_cmp);
+        let first = *hits.first().ok_or("the click missed the model")?;
+        let leaves = hits
+            .iter()
+            .copied()
+            .find(|&distance| distance > first + SAME_HIT);
+        let distance = leaves.map_or(first, |leaves| (first + leaves) / 2.0);
+        Ok(from + way * distance)
+    }
+
+    /// `picked` set at the point of the model under the window's point
+    /// `cursor` (logical pixels). What to say when it is set.
+    fn pick_at(&mut self, picked: &Picked, cursor: Vec2) -> Result<String, String> {
+        let (camera, eye) = self.camera.as_ref().ok_or("the view has no camera yet")?;
+        let ray = camera
+            .viewport_to_world(eye, cursor)
+            .map_err(|why| format!("no ray through that point: {why:?}"))?;
+        let to_game = game_to_bevy().inverse();
+        let point = self.pick_point((to_game * ray.origin, to_game * *ray.direction))?;
+        let [x, y, z] = point
+            .to_array()
+            .map(|value| (value * 1000.0).round() / 1000.0);
+        match picked {
+            Picked::Origin => {
+                self.adjust(|part, _| Ok(part.adjust.with_origin_at(point)))?;
+                Ok(format!("Origin set at the point picked ({x}, {y}, {z} m)."))
+            }
+            Picked::Hook(name) => {
+                self.set_hook(name, Some(point))?;
+                Ok(format!("Hook {name} set at {x}, {y}, {z} m."))
+            }
+        }
+    }
+
+    /// The `pick` command. `pick origin` or `pick hook NAME` waits for a
+    /// click on the model. With two numbers after it, the pixel of
+    /// `view.png` across and down, it picks that point at once. `pick off`
+    /// stops waiting.
+    fn pick_command(&mut self, words: &[&str]) -> Result<Option<String>, String> {
+        let (picked, rest) = match words {
+            ["off"] => {
+                self.picking = None;
+                return Ok(None);
+            }
+            ["origin", rest @ ..] => (Picked::Origin, rest),
+            ["hook", name, rest @ ..] => {
+                if let Some(problem) = model_edit::project::hook_problem(name) {
+                    return Err(format!("Invalid hook name {name:?}: {problem}."));
+                }
+                (Picked::Hook(name.to_string()), rest)
+            }
+            _ => return Err("pick: give origin, hook NAME or off".into()),
+        };
+        self.adjustable()
+            .ok_or("only a model from a file can be picked on, and none is shown")?;
+        match rest {
+            [] => {
+                self.picking = Some(picked);
+                Ok(None)
+            }
+            [across, down] => {
+                let number = |word: &str| {
+                    (word.parse::<f32>().ok())
+                        .filter(|value| value.is_finite())
+                        .ok_or(format!("{word} is not a number"))
+                };
+                // view.png is in the window's physical pixels.
+                let cursor = Vec2::new(number(across)?, number(down)?) / self.scale_factor;
+                let said = self.pick_at(&picked, cursor)?;
+                self.message = Some(said.clone());
+                Ok(Some(said))
+            }
+            _ => Err("pick: give the pixel across and down, or nothing".into()),
+        }
     }
 
     /// The camera framing everything shown. While a character holds the
@@ -1345,6 +1498,7 @@ pub fn install(app: &mut App, mut view: ModelView, headless: bool) {
                 rebuild,
                 grid,
                 hook_markers,
+                pick_clicks,
                 orbit,
                 place_camera,
             )
@@ -1566,6 +1720,53 @@ fn orbit(
     }
 }
 
+/// While the viewer waits for a pick: a click on the model (the left
+/// button pressed and let go within `CLICK_MOST` pixels) sets what is
+/// picked there, and Esc stops waiting. The camera and the window's scale
+/// factor are kept each frame for `ModelView::pick_at`.
+fn pick_clicks(
+    mut view: ResMut<ModelView>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
+) {
+    let view = &mut *view;
+    view.camera = cameras
+        .single()
+        .ok()
+        .map(|(camera, eye)| (camera.clone(), *eye));
+    let window = windows.single().ok();
+    if let Some(window) = window {
+        view.scale_factor = window.scale_factor();
+    }
+    if view.picking.is_none() {
+        view.pressed_at = None;
+        return;
+    }
+    if !view.keys_on_panel && keys.just_pressed(KeyCode::Escape) {
+        view.picking = None;
+        return;
+    }
+    let cursor = window.and_then(Window::cursor_position);
+    if buttons.just_pressed(MouseButton::Left) {
+        view.pressed_at = cursor.filter(|_| !view.pointer_on_panel);
+    }
+    if buttons.just_released(MouseButton::Left)
+        && let (Some(pressed), Some(cursor)) = (view.pressed_at.take(), cursor)
+        && pressed.distance(cursor) <= CLICK_MOST
+        && let Some(picked) = view.picking.clone()
+    {
+        match view.pick_at(&picked, cursor) {
+            Ok(said) => {
+                view.message = Some(said);
+                view.picking = None;
+            }
+            Err(why) => view.message = Some(why),
+        }
+    }
+}
+
 fn place_camera(view: Res<ModelView>, mut cameras: Query<&mut Transform, With<FlyCamera>>) {
     let transform = view.orbit.transform();
     for mut camera in &mut cameras {
@@ -1594,7 +1795,8 @@ fn commands(
 /// `uncompare` takes it away, and `layout side` or `layout overlay` stands
 /// it beside the first or over it. `picker` starts the picker again and
 /// closes the viewer, and `close` closes it. `hold` puts the model in a
-/// character's hand (`ModelView::hold_command`). The Adjust section's
+/// character's hand (`ModelView::hold_command`), and `pick` sets the origin
+/// or a hook at a point of the model (`ModelView::pick_command`). The Adjust section's
 /// commands are `ModelView::adjust_command`'s.
 fn command(
     view: &mut ModelView,
@@ -1623,6 +1825,7 @@ fn command(
             }
         }
         ["hold", rest @ ..] => view.hold_command(rest)?,
+        ["pick", rest @ ..] => return view.pick_command(rest),
         ["picker"] => view.to_picker = true,
         ["close"] => {
             exit.write(AppExit::Success);
@@ -1898,6 +2101,7 @@ fn window(
         let words: Vec<&str> = line.split_whitespace().collect();
         let done = match words.as_slice() {
             ["hold", rest @ ..] => Some(view.hold_command(rest)),
+            ["pick", rest @ ..] => Some(view.pick_command(rest).map(|_| ())),
             _ => view.adjust_command(&words),
         };
         if let Some(Err(why)) = done {
@@ -1917,6 +2121,30 @@ fn node_place(model: &asset_odyssey::model::ModelIr, locals: &[(Vec3, Quat)], no
         at = model.nodes[index].parent;
     }
     place
+}
+
+/// How far along `ray` (from a point, along a unit direction) it hits the
+/// triangle `corners`, from either side, or `None` where it misses it or
+/// the triangle is behind its start (Moller and Trumbore's test).
+fn ray_hits((from, way): (Vec3, Vec3), [a, b, c]: [Vec3; 3]) -> Option<f32> {
+    let (ab, ac) = (b - a, c - a);
+    let across = way.cross(ac);
+    let det = ab.dot(across);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let to_start = from - a;
+    let u = to_start.dot(across) / det;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let up = to_start.cross(ab);
+    let v = way.dot(up) / det;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let distance = ac.dot(up) / det;
+    (distance > 0.0).then_some(distance)
 }
 
 /// The unit vector of axis `word` (`x`, `y` or `z`, either case).
@@ -2016,6 +2244,19 @@ fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>
 /// `asked`.
 fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
     ui.strong("Adjust");
+    if let Some(picked) = &view.picking {
+        let what = match picked {
+            Picked::Origin => "the origin".to_string(),
+            Picked::Hook(name) => format!("the hook {name}"),
+        };
+        ui.colored_label(
+            ui.visuals().warn_fg_color,
+            format!(
+                "Click the model where {what} goes. The point is the middle of the part \
+                 clicked, as seen from the camera. Press Esc to stop."
+            ),
+        );
+    }
     let project = (view.adjustable())
         .and_then(|at| view.parts[at].project.as_ref())
         .map(|project| (project.name.clone(), project.folder.display().to_string()));
@@ -2102,6 +2343,14 @@ fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<Strin
             .clicked()
         {
             asked.push("origin bottom".to_string());
+        }
+        let waiting = view.picking == Some(Picked::Origin);
+        if ui
+            .selectable_label(waiting, "Pick")
+            .on_hover_text("Click the model where the origin goes.")
+            .clicked()
+        {
+            asked.push(if waiting { "pick off" } else { "pick origin" }.to_string());
         }
     });
     ui.horizontal(|ui| {
@@ -2324,6 +2573,18 @@ fn hooks_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) 
             .clicked()
         {
             asked.push(format!("hook {} muzzle", view.hook_typed));
+        }
+        let waiting = view.picking == Some(Picked::Hook(view.hook_typed.clone()));
+        if ui
+            .add_enabled(named, egui::Button::selectable(waiting, "Pick"))
+            .on_hover_text("Click the model where the hook goes.")
+            .clicked()
+        {
+            asked.push(if waiting {
+                "pick off".to_string()
+            } else {
+                format!("pick hook {}", view.hook_typed)
+            });
         }
     });
     ui.horizontal(|ui| {
@@ -2585,6 +2846,7 @@ fn facts(view: &ModelView) -> serde_json::Value {
     serde_json::json!({
             "models": view.parts.iter().enumerate().map(|(at, p)| part(at, p)).collect::<Vec<_>>(),
             "layout": view.layout.key(),
+            "picking": view.picking.as_ref().map(Picked::words),
             "grips": view.compared_origins().iter()
                 .map(|(name, at)| serde_json::json!({"name": name, "at": at.to_array()}))
                 .collect::<Vec<_>>(),

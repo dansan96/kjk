@@ -419,7 +419,16 @@ longest side that long), `turn x|y|z DEGREES` (around the origin, any
 angle), `origin center`, `origin bottom` (the middle of its box's
 bottom), `origin X Y Z` (the point now shown there becomes the origin),
 `origin move x|y|z METERS` (the origin moves that far along that axis,
-and the model the other way) and `reset`. A move of the origin alone
+and the model the other way) and `reset`. `pick origin ACROSS DOWN` sets the origin at the model's
+point under that pixel of `view.png` (across from the left, down from the
+top), and `pick hook NAME ACROSS DOWN` sets a hook there. The point is
+the middle of the part under the pixel, as seen from the camera. Take a
+`shot` first and choose the pixel from it. The answer gives the point, or
+says that the pixel missed the model. `pick origin` and `pick hook NAME`
+without a pixel wait for the person's click, `pick off` stops waiting,
+and `picking` in `live.json` says what the next click sets. A pick works
+while a character holds the model too: with the camera framed on his
+hand, the middle pixel of `view.png` picks the point he holds. A move of the origin alone
 that moves the model 10 cm or less keeps the camera's angles and
 distance. `hook NAME muzzle` sets a hook at the far end of the
 model's longest side, `hook NAME X Y Z` at a point as the model is

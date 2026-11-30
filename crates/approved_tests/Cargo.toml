@@ -25,6 +25,8 @@ fmt_odyssey.workspace = true
 level_edit.workspace = true
 # FBX import (`model_import_fbx`), on the box in `models/`.
 model_edit.workspace = true
+# The exported PNG textures read back (`model_export_files`).
+image.workspace = true
 net = { workspace = true, features = ["probes"] }
 original_find.workspace = true
 ragdoll = { workspace = true, features = ["probes"] }

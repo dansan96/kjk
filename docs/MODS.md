@@ -32,7 +32,8 @@ the mod's powers can be learned and shown, but casting them does nothing.
   Workshop item's Override folder or in a level editor project's folder
   takes the place of a texture of the same name from the game's archives,
   as a TGA does. Next to a TPC or a TGA of the same name in the same
-  folder, the TPC or the TGA is used. A PNG takes no TXI. A mod made for
+  folder, the TPC or the TGA is used. A loose TXI of the same name applies
+  to a PNG, as it does to a TGA. A mod made for
   kjk, such as one the level editor's model projects make, is smaller
   with PNG textures than with TGA textures.
 - Every conversation and script in the Override folder, in every module.

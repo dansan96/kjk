@@ -14002,6 +14002,7 @@ fn model_import_fbx() {
         vec![
             ("DiffuseColor".to_string(), "box_color.png".to_string()),
             ("NormalMap".to_string(), "box_normal.png".to_string()),
+            ("ReflectionFactor".to_string(), "box_metal.png".to_string()),
         ]
     );
     assert_eq!(material.drawn.as_deref(), Some("import:box_color"));
@@ -14051,7 +14052,7 @@ fn model_projects_round_trip() {
     let read: Vec<_> = (imported.texture_files.iter())
         .filter_map(|file| file.file_name())
         .collect();
-    assert_eq!(read, ["box_color.png"]);
+    assert_eq!(read, ["box_color.png", "box_normal.png", "box_metal.png"]);
     let mut made = ModelProject::create(
         &root,
         "box",
@@ -14061,7 +14062,9 @@ fn model_projects_round_trip() {
     .unwrap();
     assert_eq!(made.source, "source/box.fbx");
     assert!(root.join("box/source/box.fbx").is_file());
-    assert!(root.join("box/source/box_color.png").is_file());
+    for map in ["box_color.png", "box_normal.png", "box_metal.png"] {
+        assert!(root.join("box/source").join(map).is_file(), "{map}");
+    }
     assert_eq!(made.adjust, Adjustment::default());
 
     made.adjust = Adjustment {
@@ -14217,4 +14220,117 @@ fn model_export_written() {
         position: [0.0; 3],
     };
     assert!(written_with_hooks("w_box", &meshes, &[long]).is_err());
+}
+
+/// `model_edit::export::files`, a model project's export
+/// (`docs/LEVEL-EDIT.md`, "Exporting a model"), made from the box in
+/// `crates/approved_tests/models/` in a temporary folder. No installs.
+///
+/// Exported as the model `w_box` with the texture `w_box_tex` and KOTOR's
+/// shine, the project gives `w_box.mdl` and `w_box.mdx`, which read back
+/// with their `bullethook`, `w_box_tex.png`, `w_box_tex.txi` naming the
+/// shine's environment map, and the material's normal and metallic maps as
+/// `w_box_tex_normal.png` and `w_box_tex_metallic.png`. The color texture's
+/// alpha is one minus the metallic map: the metal texel at the top left
+/// has none, every other texel all. Without the shine there is no TXI and
+/// the color texture is opaque. At a size of 1, every texture is 1 pixel.
+/// A model name with a capital letter, or of 17 characters, is refused.
+#[test]
+fn model_export_files() {
+    use model_edit::export;
+    use model_edit::project::{ExportSettings, ModelProject};
+
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+    let root = std::env::temp_dir().join(format!("kjk-model-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let imported = model_edit::import(&models.join("box.fbx")).unwrap();
+    let mut project = ModelProject::create(
+        &root,
+        "box",
+        &models.join("box.fbx"),
+        &imported.texture_files,
+    )
+    .unwrap();
+    project.hooks = vec![("bullethook".to_string(), [-0.5, 0.0, 0.0])];
+
+    let settings = ExportSettings {
+        model: "w_box".to_string(),
+        texture: "w_box_tex".to_string(),
+        size: None,
+        shine: true,
+    };
+    let files = export::files(&project, &settings).unwrap();
+    let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "w_box.mdl",
+            "w_box.mdx",
+            "w_box_tex.txi",
+            "w_box_tex.png",
+            "w_box_tex_normal.png",
+            "w_box_tex_metallic.png",
+        ]
+    );
+    let file = |name: &str| &files.iter().find(|(found, _)| found == name).unwrap().1;
+    let model = fmt_odyssey::mdl::Model::parse(file("w_box.mdl"), file("w_box.mdx")).unwrap();
+    let read = asset_odyssey::model::ModelIr::from_model(&model);
+    assert!(read.node("bullethook").is_some());
+    assert!(
+        read.meshes
+            .iter()
+            .all(|mesh| mesh.texture.as_deref() == Some("w_box_tex"))
+    );
+    assert_eq!(
+        String::from_utf8_lossy(file("w_box_tex.txi")),
+        format!("envmaptexture {}\n", export::SHINE_CUBE)
+    );
+    let color = image::load_from_memory(file("w_box_tex.png"))
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(color.dimensions(), (2, 2));
+    let alphas: Vec<u8> = color.pixels().map(|texel| texel.0[3]).collect();
+    assert_eq!(alphas, [0, 255, 255, 255], "the metal texel shines");
+
+    let plain = export::files(
+        &project,
+        &ExportSettings {
+            shine: false,
+            ..settings.clone()
+        },
+    )
+    .unwrap();
+    assert!(!plain.iter().any(|(name, _)| name.ends_with(".txi")));
+    let (_, plain_color) = plain
+        .iter()
+        .find(|(name, _)| name == "w_box_tex.png")
+        .unwrap();
+    let plain_color = image::load_from_memory(plain_color).unwrap().to_rgba8();
+    assert!(plain_color.pixels().all(|texel| texel.0[3] == 255));
+
+    let small = export::files(
+        &project,
+        &ExportSettings {
+            size: Some(1),
+            ..settings.clone()
+        },
+    )
+    .unwrap();
+    for (name, bytes) in small.iter().filter(|(name, _)| name.ends_with(".png")) {
+        let image = image::load_from_memory(bytes).unwrap();
+        assert_eq!((image.width(), image.height()), (1, 1), "{name}");
+    }
+
+    for model in ["W_box", "w_box_0123456789a"] {
+        let refused = export::files(
+            &project,
+            &ExportSettings {
+                model: model.to_string(),
+                ..settings.clone()
+            },
+        );
+        assert!(refused.is_err(), "{model}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
 }

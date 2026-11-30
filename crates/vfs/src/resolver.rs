@@ -1230,7 +1230,8 @@ impl Resolver {
     /// TGA, as `find_any` chooses between them. kjk also takes a PNG of the
     /// name (`ResType::PNG`), which a mod made for kjk brings: one in a
     /// higher layer wins as a TGA would, and in the same layer a TPC or a
-    /// TGA comes first. A PNG has no TXI of its own and takes none. `None` when there is neither, the
+    /// TGA comes first. A PNG holds no TXI inside it, so only a loose TXI of
+    /// its name applies to it (`texture_txi`). `None` when there is neither, the
     /// reason when the one there does not read. A TPC's frames are laid out
     /// by its own TXI, else by a loose TXI from its layer or above it
     /// (`txi_beside`). A TGA's TXI is its loose

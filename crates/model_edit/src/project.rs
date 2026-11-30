@@ -7,7 +7,8 @@
 //!
 //! - `model.toml`: the project's name, the path of its source file inside
 //!   the folder, the adjustment (`Adjustment`), and the hooks, each a
-//!   `[[hook]]` table with its `name` and its `point`.
+//!   `[[hook]]` table with its `name` and its `point`, and how it is
+//!   exported (`[export]`, `ExportSettings`).
 //! - `source/`: a copy of the file the model was imported from, and of
 //!   each texture file it named beside it. The import reads the copy, so
 //!   the project does not change when the original files move or change.
@@ -74,6 +75,26 @@ pub struct ModelProject {
     /// `bullethook`. Each point is of the model as read, in meters, so it
     /// moves with the model when the adjustment changes.
     pub hooks: Vec<(String, [f32; 3])>,
+    /// How the model is exported (`export`).
+    pub export: ExportSettings,
+}
+
+/// How a model project is exported (`export::files`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExportSettings {
+    /// The model's resource name, such as `w_blstrrfl_001`: at most 16
+    /// characters. Empty until it is chosen.
+    pub model: String,
+    /// The color texture's resource name, at most 16 characters. A model of
+    /// several textures names the others with `_2`, `_3`, … after it.
+    pub texture: String,
+    /// The longest side the textures are made at most, in pixels; `None`
+    /// keeps them as they are.
+    pub size: Option<u32>,
+    /// KOTOR's shine: the metallic map made into the color texture's alpha,
+    /// with a TXI that names an environment map, as the games make metal
+    /// shine without PBR.
+    pub shine: bool,
 }
 
 /// What is wrong with `name` as a hook's name, if anything is: 1 to 31
@@ -128,6 +149,7 @@ impl ModelProject {
             source: format!("{SOURCE_FOLDER}/{file_name}"),
             adjust: Adjustment::default(),
             hooks: Vec::new(),
+            export: ExportSettings::default(),
         };
         let saved = made
             .map_err(|error| format!("{}: {error}", folder.display()))
@@ -215,12 +237,25 @@ impl ModelProject {
                     .collect()
             })
             .unwrap_or_else(Vec::new);
+        // The export's settings: each one that does not read is the default.
+        let setting = |key: &str| document.get("export").and_then(|table| table.get(key));
+        let export = ExportSettings {
+            model: (setting("model").and_then(toml_edit::Item::as_str))
+                .map_or_else(String::new, str::to_string),
+            texture: (setting("texture").and_then(toml_edit::Item::as_str))
+                .map_or_else(String::new, str::to_string),
+            size: (setting("size").and_then(toml_edit::Item::as_integer))
+                .and_then(|size| u32::try_from(size).ok())
+                .filter(|size| *size > 0),
+            shine: (setting("shine").and_then(toml_edit::Item::as_bool)).unwrap_or(false),
+        };
         Ok(ModelProject {
             name: text_of("name")?,
             folder: folder.to_path_buf(),
             source,
             adjust,
             hooks,
+            export,
         })
     }
 
@@ -248,6 +283,14 @@ impl ModelProject {
         adjust["turn"] = list(&self.adjust.turn);
         adjust["origin"] = list(&self.adjust.origin);
         document["adjust"] = toml_edit::Item::Table(adjust);
+        let mut export = toml_edit::Table::new();
+        export["model"] = toml_edit::value(self.export.model.as_str());
+        export["texture"] = toml_edit::value(self.export.texture.as_str());
+        if let Some(size) = self.export.size {
+            export["size"] = toml_edit::value(i64::from(size));
+        }
+        export["shine"] = toml_edit::value(self.export.shine);
+        document["export"] = toml_edit::Item::Table(export);
         if !self.hooks.is_empty() {
             let mut hooks = toml_edit::ArrayOfTables::new();
             for (name, point) in &self.hooks {

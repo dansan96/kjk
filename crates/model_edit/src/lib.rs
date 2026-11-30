@@ -39,8 +39,9 @@ pub struct Imported {
     /// Texture files a material names that could not be found or read,
     /// each with the reason.
     pub missing: Vec<String>,
-    /// The texture files read from disk, beside the model or where it
-    /// named them. A texture inside the model's file is not among them.
+    /// The files on disk of every map the materials name (color, normal,
+    /// roughness, metallic and others), beside the model or where it named
+    /// them, each once. A map inside the model's file is not among them.
     pub texture_files: Vec<PathBuf>,
 }
 
@@ -122,6 +123,15 @@ pub fn import(path: &Path) -> Result<Imported, String> {
             }
         });
         drawn_by_material.insert(material.element.typed_id, drawn.clone());
+        // Every other map's file found on disk, so a project keeps a copy
+        // of it for its export (`export::files`).
+        for map in material.textures.iter() {
+            if let Some(file) = texture_file(&map.texture, folder)
+                && !texture_files.contains(&file)
+            {
+                texture_files.push(file);
+            }
+        }
         let name: &str = material.element.name.as_ref();
         materials.push(MaterialFacts {
             name: name.to_string(),
@@ -295,6 +305,118 @@ fn file_stem(texture: &ufbx::Texture) -> String {
     stem.to_ascii_lowercase()
 }
 
+/// The file on disk that holds a texture's image, found as `texture_bytes`
+/// finds it; `None` for an image inside the FBX file, or a file not found.
+fn texture_file(texture: &ufbx::Texture, folder: &Path) -> Option<PathBuf> {
+    let inside: &[u8] = &texture.content;
+    if !inside.is_empty() {
+        return None;
+    }
+    let absolute: &str = texture.absolute_filename.as_ref();
+    let relative: &str = texture.relative_filename.as_ref();
+    [
+        PathBuf::from(absolute),
+        folder.join(relative),
+        folder.join(file_name(texture)),
+    ]
+    .into_iter()
+    .find(|path| !path.as_os_str().is_empty() && path.is_file())
+}
+
+/// A texture's image file as it is stored: the one inside the FBX file when
+/// it has one, else the file it names, found where the file says, then
+/// beside the FBX file. The path of the file read, when it was one.
+fn texture_bytes(
+    texture: &ufbx::Texture,
+    folder: &Path,
+) -> Result<(Vec<u8>, Option<PathBuf>), String> {
+    let inside: &[u8] = &texture.content;
+    if !inside.is_empty() {
+        return Ok((inside.to_vec(), None));
+    }
+    let absolute: &str = texture.absolute_filename.as_ref();
+    let relative: &str = texture.relative_filename.as_ref();
+    let candidates = [
+        PathBuf::from(absolute),
+        folder.join(relative),
+        folder.join(file_name(texture)),
+    ];
+    (candidates.iter())
+        .filter(|path| !path.as_os_str().is_empty())
+        .find_map(|path| Some((std::fs::read(path).ok()?, Some(path.clone()))))
+        .ok_or_else(|| "the file is not where the model says, nor beside the model".to_string())
+}
+
+/// What a material's map is for, by the property that names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MapKind {
+    Color,
+    Normal,
+    Roughness,
+    Metallic,
+    Other,
+}
+
+impl MapKind {
+    /// The kind a map's property names: "DiffuseColor" and "BaseColor" a
+    /// color, "NormalMap" and "Bump" a normal map, "ShininessExponent" and
+    /// "Roughness" a roughness map, "ReflectionFactor" and "Metalness" a
+    /// metallic map. Programs name them so when they write PBR maps into
+    /// an FBX file's older material (Blender's writer does).
+    pub fn of(property: &str) -> MapKind {
+        let property = property.to_ascii_lowercase();
+        let has = |words: &[&str]| words.iter().any(|word| property.contains(word));
+        if has(&["normal", "bump"]) {
+            MapKind::Normal
+        } else if has(&["rough", "shininess"]) {
+            MapKind::Roughness
+        } else if has(&["metal", "reflection"]) {
+            MapKind::Metallic
+        } else if has(&["diffuse", "basecolor", "base_color", "albedo"]) {
+            MapKind::Color
+        } else {
+            MapKind::Other
+        }
+    }
+}
+
+/// One map of a material, as its file stores it.
+pub struct MapImage {
+    pub material: String,
+    pub property: String,
+    pub kind: MapKind,
+    pub bytes: Vec<u8>,
+}
+
+/// Every map the materials of the model at `path` name, as their files
+/// store them, for an export to carry beside the model. A map whose file
+/// is not found is left out.
+pub fn map_images(path: &Path) -> Result<Vec<MapImage>, String> {
+    let shown = path.display();
+    let name = path
+        .to_str()
+        .ok_or(format!("{shown}: the path is not text"))?;
+    let scene = ufbx::load_file(name, ufbx::LoadOpts::default())
+        .map_err(|error| format!("{shown}: {}", error.description.as_ref() as &str))?;
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let mut images = Vec::new();
+    for material in scene.materials.iter() {
+        let material_name: &str = material.element.name.as_ref();
+        for map in material.textures.iter() {
+            let property: &str = map.material_prop.as_ref();
+            if let Ok((bytes, _)) = texture_bytes(&map.texture, folder) {
+                images.push(MapImage {
+                    material: material_name.to_string(),
+                    property: property.to_string(),
+                    kind: MapKind::of(property),
+                    bytes,
+                });
+            }
+        }
+    }
+    Ok(images)
+}
+
 /// A texture's image: the one inside the FBX file when it has one, else
 /// the file it names, found where the file says, then beside the FBX file.
 /// The path of the file read, when it was one.
@@ -302,22 +424,7 @@ fn read_texture(
     texture: &ufbx::Texture,
     folder: &Path,
 ) -> Result<(TextureIr, Option<PathBuf>), String> {
-    let inside: &[u8] = &texture.content;
-    let (bytes, file) = if inside.is_empty() {
-        let absolute: &str = texture.absolute_filename.as_ref();
-        let relative: &str = texture.relative_filename.as_ref();
-        let candidates = [
-            PathBuf::from(absolute),
-            folder.join(relative),
-            folder.join(file_name(texture)),
-        ];
-        (candidates.iter())
-            .filter(|path| !path.as_os_str().is_empty())
-            .find_map(|path| Some((std::fs::read(path).ok()?, Some(path.clone()))))
-            .ok_or("the file is not where the model says, nor beside the model")?
-    } else {
-        (inside.to_vec(), None)
-    };
+    let (bytes, file) = texture_bytes(texture, folder)?;
     let decoded = image::load_from_memory(&bytes).map_err(|error| error.to_string())?;
     let alpha = decoded.color().has_alpha();
     let rgba = decoded.to_rgba8();

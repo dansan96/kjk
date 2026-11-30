@@ -260,6 +260,7 @@ dependencies = [
  "fmt_ja",
  "fmt_odyssey",
  "game",
+ "image",
  "launcher",
  "level_edit",
  "model_edit",

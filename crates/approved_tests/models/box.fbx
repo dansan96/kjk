@@ -4,7 +4,9 @@
 ; the mesh turned -90 degrees about X and scaled 100 times, so that the
 ; box's own numbers are meters with Z up. The box is 1 m along X, 0.2 m
 ; along Y and 0.5 m along Z, centered on its origin. Each face maps the
-; whole texture once.
+; whole texture once. Its material names a color, a normal map and a
+; metallic map (as Blender names one: ReflectionFactor), each a PNG beside
+; this file.
 FBXHeaderExtension:  {
 	FBXHeaderVersion: 1003
 	FBXVersion: 7400
@@ -96,6 +98,13 @@ Objects:  {
 		FileName: "box_normal.png"
 		RelativeFilename: "box_normal.png"
 	}
+	Texture: 4002, "Texture::box_metal", "" {
+		Type: "TextureVideoClip"
+		Version: 202
+		TextureName: "Texture::box_metal"
+		FileName: "box_metal.png"
+		RelativeFilename: "box_metal.png"
+	}
 }
 Connections:  {
 	C: "OO",2000,0
@@ -103,4 +112,5 @@ Connections:  {
 	C: "OO",3000,2000
 	C: "OP",4000,3000, "DiffuseColor"
 	C: "OP",4001,3000, "NormalMap"
+	C: "OP",4002,3000, "ReflectionFactor"
 }

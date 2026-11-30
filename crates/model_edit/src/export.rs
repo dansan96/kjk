@@ -143,6 +143,169 @@ pub fn meshes(
     written
 }
 
+/// The environment map the shine's TXI names: the cube map the games' own
+/// guns shine with, in both games.
+pub const SHINE_CUBE: &str = "cm_baremetal";
+
+/// What is wrong with `name` as a resource's name, if anything is: 1 to 16
+/// characters, each a lowercase letter, a digit or `_`.
+pub fn resref_problem(name: &str) -> Option<String> {
+    if name.is_empty() || name.len() > 16 {
+        return Some("use 1 to 16 characters".to_string());
+    }
+    let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    (!name.chars().all(allowed))
+        .then(|| "use lowercase letters, digits and underscores".to_string())
+}
+
+/// `image` made no larger than `size` along its longest side, if a size is
+/// given and the image is larger.
+fn fitted(image: image::DynamicImage, size: Option<u32>) -> image::DynamicImage {
+    match size {
+        Some(size) if image.width().max(image.height()) > size => {
+            image.resize(size, size, image::imageops::FilterType::Triangle)
+        }
+        _ => image,
+    }
+}
+
+fn png(image: &image::DynamicImage) -> Result<Vec<u8>, String> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .map_err(|error| error.to_string())?;
+    Ok(bytes.into_inner())
+}
+
+/// Every file `project` exports as `settings` say, by its file name:
+///
+/// - `MODEL.mdl` and `MODEL.mdx`: the model as the viewer shows it, with
+///   its hooks (`meshes`, `hooks`).
+/// - `TEXTURE.png`: each color texture, at most `settings.size` pixels
+///   along its longest side. A model of several textures names them
+///   `TEXTURE`, `TEXTURE_2`, … in the order its meshes use them.
+/// - `TEXTURE_normal.png`, `TEXTURE_roughness.png` and
+///   `TEXTURE_metallic.png`: the maps of the material that draws the
+///   texture, as large as the color texture, for a renderer that draws
+///   them. kjk draws none of them yet.
+/// - With `settings.shine`: the metallic map made into the color texture's
+///   alpha, one minus it, so a metal texel lets the environment map shine
+///   through as the games draw it, and `TEXTURE.txi` naming `SHINE_CUBE`.
+///   Refused for a texture without a metallic map.
+pub fn files(
+    project: &crate::project::ModelProject,
+    settings: &crate::project::ExportSettings,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if let Some(problem) = resref_problem(&settings.model) {
+        return Err(format!(
+            "Invalid model name {:?}: {problem}.",
+            settings.model
+        ));
+    }
+    if let Some(problem) = resref_problem(&settings.texture) {
+        return Err(format!(
+            "Invalid texture name {:?}: {problem}.",
+            settings.texture
+        ));
+    }
+    let source = project.source_path();
+    let imported = crate::import(&source)?;
+    // Each texture key the meshes use, in the order they use them, with
+    // its name.
+    let mut names: Vec<(String, String)> = Vec::new();
+    for key in (imported.model.meshes.iter()).filter_map(|mesh| mesh.texture.clone()) {
+        if !names.iter().any(|(known, _)| *known == key) {
+            let name = match names.len() {
+                0 => settings.texture.clone(),
+                more => format!("{}_{}", settings.texture, more + 1),
+            };
+            if let Some(problem) = resref_problem(&name) {
+                return Err(format!("Invalid texture name {name:?}: {problem}."));
+            }
+            names.push((key, name));
+        }
+    }
+    let name_of = |key: Option<&str>| {
+        (names.iter())
+            .find(|(known, _)| Some(known.as_str()) == key)
+            .map_or_else(String::new, |(_, name)| name.clone())
+    };
+    let meshes = meshes(&imported.model, &project.adjust, &settings.model, name_of);
+    let hooks = hooks(&project.hooks, &project.adjust);
+    let (mdl, mdx) = fmt_odyssey::mdl::written_with_hooks(&settings.model, &meshes, &hooks)
+        .map_err(|error| error.to_string())?;
+    let mut out = vec![
+        (format!("{}.mdl", settings.model), mdl),
+        (format!("{}.mdx", settings.model), mdx),
+    ];
+
+    let maps = crate::map_images(&source)?;
+    let decode = |bytes: &[u8]| image::load_from_memory(bytes).map_err(|error| error.to_string());
+    for (key, name) in &names {
+        let material = (imported.materials.iter())
+            .find(|material| material.drawn.as_deref() == Some(key.as_str()))
+            .map(|material| material.name.clone());
+        let map = |kind: crate::MapKind| {
+            (maps.iter()).find(|map| Some(&map.material) == material.as_ref() && map.kind == kind)
+        };
+        let color = &imported.textures[key];
+        let rgba = image::RgbaImage::from_raw(color.width, color.height, color.mips[0].clone())
+            .ok_or_else(|| format!("{name}: the color texture's size does not match"))?;
+        let mut color = image::DynamicImage::ImageRgba8(rgba);
+        color = fitted(color, settings.size);
+        let (width, height) = (color.width(), color.height());
+        if settings.shine {
+            let metallic = map(crate::MapKind::Metallic).ok_or(format!(
+                "{name}: the shine needs a metallic map, and the material has none"
+            ))?;
+            let metallic = decode(&metallic.bytes)?
+                .resize_exact(width, height, image::imageops::FilterType::Triangle)
+                .to_luma8();
+            let mut shining = color.to_rgba8();
+            for (texel, metal) in shining.pixels_mut().zip(metallic.pixels()) {
+                texel.0[3] = 255 - metal.0[0];
+            }
+            color = image::DynamicImage::ImageRgba8(shining);
+            out.push((
+                format!("{name}.txi"),
+                format!("envmaptexture {SHINE_CUBE}\n").into_bytes(),
+            ));
+        }
+        out.push((format!("{name}.png"), png(&color)?));
+        for (kind, suffix) in [
+            (crate::MapKind::Normal, "normal"),
+            (crate::MapKind::Roughness, "roughness"),
+            (crate::MapKind::Metallic, "metallic"),
+        ] {
+            if let Some(found) = map(kind) {
+                let image = decode(&found.bytes)?.resize_exact(
+                    width,
+                    height,
+                    image::imageops::FilterType::Triangle,
+                );
+                out.push((format!("{name}_{suffix}.png"), png(&image)?));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Writes `files` into `folder`, making it if it is not there. The paths of
+/// the files written.
+pub fn write(
+    folder: &std::path::Path,
+    files: &[(String, Vec<u8>)],
+) -> Result<Vec<std::path::PathBuf>, String> {
+    std::fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    let mut written = Vec::new();
+    for (name, bytes) in files {
+        let path = folder.join(name);
+        std::fs::write(&path, bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
 /// `hooks`, each a name and a point of the model as read, as the adjusted
 /// model has them.
 pub fn hooks(hooks: &[(String, [f32; 3])], adjust: &Adjustment) -> Vec<WrittenHook> {

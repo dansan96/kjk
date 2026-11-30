@@ -1,0 +1,356 @@
+//! Models made in other programs, brought into kjk's own model description
+//! (`asset_odyssey::model::ModelIr`), so the level editor's model viewer
+//! can draw them beside the games' models (`docs/LEVEL-EDIT.md`, "The
+//! model viewer").
+//!
+//! `import` reads an FBX file with ufbx (`ufbx` crate, MIT or public
+//! domain). ufbx converts every file into the space the KOTOR games use:
+//! meters, Z up, right-handed. The front of an FBX model then faces −Y.
+//! Each node's transform is baked into its mesh's vertices, so the model
+//! has one root node and its meshes are in the model's own space. A mesh
+//! with several materials becomes one mesh for each material. Every face
+//! is split into triangles.
+//!
+//! Only the base color texture is drawn. kjk draws the games' look, which
+//! has no normal, roughness or metallic maps. The model's other maps are
+//! listed in `Imported::materials`, so they can be kept for later.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use asset_odyssey::model::{IDENTITY, MeshIr, ModelIr, NodeIr};
+use asset_odyssey::texture::{Encoding, TextureFacts, TextureIr};
+
+/// What a texture key of an imported model starts with, so it never names
+/// a game's texture.
+pub const TEXTURE_PREFIX: &str = "import:";
+
+/// A model read from a file of another program.
+pub struct Imported {
+    /// The model in kjk's description: meters, Z up.
+    pub model: ModelIr,
+    /// The base color textures the meshes name, by their keys.
+    pub textures: BTreeMap<String, TextureIr>,
+    pub source: Source,
+    pub materials: Vec<MaterialFacts>,
+    /// Texture files a material names that could not be found or read,
+    /// each with the reason.
+    pub missing: Vec<String>,
+}
+
+/// What the file says about itself.
+#[derive(Debug, Clone)]
+pub struct Source {
+    pub file: PathBuf,
+    /// The program that wrote the file, as the file names it.
+    pub creator: String,
+    /// The length of the file's unit in meters (0.01 for centimeters), and
+    /// its up axis, before ufbx converted them.
+    pub unit_meters: f64,
+    pub up: &'static str,
+}
+
+/// One material of the model, with every texture map it names.
+#[derive(Debug, Clone)]
+pub struct MaterialFacts {
+    pub name: String,
+    /// Each map: the material's property that names it, as the file has
+    /// it ("DiffuseColor", "NormalMap", "ShininessExponent", …), and the
+    /// texture's file name.
+    pub maps: Vec<(String, String)>,
+    /// The key of the texture drawn as its base color, if it has one that
+    /// reads.
+    pub drawn: Option<String>,
+}
+
+/// Reads the FBX file at `path` (or an OBJ file, which ufbx also reads).
+pub fn import(path: &Path) -> Result<Imported, String> {
+    let shown = path.display();
+    let name = path
+        .to_str()
+        .ok_or(format!("{shown}: the path is not text"))?;
+    let opts = ufbx::LoadOpts {
+        target_axes: ufbx::CoordinateAxes::right_handed_z_up(),
+        target_unit_meters: 1.0,
+        space_conversion: ufbx::SpaceConversion::ModifyGeometry,
+        generate_missing_normals: true,
+        ..Default::default()
+    };
+    let scene = ufbx::load_file(name, opts)
+        .map_err(|error| format!("{shown}: {}", error.description.as_ref() as &str))?;
+    let folder = path.parent().unwrap_or(Path::new("."));
+
+    // Each material's maps, and its base color texture read.
+    let mut textures = BTreeMap::new();
+    let mut missing = Vec::new();
+    let mut materials = Vec::new();
+    let mut drawn_by_material: HashMap<u32, Option<String>> = HashMap::new();
+    for material in scene.materials.iter() {
+        let maps = (material.textures.iter())
+            .map(|map| {
+                let property: &str = map.material_prop.as_ref();
+                (property.to_string(), file_name(&map.texture))
+            })
+            .collect();
+        let base = (material.pbr.base_color.texture.as_ref()).or(material
+            .fbx
+            .diffuse_color
+            .texture
+            .as_ref());
+        let drawn = base.and_then(|texture| {
+            let key = format!("{TEXTURE_PREFIX}{}", file_stem(texture));
+            if textures.contains_key(&key) {
+                return Some(key);
+            }
+            match read_texture(texture, folder) {
+                Ok(read) => {
+                    textures.insert(key.clone(), read);
+                    Some(key)
+                }
+                Err(why) => {
+                    missing.push(format!("{}: {why}", file_name(texture)));
+                    None
+                }
+            }
+        });
+        drawn_by_material.insert(material.element.typed_id, drawn.clone());
+        let name: &str = material.element.name.as_ref();
+        materials.push(MaterialFacts {
+            name: name.to_string(),
+            maps,
+            drawn,
+        });
+    }
+
+    let mut meshes = Vec::new();
+    for node in scene.nodes.iter() {
+        let Some(mesh) = node.mesh.as_ref() else {
+            continue;
+        };
+        let to_world = node.geometry_to_world;
+        let normals_to_world = ufbx::matrix_for_normals(&to_world);
+        for part in mesh.material_parts.iter() {
+            let texture = (mesh.materials.get(part.index as usize))
+                .and_then(|material| drawn_by_material.get(&material.element.typed_id))
+                .cloned()
+                .flatten();
+            let built = part_mesh(mesh, part, &to_world, &normals_to_world, texture);
+            if !built.indices.is_empty() {
+                meshes.push(built);
+            }
+        }
+    }
+    if meshes.is_empty() {
+        return Err(format!("{shown}: no mesh with faces"));
+    }
+
+    let stem = path.file_stem().map_or_else(
+        || "imported".to_string(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    let settings = &scene.settings;
+    let creator: &str = scene.metadata.creator.as_ref();
+    Ok(Imported {
+        model: ModelIr {
+            name: stem.clone(),
+            supermodel: None,
+            nodes: vec![NodeIr {
+                name: stem,
+                parent: None,
+                translation: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                world: IDENTITY,
+                animated: false,
+            }],
+            meshes,
+            lights: Vec::new(),
+            emitters: Vec::new(),
+            animations: Vec::new(),
+            animation_scale: 1.0,
+            affected_by_fog: true,
+            refusals: Vec::new(),
+            folded: Vec::new(),
+        },
+        textures,
+        source: Source {
+            file: path.to_path_buf(),
+            creator: creator.to_string(),
+            unit_meters: settings.original_unit_meters,
+            up: original_up(settings),
+        },
+        materials,
+        missing,
+    })
+}
+
+/// The triangles of one material's faces of `mesh`, in the model's space.
+/// A corner that shares its place, normal and texture place with another
+/// is one vertex.
+fn part_mesh(
+    mesh: &ufbx::Mesh,
+    part: &ufbx::MeshPart,
+    to_world: &ufbx::Matrix,
+    normals_to_world: &ufbx::Matrix,
+    texture: Option<String>,
+) -> MeshIr {
+    let mut built = MeshIr {
+        node: 0,
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uv1: Vec::new(),
+        uv2: Vec::new(),
+        indices: Vec::new(),
+        texture,
+        lightmap: None,
+        transparency_hint: 0,
+        skinned: false,
+        shadow: true,
+        self_illum: [0.0; 3],
+        alpha: 1.0,
+        ambient: [1.0; 3],
+        diffuse: [1.0; 3],
+        uv_scroll: None,
+        skin: None,
+        dangly: None,
+        referenced: false,
+    };
+    let has_uv = mesh.vertex_uv.exists;
+    let mut corners: HashMap<(u32, u32, u32), u32> = HashMap::new();
+    let mut triangle = vec![0u32; mesh.max_face_triangles * 3];
+    for &face in part.face_indices.iter() {
+        let face = mesh.faces[face as usize];
+        let count = mesh.triangulate_face(&mut triangle, face) as usize;
+        for &corner in &triangle[..count * 3] {
+            let at = corner as usize;
+            let key = (
+                mesh.vertex_position.indices[at],
+                mesh.vertex_normal.indices[at],
+                if has_uv {
+                    mesh.vertex_uv.indices[at]
+                } else {
+                    0
+                },
+            );
+            let vertex = *corners.entry(key).or_insert_with(|| {
+                let place = ufbx::transform_position(to_world, mesh.vertex_position[at]);
+                let normal = ufbx::transform_direction(normals_to_world, mesh.vertex_normal[at]);
+                let length =
+                    (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).sqrt();
+                let normal = if length > 0.0 {
+                    [normal.x / length, normal.y / length, normal.z / length]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                // An FBX texture place counts up from the image's bottom
+                // row; kjk's counts down from its top row, as the image is
+                // decoded.
+                let uv = if has_uv {
+                    let uv = mesh.vertex_uv[at];
+                    [uv.x as f32, 1.0 - uv.y as f32]
+                } else {
+                    [0.0, 0.0]
+                };
+                built
+                    .positions
+                    .push([place.x as f32, place.y as f32, place.z as f32]);
+                built.normals.push(normal.map(|part| part as f32));
+                built.uv1.push(uv);
+                (built.positions.len() - 1) as u32
+            });
+            built.indices.push(vertex);
+        }
+    }
+    built
+}
+
+/// A texture's file name, without its folders.
+fn file_name(texture: &ufbx::Texture) -> String {
+    let relative: &str = texture.relative_filename.as_ref();
+    let whole: &str = texture.filename.as_ref();
+    let named = if relative.is_empty() { whole } else { relative };
+    let name = named.rsplit(['/', '\\']).next().unwrap_or(named);
+    if name.is_empty() {
+        let element: &str = texture.element.name.as_ref();
+        element.to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// A texture's file name without its extension, lower case.
+fn file_stem(texture: &ufbx::Texture) -> String {
+    let name = file_name(texture);
+    let stem = name
+        .rsplit_once('.')
+        .map_or(name.as_str(), |(stem, _)| stem);
+    stem.to_ascii_lowercase()
+}
+
+/// A texture's image: the one inside the FBX file when it has one, else
+/// the file it names, found where the file says, then beside the FBX file.
+fn read_texture(texture: &ufbx::Texture, folder: &Path) -> Result<TextureIr, String> {
+    let inside: &[u8] = &texture.content;
+    let bytes = if inside.is_empty() {
+        let absolute: &str = texture.absolute_filename.as_ref();
+        let relative: &str = texture.relative_filename.as_ref();
+        let candidates = [
+            PathBuf::from(absolute),
+            folder.join(relative),
+            folder.join(file_name(texture)),
+        ];
+        (candidates.iter())
+            .filter(|path| !path.as_os_str().is_empty())
+            .find_map(|path| std::fs::read(path).ok())
+            .ok_or("the file is not where the model says, nor beside the model")?
+    } else {
+        inside.to_vec()
+    };
+    let decoded = image::load_from_memory(&bytes).map_err(|error| error.to_string())?;
+    let alpha = decoded.color().has_alpha();
+    let rgba = decoded.to_rgba8();
+    Ok(TextureIr {
+        width: rgba.width(),
+        height: rgba.height(),
+        encoding: Encoding::Rgba8,
+        mips: vec![rgba.into_raw()],
+        cube: false,
+        frames: 1,
+        facts: TextureFacts {
+            alpha,
+            ..TextureFacts::default()
+        },
+        faces: Vec::new(),
+        frame_mips: Vec::new(),
+    })
+}
+
+/// The file's up axis before ufbx converted it: the program's own, as the
+/// file names it, else the file's `UpAxis` and `UpAxisSign` settings.
+/// Blender writes its own as unknown and gives the file's as +Y.
+fn original_up(settings: &ufbx::SceneSettings) -> &'static str {
+    let axis = match settings.original_axis_up {
+        ufbx::CoordinateAxis::Unknown => {
+            let int = |name: &str| settings.props.find_prop(name).map(|prop| prop.value_int);
+            let negative = int("UpAxisSign").is_some_and(|sign| sign < 0);
+            match (int("UpAxis"), negative) {
+                (Some(0), false) => ufbx::CoordinateAxis::PositiveX,
+                (Some(0), true) => ufbx::CoordinateAxis::NegativeX,
+                (Some(1), false) => ufbx::CoordinateAxis::PositiveY,
+                (Some(1), true) => ufbx::CoordinateAxis::NegativeY,
+                (Some(2), false) => ufbx::CoordinateAxis::PositiveZ,
+                (Some(2), true) => ufbx::CoordinateAxis::NegativeZ,
+                _ => ufbx::CoordinateAxis::Unknown,
+            }
+        }
+        axis => axis,
+    };
+    match axis {
+        ufbx::CoordinateAxis::PositiveX => "+X",
+        ufbx::CoordinateAxis::NegativeX => "-X",
+        ufbx::CoordinateAxis::PositiveY => "+Y",
+        ufbx::CoordinateAxis::NegativeY => "-Y",
+        ufbx::CoordinateAxis::PositiveZ => "+Z",
+        ufbx::CoordinateAxis::NegativeZ => "-Z",
+        ufbx::CoordinateAxis::Unknown => "unknown",
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "model_edit"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Models made in other programs (FBX) read into kjk's own model description, for the level editor's model viewer."
+
+[dependencies]
+asset_odyssey.workspace = true
+image.workspace = true
+# FBX files read (and OBJ): MIT or public domain, built from C with `cc`.
+ufbx = "0.11.5"
+
+[lints]
+workspace = true

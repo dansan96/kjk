@@ -151,6 +151,16 @@ changes how the model is shown, not the file.
   box's bottom. Set origin moves it to the point now shown at the X, Y
   and Z typed beside it, in meters.
 - **Reset** shows the model as the file has it.
+- **Hooks** are points the game finds by name. A gun needs a
+  `bullethook`, where its shots leave it. Type the hook's name (lowercase
+  letters, digits and underscores, at most 31 characters), then press
+  Muzzle or Set hook. Muzzle puts the hook at the middle of the far end of
+  the model's longest side, the end further from the origin, which is
+  where a gun's barrel ends once its grip is the origin. Set hook puts it
+  at the X, Y and Z typed beside it, in meters. Each hook is listed with
+  its place and a Remove button, and marked in the view by short orange
+  lines with its name. A hook moves with the model when the scale, turn
+  or origin changes.
 
 The table's sizes and the ratios are those of the model as adjusted. For
 example, the Meshy rifle used to test this comes in 1.90 m long along X.
@@ -216,8 +226,9 @@ The model projects are folders in `model-projects` in kjk's own folder
 folder holds:
 
 - `model.toml`: the project's name, its source file inside the folder,
-  and its adjustment (its scale, its turn as a quaternion, and the point
-  of the file's model that is its origin).
+  its adjustment (its scale, its turn as a quaternion, and the point of
+  the file's model that is its origin), and its hooks, each a `[[hook]]`
+  with its name and its point of the file's model.
 - `source/`: a copy of the FBX file, and of each texture file it named
   beside it. The project reads its copy, so it stays as it was when the
   original files move or change.

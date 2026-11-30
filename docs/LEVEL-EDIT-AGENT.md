@@ -388,7 +388,9 @@ each material with every map it names and the texture it draws
 (`drawn`). `file` is null for a game's model. `adjust` is how a model
 from a file is fitted: its `scale`, its `turn` as a quaternion (x, y, z,
 w), and the point of the file's model, in meters, that is its `origin`.
-The sizes and boxes are of the model as adjusted.
+The sizes and boxes are of the model as adjusted. `hooks` lists a model
+from a file's hooks, each with its `name` and its `point` as the model is
+shown.
 `layout` is `side` or `overlay`. `shown` is the box of everything shown.
 `orbit` is the camera: the point it turns around (`target`), its angle
 around that point from the X axis (`yaw`) and its height angle (`pitch`),
@@ -410,7 +412,10 @@ longest side as long as the other model's), `scale length METERS` (its
 longest side that long), `turn x|y|z DEGREES` (around the origin, any
 angle), `origin center`, `origin bottom` (the middle of its box's
 bottom), `origin X Y Z` (the point now shown there becomes the origin)
-and `reset`. `project create NAME` keeps the model from a file as a model
+and `reset`. `hook NAME muzzle` sets a hook at the far end of the
+model's longest side, `hook NAME X Y Z` at a point as the model is
+shown, and `unhook NAME` removes one. For a gun, send `hook bullethook
+muzzle` after its grip is the origin. `project create NAME` keeps the model from a file as a model
 project (`docs/LEVEL-EDIT.md`, "Model projects"), and from then on each
 adjustment is saved in it at once. A model's `project` in `live.json`
 gives the project's `name` and `folder`, or is null. `compare project

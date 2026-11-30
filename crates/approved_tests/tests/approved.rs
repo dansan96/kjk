@@ -14031,7 +14031,9 @@ fn model_import_fbx() {
 /// A project made from the box holds a copy of the box's file and of its
 /// texture in `source/`, and a `model.toml` that names the copy. Its
 /// adjustment, saved, reads back the same, and the copy imports as the box
-/// does. Its folder is listed among the model projects. A second project of
+/// does. Its hook, a `bullethook` at a point of the box, saved, reads
+/// back the same, and a hook's name with a capital, a space, or of 32
+/// characters is refused. Its folder is listed among the model projects. A second project of
 /// the same name, a name with a capital or a dot, and an empty name are
 /// refused. A `model.toml` whose source points out of its folder is
 /// refused.
@@ -14072,6 +14074,7 @@ fn model_projects_round_trip() {
         ],
         scale: 0.5,
     };
+    made.hooks = vec![("bullethook".to_string(), [-0.5, 0.0, 0.0])];
     made.save().unwrap();
     let opened = ModelProject::open(&root.join("box")).unwrap();
     assert_eq!(opened, made);
@@ -14087,6 +14090,10 @@ fn model_projects_round_trip() {
     );
 
     assert!(ModelProject::create(&root, "box", &models.join("box.fbx"), &[]).is_err());
+    for hook in ["BulletHook", "bullet hook", "", &"h".repeat(32)] {
+        assert!(project::hook_problem(hook).is_some(), "{hook:?}");
+    }
+    assert!(project::hook_problem("bullethook").is_none());
     for name in ["Box", "box.v2", ""] {
         assert!(project::name_problem(name).is_some(), "{name:?}");
         assert!(ModelProject::create(&root, name, &models.join("box.fbx"), &[]).is_err());

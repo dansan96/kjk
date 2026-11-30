@@ -57,6 +57,11 @@ const SIDE_GAP: f32 = 0.5;
 const MIN_SIDE_GAP: f32 = 0.1;
 /// How many characters of a model's name the panel shows.
 const NAME_SHOWN: usize = 28;
+/// How far from the far end of a model's longest side its muzzle's
+/// vertices lie, as a part of that side's length (`Part::muzzle`).
+const MUZZLE_DEPTH: f32 = 0.02;
+/// A hook's marker's size, as a part of the shown box's largest side.
+const MARKER_SIZE: f32 = 0.06;
 /// The largest scale the Adjust section gives a model.
 const MOST_SCALE: f32 = 1000.0;
 /// How many installed models the Compare field suggests at most.
@@ -277,9 +282,57 @@ struct Part {
     /// A model from a file kept in a model project: that project. Each
     /// adjustment is saved into it at once.
     project: Option<ModelProject>,
+    /// A model from a file: its hooks, each a name and a point of the model
+    /// as read, so it moves with the model as the adjustment changes.
+    hooks: Vec<(String, Vec3)>,
 }
 
 impl Part {
+    /// A hook's point of the model as read, as the model is shown.
+    fn shown_hook(&self, point: Vec3) -> Vec3 {
+        self.adjust.matrix().transform_point3(point)
+    }
+
+    /// The model's hooks as the project keeps them.
+    fn saved_hooks(&self) -> Vec<(String, [f32; 3])> {
+        (self.hooks.iter())
+            .map(|(name, point)| (name.clone(), point.to_array()))
+            .collect()
+    }
+
+    /// Where a gun's shots leave it, as the model is shown: the middle of
+    /// the end of its longest side that lies further from the origin (the
+    /// grip). The middle is the average of the vertices within
+    /// `MUZZLE_DEPTH` of that end, as a part of the model's length.
+    fn muzzle(&self) -> Option<Vec3> {
+        let size = self.facts.size();
+        let axis = (0..3).max_by(|a, b| size[*a].total_cmp(&size[*b]))?;
+        let far = if self.facts.max[axis].abs() >= self.facts.min[axis].abs() {
+            self.facts.max[axis]
+        } else {
+            self.facts.min[axis]
+        };
+        let depth = size[axis] * MUZZLE_DEPTH;
+        let (mut sum, mut count) = (Vec3::ZERO, 0.0f32);
+        for placed in &self.scene.models {
+            for mesh in &placed.ir.meshes {
+                let world = placement(placed) * to_mat4(&placed.ir.nodes[mesh.node].world);
+                for point in &mesh.positions {
+                    let point = world.transform_point3(Vec3::from_array(*point));
+                    if (point[axis] - far).abs() <= depth {
+                        sum += point;
+                        count += 1.0;
+                    }
+                }
+            }
+        }
+        (count > 0.0).then(|| {
+            let mut middle = sum / count;
+            middle[axis] = far;
+            middle
+        })
+    }
+
     /// `name` of `game` read into a scene of its own. `level` names the
     /// KOTOR level whose archives hold the model, for a model of one level
     /// only.
@@ -316,6 +369,7 @@ impl Part {
             adjust: Adjust::default(),
             texture_files: Vec::new(),
             project: None,
+            hooks: Vec::new(),
         })
     }
 
@@ -351,6 +405,7 @@ impl Part {
             adjust: Adjust::default(),
             texture_files: imported.texture_files,
             project: None,
+            hooks: Vec::new(),
         })
     }
 
@@ -363,6 +418,9 @@ impl Part {
         let source = project.source_path();
         let mut part = Part::import(&source.display().to_string())?;
         part.set_adjust(Adjust::from_saved(project.adjust));
+        part.hooks = (project.hooks.iter())
+            .map(|(name, point)| (name.clone(), Vec3::from_array(*point)))
+            .collect();
         part.project = Some(project);
         Ok(part)
     }
@@ -506,6 +564,11 @@ pub struct ModelView {
     /// as typed.
     scale_typed: f32,
     origin_typed: [f32; 3],
+    /// The hook's name and point typed in the Hooks part.
+    hook_typed: String,
+    hook_point_typed: [f32; 3],
+    /// The hooks' markers to draw again.
+    markers_stale: bool,
     /// The name typed for a new model project.
     project_typed: String,
     /// The Compare field: where from, and the name or the path typed.
@@ -547,6 +610,9 @@ pub fn open(
         scale_typed: 1.0,
         origin_typed: [0.0; 3],
         project_typed: String::new(),
+        hook_typed: "bullethook".to_string(),
+        hook_point_typed: [0.0; 3],
+        markers_stale: true,
         compare_from,
         compare_name: String::new(),
         message: None,
@@ -660,6 +726,7 @@ impl ModelView {
     /// the camera framing them. The camera is framed now, so a command that
     /// moves it after this one in the same turn keeps its place.
     fn recompose(&mut self) {
+        self.markers_stale = true;
         let scene = self.compose();
         self.shown = Facts::of(&scene);
         self.orbit = self.shown.framing();
@@ -719,6 +786,7 @@ impl ModelView {
             &part.texture_files,
         )?;
         project.adjust = part.adjust.to_saved();
+        project.hooks = part.saved_hooks();
         project.save()?;
         let folder = project.folder.display().to_string();
         part.project = Some(project);
@@ -802,12 +870,82 @@ impl ModelView {
                     self.adjust(|part, _| Ok(part.adjust.with_origin_at(point)))
                 }),
             ["reset"] => self.adjust(|_, _| Ok(Adjust::default())),
+            ["hook", name, "muzzle"] => self.set_hook(name, None),
+            ["hook", name, x, y, z] => (|| Ok(Vec3::new(number(x)?, number(y)?, number(z)?)))()
+                .and_then(|point: Vec3| self.set_hook(name, Some(point))),
+            ["unhook", name] => self.remove_hook(name),
             ["project", "create", name] => self.create_project(name).map(|done| {
                 self.message = Some(done);
             }),
             _ => return None,
         };
         Some(done)
+    }
+
+    /// The model from a file given the hook `name` at `shown`, a point as
+    /// the model is shown, or at its muzzle (`Part::muzzle`) when `None`. A
+    /// hook of that name is moved. The hooks are saved in the project.
+    fn set_hook(&mut self, name: &str, shown: Option<Vec3>) -> Result<(), String> {
+        if let Some(problem) = model_edit::project::hook_problem(name) {
+            return Err(format!("Invalid hook name {name:?}: {problem}."));
+        }
+        let at =
+            (self.adjustable()).ok_or("only a model from a file has hooks, and none is shown")?;
+        let part = &mut self.parts[at];
+        let shown = match shown {
+            Some(point) => point,
+            None => part
+                .muzzle()
+                .ok_or("the model has no vertices to find a muzzle by")?,
+        };
+        let point = part.adjust.matrix().inverse().transform_point3(shown);
+        match part.hooks.iter_mut().find(|(hook, _)| hook == name) {
+            Some((_, kept)) => *kept = point,
+            None => part.hooks.push((name.to_string(), point)),
+        }
+        self.hooks_changed(at)
+    }
+
+    fn remove_hook(&mut self, name: &str) -> Result<(), String> {
+        let at =
+            (self.adjustable()).ok_or("only a model from a file has hooks, and none is shown")?;
+        let part = &mut self.parts[at];
+        let before = part.hooks.len();
+        part.hooks.retain(|(hook, _)| hook != name);
+        if part.hooks.len() == before {
+            return Err(format!("The model has no hook named {name}."));
+        }
+        self.hooks_changed(at)
+    }
+
+    /// After a change of the hooks of the part at `at`: its markers drawn
+    /// again, and the hooks saved in its project.
+    fn hooks_changed(&mut self, at: usize) -> Result<(), String> {
+        self.markers_stale = true;
+        let part = &mut self.parts[at];
+        let hooks = part.saved_hooks();
+        match &mut part.project {
+            Some(project) => {
+                project.hooks = hooks;
+                project
+                    .save()
+                    .map_err(|why| format!("Failed to save project: {why}"))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Each hook of the model from a file: its name and where it is shown,
+    /// in the game's space of the whole scene.
+    fn shown_hooks(&self) -> Vec<(String, Vec3)> {
+        let Some(at) = self.adjustable() else {
+            return Vec::new();
+        };
+        let part = &self.parts[at];
+        let shift = self.shift(at);
+        (part.hooks.iter())
+            .map(|(name, point)| (name.clone(), part.shown_hook(*point) + shift))
+            .collect()
     }
 
     fn stop_comparing(&mut self) {
@@ -855,6 +993,7 @@ pub fn install(app: &mut App, mut view: ModelView, headless: bool) {
                 commands,
                 rebuild,
                 grid,
+                hook_markers,
                 orbit,
                 place_camera,
             )
@@ -879,6 +1018,85 @@ fn rebuild(mut view: ResMut<ModelView>, mut commands: Commands) {
 /// A line of the grid or of an axis.
 #[derive(Component)]
 struct GridLine;
+
+/// The lines of a hook's marker.
+#[derive(Component)]
+struct HookMarker;
+
+/// Each hook of the model from a file marked by three short orange lines
+/// crossing at its point, along X, Y and Z, each `MARKER_SIZE` of the shown
+/// box's largest side long (at least 2 cm). The panel names each hook
+/// beside its marker (`hook_labels`).
+fn hook_markers(
+    mut view: ResMut<ModelView>,
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    old: Query<Entity, With<HookMarker>>,
+) {
+    if !std::mem::take(&mut view.markers_stale) {
+        return;
+    }
+    for marker in &old {
+        commands.entity(marker).despawn();
+    }
+    let hooks = view.shown_hooks();
+    if hooks.is_empty() {
+        return;
+    }
+    let half = (view.shown.size().max_element() * MARKER_SIZE).max(0.02) / 2.0;
+    let mut points = Vec::new();
+    for (_, at) in &hooks {
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            points.push((*at - axis * half).to_array());
+            points.push((*at + axis * half).to_array());
+        }
+    }
+    let mesh = Mesh::new(PrimitiveTopology::LineList, default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, points);
+    commands.spawn((
+        Mesh3d(meshes.add(mesh)),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(1.0, 0.55, 0.1),
+            unlit: true,
+            ..default()
+        })),
+        Transform::from_rotation(game_to_bevy()),
+        Name::new("model view hooks"),
+        HookMarker,
+    ));
+}
+
+/// Each hook's name, beside its marker in the view. `view_rect` is the part
+/// of the window the panel leaves free: a name behind the panel is not
+/// drawn over it.
+fn hook_labels(
+    ctx: &egui::Context,
+    view: &ModelView,
+    cameras: &Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
+    view_rect: egui::Rect,
+) {
+    let Ok((camera, eye)) = cameras.single() else {
+        return;
+    };
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("hook labels"),
+        ))
+        .with_clip_rect(view_rect);
+    for (name, at) in view.shown_hooks() {
+        if let Ok(spot) = camera.world_to_viewport(eye, game_to_bevy() * at) {
+            painter.text(
+                egui::pos2(spot.x + 6.0, spot.y - 6.0),
+                egui::Align2::LEFT_BOTTOM,
+                name,
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_rgb(255, 140, 26),
+            );
+        }
+    }
+}
 
 /// The grid on the ground (Z = 0), with a line every meter, a line every
 /// 10 centimeters for small models, and the X, Y and Z axes from the
@@ -1135,7 +1353,11 @@ fn ratio(second: f32, first: f32) -> Option<String> {
     (first > 0.0).then(|| format!("×{:.2}", second / first))
 }
 
-fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
+fn window(
+    mut contexts: EguiContexts,
+    mut view: ResMut<ModelView>,
+    cameras: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
+) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
     let ctx = ctx.clone();
     let view = &mut *view;
@@ -1297,6 +1519,7 @@ fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
                 );
             });
         });
+    hook_labels(&ctx, view, &cameras, root.available_rect_before_wrap());
     view.pointer_on_panel = ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui();
     view.keys_on_panel = ctx.egui_wants_keyboard_input();
     if let Some((key, name)) = picked {
@@ -1438,6 +1661,76 @@ fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<Strin
         egui::RichText::new(
             "The origin is the point the game holds and places the model by. For a weapon, \
              it is the grip.",
+        )
+        .weak(),
+    );
+    hooks_part(ui, view, asked);
+}
+
+/// The Hooks part of the Adjust section: each hook with its point as shown
+/// and Remove, and a hook set by name, at the muzzle or at a typed point.
+fn hooks_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
+    ui.add_space(4.0);
+    ui.label("Hooks");
+    let shown: Vec<(String, Vec3)> = (view.adjustable())
+        .map(|at| {
+            let part = &view.parts[at];
+            (part.hooks.iter())
+                .map(|(name, point)| (name.clone(), part.shown_hook(*point)))
+                .collect()
+        })
+        .unwrap_or_else(Vec::new);
+    if shown.is_empty() {
+        ui.label(egui::RichText::new("No hooks.").weak());
+    }
+    for (name, at) in shown {
+        ui.horizontal(|ui| {
+            ui.label(format!("{name}   {:.3}, {:.3}, {:.3} m", at.x, at.y, at.z));
+            if ui.small_button("Remove").clicked() {
+                asked.push(format!("unhook {name}"));
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut view.hook_typed)
+                .hint_text("Hook name")
+                .desired_width(110.0),
+        );
+        let named = model_edit::project::hook_problem(&view.hook_typed).is_none();
+        if ui
+            .add_enabled(named, egui::Button::new("Muzzle"))
+            .on_hover_text(
+                "Set the hook at the far end of the model's longest side, where a gun's shots \
+                 leave it.",
+            )
+            .clicked()
+        {
+            asked.push(format!("hook {} muzzle", view.hook_typed));
+        }
+    });
+    ui.horizontal(|ui| {
+        for value in &mut view.hook_point_typed {
+            ui.add(
+                egui::DragValue::new(value)
+                    .speed(0.005)
+                    .max_decimals(3)
+                    .suffix(" m"),
+            );
+        }
+        let named = model_edit::project::hook_problem(&view.hook_typed).is_none();
+        if ui
+            .add_enabled(named, egui::Button::new("Set hook"))
+            .on_hover_text("Set the hook at the point shown at these X, Y and Z.")
+            .clicked()
+        {
+            let [x, y, z] = view.hook_point_typed;
+            asked.push(format!("hook {} {x} {y} {z}", view.hook_typed));
+        }
+    });
+    ui.label(
+        egui::RichText::new(
+            "A gun needs a bullethook where its shots leave it. Hooks are named in lowercase.",
         )
         .weak(),
     );
@@ -1644,6 +1937,10 @@ fn facts(view: &ModelView) -> serde_json::Value {
                 "name": project.name,
                 "folder": project.folder,
             })),
+            "hooks": part.hooks.iter().map(|(name, point)| serde_json::json!({
+                "name": name,
+                "point": part.shown_hook(*point).to_array(),
+            })).collect::<Vec<_>>(),
             "adjust": {
                 "scale": part.adjust.scale,
                 "turn": part.adjust.turn.to_array(),

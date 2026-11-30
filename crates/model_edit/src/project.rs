@@ -6,7 +6,8 @@
 //! (`root`), apart from the level editor's projects. The folder holds:
 //!
 //! - `model.toml`: the project's name, the path of its source file inside
-//!   the folder, and the adjustment (`Adjustment`).
+//!   the folder, the adjustment (`Adjustment`), and the hooks, each a
+//!   `[[hook]]` table with its `name` and its `point`.
 //! - `source/`: a copy of the file the model was imported from, and of
 //!   each texture file it named beside it. The import reads the copy, so
 //!   the project does not change when the original files move or change.
@@ -69,6 +70,22 @@ pub struct ModelProject {
     /// The source file's path inside the folder, with `/` between parts.
     pub source: String,
     pub adjust: Adjustment,
+    /// The model's hooks: points the game finds by name, such as a gun's
+    /// `bullethook`. Each point is of the model as read, in meters, so it
+    /// moves with the model when the adjustment changes.
+    pub hooks: Vec<(String, [f32; 3])>,
+}
+
+/// What is wrong with `name` as a hook's name, if anything is: 1 to 31
+/// characters, each a lowercase letter, a digit or `_`, as the games name
+/// their nodes.
+pub fn hook_problem(name: &str) -> Option<String> {
+    if name.is_empty() || name.len() > 31 {
+        return Some("use 1 to 31 characters".to_string());
+    }
+    let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    (!name.chars().all(allowed))
+        .then(|| "use lowercase letters, digits and underscores".to_string())
 }
 
 impl ModelProject {
@@ -110,6 +127,7 @@ impl ModelProject {
             folder: folder.clone(),
             source: format!("{SOURCE_FOLDER}/{file_name}"),
             adjust: Adjustment::default(),
+            hooks: Vec::new(),
         };
         let saved = made
             .map_err(|error| format!("{}: {error}", folder.display()))
@@ -176,11 +194,33 @@ impl ModelProject {
         {
             adjust.scale = scale as f32;
         }
+        // Each `[[hook]]`: its name and its point. A hook that does not
+        // read is left out.
+        let hooks = (document.get("hook"))
+            .and_then(toml_edit::Item::as_array_of_tables)
+            .map(|tables| {
+                (tables.iter())
+                    .filter_map(|table| {
+                        let name = table.get("name")?.as_str()?.to_string();
+                        let point: Vec<f32> = (table.get("point")?.as_array()?.iter())
+                            .map(|value| {
+                                (value.as_float())
+                                    .or_else(|| value.as_integer().map(|whole| whole as f64))
+                                    .map(|value| value as f32)
+                            })
+                            .collect::<Option<_>>()?;
+                        hook_problem(&name).is_none().then_some(())?;
+                        Some((name, <[f32; 3]>::try_from(point).ok()?))
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(Vec::new);
         Ok(ModelProject {
             name: text_of("name")?,
             folder: folder.to_path_buf(),
             source,
             adjust,
+            hooks,
         })
     }
 
@@ -208,6 +248,16 @@ impl ModelProject {
         adjust["turn"] = list(&self.adjust.turn);
         adjust["origin"] = list(&self.adjust.origin);
         document["adjust"] = toml_edit::Item::Table(adjust);
+        if !self.hooks.is_empty() {
+            let mut hooks = toml_edit::ArrayOfTables::new();
+            for (name, point) in &self.hooks {
+                let mut hook = toml_edit::Table::new();
+                hook["name"] = toml_edit::value(name.as_str());
+                hook["point"] = list(point);
+                hooks.push(hook);
+            }
+            document["hook"] = toml_edit::Item::ArrayOfTables(hooks);
+        }
         let text = format!(
             "# A model project of kjk's level editor (docs/LEVEL-EDIT.md, \"Model projects\").\n{document}"
         );

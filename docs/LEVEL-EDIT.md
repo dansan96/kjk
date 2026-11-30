@@ -389,7 +389,13 @@ drawing, and the panel then says what it wrote.
   Its color texture and its normal, metallic and roughness maps become
   PNG files beside the FBX file, linked as Blender's own FBX export links
   them.
-- **A Jedi Academy model** cannot be written as FBX yet.
+- **A Jedi Academy model** is written as the viewer shows it. A GLM is
+  written in its base pose, and an MD3 as it is. A GLM's bones are left
+  out: in the base pose they hold no place of their own. Its surfaces are
+  meshes under one empty object. The FBX file is named after the model,
+  such as `blaster_w.fbx`, and a player's `model.glm` after its folder,
+  such as `kyle_model.fbx`. Each texture becomes a PNG file named after
+  its path in the game, such as `models_players_kyle_body.png`.
 
 FBX has no place for some of kjk's data, so the export writes it as
 custom properties, which Blender shows in each object's Custom Properties
@@ -414,7 +420,8 @@ Blender shows the model at its true size and the right way up. Blender
 5.3 reads it with both of its FBX importers. A model's skeleton comes as
 empty objects for now, not as an armature with skin weights. A game's
 model in the FBX is the creator's own copy for their work: it must not be
-shared. In a script, `edit export fbx [FOLDER]` writes the file.
+shared. That holds for Jedi Academy's models too. In a script, `edit
+export fbx [FOLDER]` writes the file.
 
 `kjk-level-editor GAME MODULE` opens the module's entry area at once. `--project
 NAME` names the project. Without it, the project is named after the

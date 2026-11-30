@@ -754,6 +754,35 @@ fn file_safe(name: &str) -> String {
         .collect()
 }
 
+/// `name` without an image or model file's ending (`.jpg`, `.tga`, `.png`,
+/// `.dds`, `.glm` or `.md3`), as Jedi Academy names its textures and
+/// models by their paths.
+fn without_ending(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    for ending in [".jpg", ".jpeg", ".tga", ".png", ".dds", ".glm", ".md3"] {
+        if lower.ends_with(ending) {
+            return &name[..name.len() - ending.len()];
+        }
+    }
+    name
+}
+
+/// The FBX file's name for a model named `name`: the last part of its path
+/// without its ending, or for a Jedi Academy player's `model.glm`, the
+/// player's folder and `model` (`kyle_model`).
+fn model_file(name: &str) -> String {
+    let parts: Vec<&str> = without_ending(name)
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    let stem = match parts.as_slice() {
+        [.., folder, last] if last.eq_ignore_ascii_case("model") => format!("{folder}_{last}"),
+        [.., last] => (*last).to_string(),
+        [] => "model".to_string(),
+    };
+    format!("{}.fbx", file_safe(&stem))
+}
+
 /// A model of KOTOR 1 or KOTOR 2 as FBX, with its textures as PNG files:
 /// each file's name and bytes, the FBX file first. The node tree is kept,
 /// each node with its place and turn. `textures` holds the textures the
@@ -762,6 +791,65 @@ fn file_safe(name: &str) -> String {
 pub fn game_files(
     model: &ModelIr,
     textures: &BTreeMap<String, TextureIr>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    model_files(model, textures, Rows::BottomFirst)
+}
+
+/// A model of Jedi Academy as FBX (a GLM in its base pose, or an MD3), as
+/// `game_files` writes one, read as the viewer reads it
+/// (`asset_ja::model`). A GLM's bones are left out: in the base pose they
+/// hold no place of their own, so they would only stand empty at the
+/// origin. Its surfaces are meshes under the model's node.
+pub fn ja_files(
+    model: &ModelIr,
+    textures: &BTreeMap<String, TextureIr>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut kept = model.clone();
+    let used: std::collections::BTreeSet<usize> =
+        model.meshes.iter().map(|mesh| mesh.node).collect();
+    let keep: Vec<bool> = (0..model.nodes.len())
+        .map(|node| node == 0 || used.contains(&node))
+        .collect();
+    // Each kept node's new number, its parent found among the kept.
+    let mut number = vec![0usize; model.nodes.len()];
+    kept.nodes.clear();
+    for (at, node) in model.nodes.iter().enumerate() {
+        if !keep[at] {
+            continue;
+        }
+        let mut parent = node.parent;
+        while let Some(up) = parent.filter(|&up| !keep[up]) {
+            parent = model.nodes[up].parent;
+        }
+        number[at] = kept.nodes.len();
+        kept.nodes.push(asset_odyssey::model::NodeIr {
+            parent: parent.map(|up| number[up]),
+            ..node.clone()
+        });
+    }
+    for mesh in &mut kept.meshes {
+        mesh.node = number[mesh.node];
+        mesh.skinned = false;
+        mesh.skin = None;
+    }
+    model_files(&kept, textures, Rows::TopFirst)
+}
+
+/// Which row of a game's texture comes first as the viewer keeps it: the
+/// bottom row for the KOTOR games' TGA and TPC textures, whose texture
+/// places count up from the bottom row, and the top row for Jedi Academy's,
+/// whose places count down from the top row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    BottomFirst,
+    TopFirst,
+}
+
+/// `model` as FBX, its textures kept with their rows as `rows` says.
+fn model_files(
+    model: &ModelIr,
+    textures: &BTreeMap<String, TextureIr>,
+    rows: Rows,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut scene = Scene::default();
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -791,8 +879,11 @@ pub fn game_files(
                 let mut maps = Vec::new();
                 let named = mesh.texture.as_deref().unwrap_or("");
                 if let Some(texture) = textures.get(named).or_else(|| textures.get(&key)) {
-                    let file = format!("{}.png", file_safe(&key));
-                    files.push((file.clone(), texture_png(texture, true)?));
+                    let file = format!("{}.png", file_safe(without_ending(&key)));
+                    files.push((
+                        file.clone(),
+                        texture_png(texture, rows == Rows::BottomFirst)?,
+                    ));
                     maps.push((Slot::Color, file));
                 }
                 scene.materials.push(Material {
@@ -811,7 +902,11 @@ pub fn game_files(
         let built = Mesh {
             positions: mesh.positions.clone(),
             normals: mesh.normals.clone(),
-            uv: mesh.uv1.clone(),
+            // FBX counts texture places up from the image's bottom row.
+            uv: match rows {
+                Rows::BottomFirst => mesh.uv1.clone(),
+                Rows::TopFirst => mesh.uv1.iter().map(|[u, v]| [*u, 1.0 - v]).collect(),
+            },
             uv2: mesh.uv2.clone(),
             triangles: mesh.indices.as_chunks::<3>().0.to_vec(),
             material,
@@ -841,7 +936,7 @@ pub fn game_files(
             node.custom = vec![(ROLE.to_string(), Custom::Text(HOOK_ROLE.to_string()))];
         }
     }
-    files.insert(0, (format!("{}.fbx", file_safe(&model.name)), scene.fbx()));
+    files.insert(0, (model_file(&model.name), scene.fbx()));
     Ok(files)
 }
 
@@ -966,6 +1061,78 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Jedi Academy model written as FBX keeps its root and its mesh, not
+    /// the bones that hold no place in the base pose, and its texture
+    /// places are counted up from the bottom row: JA's (0.25, 0) is FBX's
+    /// (0.25, 1), which kjk's import reads as (0.25, 0) again.
+    #[test]
+    fn ja_models_lose_their_empty_bones() {
+        use asset_odyssey::model::{IDENTITY, MeshIr, NodeIr};
+        let node = |name: &str, parent: Option<usize>| NodeIr {
+            name: name.to_string(),
+            parent,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            world: IDENTITY,
+            animated: parent.is_some(),
+        };
+        let model = ModelIr {
+            name: "models/weapons2/test/test_w.glm".to_string(),
+            supermodel: None,
+            nodes: vec![
+                node("test_w", None),
+                node("model_root", Some(0)),
+                node("bone", Some(1)),
+            ],
+            meshes: vec![MeshIr {
+                node: 0,
+                positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                uv1: vec![[0.25, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                uv2: Vec::new(),
+                indices: vec![0, 1, 2],
+                texture: None,
+                lightmap: None,
+                transparency_hint: 0,
+                skinned: true,
+                shadow: false,
+                self_illum: [0.0; 3],
+                alpha: 1.0,
+                ambient: [1.0; 3],
+                diffuse: [1.0; 3],
+                uv_scroll: None,
+                skin: None,
+                dangly: None,
+                referenced: false,
+            }],
+            lights: Vec::new(),
+            emitters: Vec::new(),
+            animations: Vec::new(),
+            animation_scale: 1.0,
+            affected_by_fog: false,
+            refusals: Vec::new(),
+            folded: Vec::new(),
+        };
+        let files = ja_files(&model, &BTreeMap::new()).unwrap();
+        assert_eq!(files[0].0, "test_w.fbx");
+        let fbx = &files[0].1;
+        let has = |name: &str| {
+            fbx.windows(name.len())
+                .any(|bytes| bytes == name.as_bytes())
+        };
+        assert!(has("test_w\u{0}\u{1}Model"));
+        assert!(!has("bone\u{0}\u{1}Model"), "the empty bone is left out");
+        let folder = std::env::temp_dir().join(format!("kjk-fbx-ja-{}", std::process::id()));
+        crate::export::write(&folder, &files).unwrap();
+        let read = crate::import(&folder.join("test_w.fbx")).unwrap();
+        let mesh = &read.model.meshes[0];
+        let corner = (mesh.positions.iter().zip(&mesh.uv1))
+            .find(|(point, _)| point[0] < 0.5 && point[1] < 0.5)
+            .map(|(_, uv)| *uv);
+        assert_eq!(corner, Some([0.25, 0.0]));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn turns_become_degrees() {

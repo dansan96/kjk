@@ -460,8 +460,8 @@ gives the project's export settings, with `also`.
 
 `export fbx [FOLDER]` writes the first model as FBX with its textures as
 PNG files, into FOLDER or the default folder (`docs/LEVEL-EDIT.md`,
-"Exporting to FBX"). It works for a game's model of KOTOR 1 or KOTOR 2
-and for a model project, and runs in the background as `export mod`
+"Exporting to FBX"). It works for a game's model of KOTOR 1, KOTOR 2 or
+Jedi Academy (a GLM in its base pose, or an MD3) and for a model project, and runs in the background as `export mod`
 does: wait until `exporting` is false, then read `message`. Hooks and
 KOTOR's mesh settings travel as custom properties (`kjk_role`,
 `kjk_self_illum`, `kjk_transparency_hint`, `kjk_shadow`, `kjk_alpha`).

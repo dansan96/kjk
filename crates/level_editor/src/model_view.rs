@@ -1409,7 +1409,12 @@ impl ModelView {
                 return Err("Create a model project first: an FBX export is made from one.".into());
             }
             (From::Game(Game::JediAcademy), _) => {
-                return Err("Jedi Academy models cannot be written as FBX yet.".into());
+                let model = (part.scene.models.first())
+                    .ok_or("the model has nothing to write")?
+                    .ir
+                    .clone();
+                let textures = part.scene.textures.clone();
+                Box::new(move || model_edit::fbx::ja_files(&model, &textures))
             }
             (From::Game(_), _) => {
                 let model = (part.scene.models.first())

@@ -51,6 +51,9 @@ pub struct Imported {
     /// The hooks the file marks (`fbx::ROLE`), each with its name and its
     /// point in the model's space, as kjk's own FBX export writes them.
     pub hooks: Vec<(String, [f32; 3])>,
+    /// The supermodel kjk's FBX export named on a KOTOR model's node
+    /// (`fbx::SUPERMODEL`), which a body rigged on it keeps.
+    pub supermodel: Option<String>,
 }
 
 /// What the file says about itself.
@@ -372,6 +375,10 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         missing,
         texture_files,
         hooks,
+        supermodel: (scene.nodes.iter())
+            .filter_map(|node| node.element.props.find_prop(fbx::SUPERMODEL))
+            .map(|prop| prop.value_str.as_ref().to_string())
+            .find(|name| !name.is_empty()),
     })
 }
 

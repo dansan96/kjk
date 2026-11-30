@@ -447,7 +447,8 @@ model's longest side, `hook NAME X Y Z` at a point as the model is
 shown, and `unhook NAME` removes one. For a gun, send `hook bullethook
 muzzle` after its grip is the origin. A model project is exported with
 `export name MODEL TEXTURE`, `export size full|PIXELS`, `export shine
-on|off` and `export also NAME...` (more names the model is exported
+on|off`, `export supermodel NAME|source` (a body's supermodel, or the one
+its source names) and `export also NAME...` (more names the model is exported
 under) set the export. `export also variants` fills in the games' models
 of the same name with other digits at its end, and says which. It needs
 the games' model lists, which take about 20 seconds to read after the

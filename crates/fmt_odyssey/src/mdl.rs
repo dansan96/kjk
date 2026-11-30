@@ -1506,13 +1506,6 @@ pub fn written_with_hooks(
     meshes: &[WrittenMesh],
     hooks: &[WrittenHook],
 ) -> Result<(Vec<u8>, Vec<u8>), FormatError> {
-    const GEOMETRY: usize = 80;
-    const MODEL: usize = 116;
-    const MESH: usize = 332;
-    const STRIDE: usize = 40;
-    if name.len() >= 32 || !name.is_ascii() {
-        return Err(unsupported(format!("{name:?} does not fit a model's name")));
-    }
     // Each mesh and each hook is a node numbered from 1. More of them than
     // 16 bits count used to wrap round to numbers already given.
     if meshes.len() + hooks.len() >= usize::from(u16::MAX) {
@@ -1521,21 +1514,132 @@ pub fn written_with_hooks(
             meshes.len() + hooks.len()
         )));
     }
-    for hook in hooks {
-        if hook.name.is_empty() || hook.name.len() >= 32 || !hook.name.is_ascii() {
+    let still = |name: &str, position: [f32; 3]| WrittenNode {
+        name: name.to_string(),
+        parent: None,
+        position,
+        orientation: [0.0, 0.0, 0.0, 1.0],
+        mesh: None,
+        skin: None,
+    };
+    let nodes: Vec<WrittenNode> = std::iter::once(still(name, [0.0; 3]))
+        .chain(meshes.iter().map(|mesh| WrittenNode {
+            parent: Some(0),
+            mesh: Some(mesh.clone()),
+            ..still(&mesh.name, [0.0; 3])
+        }))
+        .chain(hooks.iter().map(|hook| WrittenNode {
+            parent: Some(0),
+            ..still(&hook.name, hook.position)
+        }))
+        .collect();
+    written_tree(name, "null", &nodes)
+}
+
+/// A node of a model `written_tree` lays out: its name (fewer than 32
+/// characters), its parent (an index into the list, before it; none only
+/// for the first, the model's root), its place and turn (a quaternion,
+/// x y z w) in its parent's space, and its mesh, in the node's own space.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WrittenNode {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub position: [f32; 3],
+    pub orientation: [f32; 4],
+    pub mesh: Option<WrittenMesh>,
+    /// The mesh bound to bones: a skin mesh, as a KOTOR body's.
+    pub skin: Option<WrittenSkin>,
+}
+
+/// How a skin mesh's vertices are bound to bones: the bones (indices into
+/// the node list) by slot, and for each vertex the slots of up to four of
+/// them and their weights. A slot past `bones` binds nothing; its weight is
+/// written as 0. The mesh is bound in the pose the nodes rest in.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WrittenSkin {
+    pub bones: Vec<usize>,
+    pub vertex_bones: Vec<[u16; 4]>,
+    pub vertex_weights: Vec<[f32; 4]>,
+}
+
+/// A K1 model file and its MDX of the node tree `nodes`, the first its root
+/// named `name`, with no controller and no animation, and `supermodel` as
+/// its supermodel ("null" for none): the model its animations come from.
+/// Only kjk reads such a model: it is laid out as `Model::parse` reads one.
+///
+/// Layout, offsets after the file header: the geometry and model headers,
+/// then the name table and its names, then each node in the order of the
+/// tree (each node before its children, the children in the list's order):
+/// its header, a mesh's header after it, a skin's header after that, then
+/// the mesh's faces, and a skin's bone map and binds. Last come the lists of
+/// children. A mesh's vertices are in the MDX, one after another: place,
+/// normal, texture place and lightmap place (40 bytes), and for a skin mesh
+/// the weights and the bone slots after them (72 bytes).
+///
+/// A skin mesh's bone map and binds have an entry for each node, in the
+/// tree's order. A bone's bind is the bone's rest place inverted, times the
+/// mesh's: translate × turn, as kjk reads it (`asset_odyssey::model`).
+///
+/// Refused when a mesh has more than 65,535 vertices (a face numbers them
+/// with 16 bits), when its arrays differ in length, when a name does not
+/// fit or is not ASCII, when a node's parent does not come before it, when
+/// a skin names a node that is not there or its arrays differ in length
+/// from the mesh's, or when there are 65,535 nodes or more.
+pub fn written_tree(
+    name: &str,
+    supermodel: &str,
+    nodes: &[WrittenNode],
+) -> Result<(Vec<u8>, Vec<u8>), FormatError> {
+    const GEOMETRY: usize = 80;
+    const MODEL: usize = 116;
+    const MESH: usize = 332;
+    const SKIN: usize = 100;
+    const STRIDE: usize = 40;
+    const SKIN_STRIDE: usize = 72;
+    if name.len() >= 32 || !name.is_ascii() {
+        return Err(unsupported(format!("{name:?} does not fit a model's name")));
+    }
+    if supermodel.len() >= 32 || !supermodel.is_ascii() {
+        return Err(unsupported(format!(
+            "{supermodel:?} does not fit a supermodel's name"
+        )));
+    }
+    if nodes.is_empty() || nodes.len() >= usize::from(u16::MAX) {
+        return Err(unsupported(format!(
+            "{name}: {} nodes, none or more than a model can number",
+            nodes.len()
+        )));
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        if node.name.is_empty() || node.name.len() >= 32 || !node.name.is_ascii() {
             return Err(unsupported(format!(
                 "{:?} does not fit a node's name",
-                hook.name
+                node.name
             )));
         }
-        if !hook.position.iter().all(|value| value.is_finite()) {
+        let placed = node.position.iter().chain(&node.orientation);
+        if !placed.into_iter().all(|value| value.is_finite()) {
             return Err(unsupported(format!(
                 "{}: its place is not a number",
-                hook.name
+                node.name
             )));
         }
-    }
-    for mesh in meshes {
+        match (index, node.parent) {
+            (0, None) => {}
+            (0, Some(_)) => {
+                return Err(unsupported(format!("{}: the root has a parent", node.name)));
+            }
+            (_, Some(parent)) if parent < index => {}
+            _ => {
+                return Err(unsupported(format!(
+                    "{}: its parent does not come before it",
+                    node.name
+                )));
+            }
+        }
+        let Some(mesh) = &node.mesh else {
+            continue;
+        };
         let count = mesh.positions.len();
         if count > usize::from(u16::MAX) {
             return Err(unsupported(format!(
@@ -1566,6 +1670,20 @@ pub fn written_with_hooks(
                 mesh.name
             )));
         }
+        if let Some(skin) = &node.skin {
+            if skin.vertex_bones.len() != count || skin.vertex_weights.len() != count {
+                return Err(unsupported(format!(
+                    "{}: its skin's arrays differ in length from its vertices'",
+                    mesh.name
+                )));
+            }
+            if skin.bones.iter().any(|&bone| bone >= nodes.len()) {
+                return Err(unsupported(format!(
+                    "{}: its skin names no node",
+                    mesh.name
+                )));
+            }
+        }
     }
     fn put_u32(data: &mut [u8], at: usize, value: u32) {
         data[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -1595,51 +1713,114 @@ pub fn written_with_hooks(
         }
     }
 
+    // The tree's order: each node before its children, the children in the
+    // list's order. The nodes are numbered in it, and a skin's bone map
+    // counts them in it.
+    let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (index, node) in nodes.iter().enumerate().skip(1) {
+        if let Some(parent) = node.parent {
+            children_of[parent].push(index);
+        }
+    }
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut stack = vec![0usize];
+    while let Some(index) = stack.pop() {
+        order.push(index);
+        stack.extend(children_of[index].iter().rev());
+    }
+    let mut place_in_order = vec![0usize; nodes.len()];
+    for (place, &index) in order.iter().enumerate() {
+        place_in_order[index] = place;
+    }
+    // Each node's rest place and turn in the model's space.
+    let mut worlds: Vec<([f32; 3], [f32; 4])> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let turn = unit_quaternion(node.orientation);
+        let world = match node.parent {
+            Some(parent) => {
+                let (at, above) = worlds[parent];
+                let moved = rotate(above, node.position);
+                (
+                    [at[0] + moved[0], at[1] + moved[1], at[2] + moved[2]],
+                    quaternion_product(above, turn),
+                )
+            }
+            None => (node.position, turn),
+        };
+        worlds.push(world);
+    }
+
     let mut data: Vec<u8> = vec![0; GEOMETRY + MODEL];
-    // The name table: the root's name, then each mesh's.
-    let names: Vec<&str> = std::iter::once(name)
-        .chain(meshes.iter().map(|mesh| mesh.name.as_str()))
-        .chain(hooks.iter().map(|hook| hook.name.as_str()))
-        .collect();
+    // The name table, in the tree's order.
     let table_at = data.len();
-    data.resize(table_at + names.len() * 4, 0);
-    for (index, text) in names.iter().enumerate() {
+    data.resize(table_at + nodes.len() * 4, 0);
+    for (place, &index) in order.iter().enumerate() {
         let at = data.len();
+        let text = if index == 0 {
+            name
+        } else {
+            nodes[index].name.as_str()
+        };
         data.extend_from_slice(text.as_bytes());
         data.push(0);
-        put_u32(&mut data, table_at + index * 4, at as u32);
+        put_u32(&mut data, table_at + place * 4, at as u32);
     }
     while !data.len().is_multiple_of(4) {
         data.push(0);
     }
-    let (low, high) = bounds(meshes.iter().flat_map(|mesh| &mesh.positions));
+    let world_points: Vec<[f32; 3]> = (nodes.iter().zip(&worlds))
+        .filter_map(|(node, world)| Some((node.mesh.as_ref()?, world)))
+        .flat_map(|(mesh, (at, turn))| {
+            mesh.positions.iter().map(move |point| {
+                let moved = rotate(*turn, *point);
+                [at[0] + moved[0], at[1] + moved[1], at[2] + moved[2]]
+            })
+        })
+        .collect();
+    let (low, high) = bounds(world_points.iter());
     let radius = (0..3)
         .map(|axis| (high[axis] - low[axis]).powi(2))
         .sum::<f32>()
         .sqrt()
         / 2.0;
 
-    // A node's header: its flags, its number and name, the root and its
-    // parent, its place at the origin, facing ahead.
-    let node_header = |data: &mut Vec<u8>, flags: u16, number: u16, parent: u32| -> usize {
+    let mut mdx: Vec<u8> = Vec::new();
+    let mut header_at = vec![0usize; nodes.len()];
+    let mut root = 0;
+    for &index in &order {
+        let node = &nodes[index];
+        let flags = match (&node.mesh, &node.skin) {
+            (Some(_), Some(_)) => FLAG_HEADER | FLAG_MESH | FLAG_SKIN,
+            (Some(_), None) => FLAG_HEADER | FLAG_MESH,
+            _ => FLAG_HEADER,
+        };
+        let number = place_in_order[index] as u16;
         let at = data.len();
         data.resize(at + NODE_HEADER, 0);
-        put_u16(data, at, flags);
-        put_u16(data, at + 2, number);
-        put_u16(data, at + 4, number);
-        put_u32(data, at + 8, GEOMETRY as u32);
-        put_u32(data, at + 12, parent);
-        // Orientation (w, x, y, z): none.
-        put_f32(data, at + 28, 1.0);
-        at
-    };
-    let root = node_header(&mut data, FLAG_HEADER, 0, 0);
-    let mut mdx: Vec<u8> = Vec::new();
-    let mut children = Vec::with_capacity(meshes.len());
-    for (index, mesh) in meshes.iter().enumerate() {
-        let number = (index + 1) as u16;
-        let at = node_header(&mut data, FLAG_HEADER | FLAG_MESH, number, root as u32);
-        children.push(at as u32);
+        put_u16(&mut data, at, flags);
+        put_u16(&mut data, at + 2, number);
+        put_u16(&mut data, at + 4, number);
+        put_u32(&mut data, at + 8, GEOMETRY as u32);
+        put_u32(
+            &mut data,
+            at + 12,
+            node.parent.map_or(0, |parent| header_at[parent]) as u32,
+        );
+        for (axis, value) in node.position.iter().enumerate() {
+            put_f32(&mut data, at + 16 + axis * 4, *value);
+        }
+        // The turn as the file keeps it: w, x, y, z.
+        let [x, y, z, w] = unit_quaternion(node.orientation);
+        for (k, value) in [w, x, y, z].iter().enumerate() {
+            put_f32(&mut data, at + 28 + k * 4, *value);
+        }
+        header_at[index] = at;
+        if index == 0 {
+            root = at;
+        }
+        let Some(mesh) = &node.mesh else {
+            continue;
+        };
         let header = data.len();
         data.resize(header + MESH, 0);
         let (low, high) = bounds(mesh.positions.iter());
@@ -1652,7 +1833,12 @@ pub fn written_with_hooks(
         put_u32(&mut data, header + 84, mesh.transparency_hint);
         put_text(&mut data, header + 88, 32, &mesh.texture);
         put_text(&mut data, header + 120, 32, &mesh.lightmap);
-        put_u32(&mut data, header + 252, STRIDE as u32);
+        let stride = if node.skin.is_some() {
+            SKIN_STRIDE
+        } else {
+            STRIDE
+        };
+        put_u32(&mut data, header + 252, stride as u32);
         // Where each kind of vertex data lies in a vertex: place, normal,
         // (no colour), texture place and lightmap place; none of the rest.
         for slot in 0..11 {
@@ -1681,7 +1867,30 @@ pub fn written_with_hooks(
             {
                 mdx.extend_from_slice(&value.to_bits().to_le_bytes());
             }
+            if let Some(skin) = &node.skin {
+                let slots = skin.vertex_bones[at];
+                let weights = skin.vertex_weights[at];
+                for k in 0..4 {
+                    let bound = usize::from(slots[k]) < skin.bones.len();
+                    let weight = if bound { weights[k] } else { 0.0 };
+                    mdx.extend_from_slice(&weight.to_bits().to_le_bytes());
+                }
+                for k in 0..4 {
+                    let bound = usize::from(slots[k]) < skin.bones.len() && weights[k] > 0.0;
+                    let slot = if bound { f32::from(slots[k]) } else { -1.0 };
+                    mdx.extend_from_slice(&slot.to_bits().to_le_bytes());
+                }
+            }
         }
+        // The skin's header: where the weights and the bone slots lie in a
+        // vertex, then its bone map and binds, filled in below.
+        let skin_header = node.skin.as_ref().map(|_| {
+            let skin_at = data.len();
+            data.resize(skin_at + SKIN, 0);
+            put_u32(&mut data, skin_at + 12, STRIDE as u32);
+            put_u32(&mut data, skin_at + 16, (STRIDE + 16) as u32);
+            skin_at
+        });
         // The faces: each its plane, its material, no neighbours, and its
         // vertices.
         let faces_at = data.len();
@@ -1714,31 +1923,77 @@ pub fn written_with_hooks(
                 put_u16(&mut data, face + 26 + side * 2, *corner);
             }
         }
-    }
-    // The hooks: plain nodes, each at its place.
-    for (index, hook) in hooks.iter().enumerate() {
-        let number = (meshes.len() + index + 1) as u16;
-        let at = node_header(&mut data, FLAG_HEADER, number, root as u32);
-        for (axis, value) in hook.position.iter().enumerate() {
-            put_f32(&mut data, at + 16 + axis * 4, *value);
+        if let (Some(skin), Some(skin_at)) = (&node.skin, skin_header) {
+            // An entry for each node, in the tree's order: the node's slot
+            // among the skin's bones (-1 for none), and its bind: the
+            // bone's rest place inverted, times the mesh's.
+            let mut slot_of = vec![-1.0f32; nodes.len()];
+            for (slot, &bone) in skin.bones.iter().enumerate() {
+                slot_of[place_in_order[bone]] = slot as f32;
+            }
+            let map_at = data.len();
+            for slot in &slot_of {
+                data.extend_from_slice(&slot.to_bits().to_le_bytes());
+            }
+            let (mesh_at, mesh_turn) = worlds[index];
+            let binds: Vec<([f32; 3], [f32; 4])> = order
+                .iter()
+                .map(|&bone| {
+                    let (bone_at, bone_turn) = worlds[bone];
+                    let back = conjugate(bone_turn);
+                    let turn = quaternion_product(back, mesh_turn);
+                    let gap = [
+                        mesh_at[0] - bone_at[0],
+                        mesh_at[1] - bone_at[1],
+                        mesh_at[2] - bone_at[2],
+                    ];
+                    (rotate(back, gap), turn)
+                })
+                .collect();
+            let q_at = data.len();
+            for (_, [x, y, z, w]) in &binds {
+                for value in [w, x, y, z] {
+                    data.extend_from_slice(&value.to_bits().to_le_bytes());
+                }
+            }
+            let t_at = data.len();
+            for (place, _) in &binds {
+                for value in place {
+                    data.extend_from_slice(&value.to_bits().to_le_bytes());
+                }
+            }
+            let count = nodes.len() as u32;
+            put_u32(&mut data, skin_at + 20, map_at as u32);
+            put_u32(&mut data, skin_at + 24, count);
+            for (array, at) in [(28, q_at), (40, t_at)] {
+                put_u32(&mut data, skin_at + array, at as u32);
+                put_u32(&mut data, skin_at + array + 4, count);
+                put_u32(&mut data, skin_at + array + 8, count);
+            }
         }
-        children.push(at as u32);
     }
-    // The root's children.
-    let children_at = data.len();
-    for child in &children {
-        data.extend_from_slice(&child.to_le_bytes());
+    // The lists of children.
+    for &index in &order {
+        let children = &children_of[index];
+        if children.is_empty() {
+            continue;
+        }
+        let children_at = data.len();
+        for &child in children {
+            data.extend_from_slice(&(header_at[child] as u32).to_le_bytes());
+        }
+        let at = header_at[index];
+        put_u32(&mut data, at + 44, children_at as u32);
+        put_u32(&mut data, at + 48, children.len() as u32);
+        put_u32(&mut data, at + 52, children.len() as u32);
     }
-    put_u32(&mut data, root + 44, children_at as u32);
-    put_u32(&mut data, root + 48, children.len() as u32);
-    put_u32(&mut data, root + 52, children.len() as u32);
 
     // The geometry header: K1's mark, the name, the root and the count of
     // nodes, and the model type; then the model header.
     put_u32(&mut data, 0, 4_273_776);
     put_text(&mut data, 8, 32, name);
     put_u32(&mut data, 40, root as u32);
-    put_u32(&mut data, 44, names.len() as u32);
+    put_u32(&mut data, 44, nodes.len() as u32);
     data[76] = 2;
     let model = GEOMETRY;
     data[model + 3] = 1;
@@ -1748,11 +2003,11 @@ pub fn written_with_hooks(
     }
     put_f32(&mut data, model + 48, radius);
     put_f32(&mut data, model + 52, 1.0);
-    put_text(&mut data, model + 56, 32, "null");
+    put_text(&mut data, model + 56, 32, supermodel);
     put_u32(&mut data, model + 96, mdx.len() as u32);
     put_u32(&mut data, model + 104, table_at as u32);
-    put_u32(&mut data, model + 108, names.len() as u32);
-    put_u32(&mut data, model + 112, names.len() as u32);
+    put_u32(&mut data, model + 108, nodes.len() as u32);
+    put_u32(&mut data, model + 112, nodes.len() as u32);
 
     let mut file = Vec::with_capacity(DATA + data.len());
     file.extend_from_slice(&0u32.to_le_bytes());
@@ -1760,4 +2015,44 @@ pub fn written_with_hooks(
     file.extend_from_slice(&(mdx.len() as u32).to_le_bytes());
     file.extend_from_slice(&data);
     Ok((file, mdx))
+}
+
+/// `q` (x y z w) made one long, or no turn where it has no length.
+fn unit_quaternion(q: [f32; 4]) -> [f32; 4] {
+    let length = q.iter().map(|part| part * part).sum::<f32>().sqrt();
+    if length > 0.0 {
+        q.map(|part| part / length)
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+/// The turn `a` after `b` (x y z w).
+fn quaternion_product([ax, ay, az, aw]: [f32; 4], [bx, by, bz, bw]: [f32; 4]) -> [f32; 4] {
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+/// The turn back (x y z w).
+fn conjugate([x, y, z, w]: [f32; 4]) -> [f32; 4] {
+    [-x, -y, -z, w]
+}
+
+/// `v` turned by the unit quaternion `q` (x y z w).
+fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let [x, y, z, w] = q;
+    let t = [
+        2.0 * (y * v[2] - z * v[1]),
+        2.0 * (z * v[0] - x * v[2]),
+        2.0 * (x * v[1] - y * v[0]),
+    ];
+    [
+        v[0] + w * t[0] + (y * t[2] - z * t[1]),
+        v[1] + w * t[1] + (z * t[0] - x * t[2]),
+        v[2] + w * t[2] + (x * t[1] - y * t[0]),
+    ]
 }

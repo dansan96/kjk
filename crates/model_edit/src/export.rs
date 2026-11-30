@@ -245,10 +245,34 @@ pub fn files(
             .find(|(known, _)| Some(known.as_str()) == key)
             .map_or_else(String::new, |(_, name)| name.clone())
     };
+    let body = is_body(&imported.model);
+    let supermodel = match settings.supermodel.trim() {
+        "" => imported
+            .supermodel
+            .clone()
+            .unwrap_or_else(|| "null".to_string()),
+        named => named.to_string(),
+    };
     let meshes = meshes(&imported.model, &project.adjust, &settings.model, name_of);
     let hooks = hooks(&project.hooks, &project.adjust);
-    let (mdl, mdx) = fmt_odyssey::mdl::written_with_hooks(&settings.model, &meshes, &hooks)
-        .map_err(|error| error.to_string())?;
+    let body_nodes = match body {
+        true => Some(body_nodes(
+            &imported.model,
+            project,
+            &settings.model,
+            name_of,
+        )?),
+        false => None,
+    };
+    let written = |name: &str| match &body_nodes {
+        Some(nodes) => {
+            let mut nodes = nodes.clone();
+            nodes[0].name = name.to_string();
+            fmt_odyssey::mdl::written_tree(name, &supermodel, &nodes)
+        }
+        None => fmt_odyssey::mdl::written_with_hooks(name, &meshes, &hooks),
+    };
+    let (mdl, mdx) = written(&settings.model).map_err(|error| error.to_string())?;
     let mut out = vec![
         (format!("{}.mdl", settings.model), mdl),
         (format!("{}.mdx", settings.model), mdx),
@@ -259,8 +283,7 @@ pub fn files(
             continue;
         }
         named.push(name);
-        let (mdl, mdx) = fmt_odyssey::mdl::written_with_hooks(name, &meshes, &hooks)
-            .map_err(|error| error.to_string())?;
+        let (mdl, mdx) = written(name).map_err(|error| error.to_string())?;
         out.push((format!("{name}.mdl"), mdl));
         out.push((format!("{name}.mdx"), mdx));
     }
@@ -330,6 +353,191 @@ pub fn write(
         written.push(path);
     }
     Ok(written)
+}
+
+/// Whether `model` is a body: it has bones, and a mesh bound to them.
+pub fn is_body(model: &ModelIr) -> bool {
+    model.nodes.len() > 1 && model.meshes.iter().any(|mesh| mesh.skin.is_some())
+}
+
+/// A turn as a quaternion (x y z w), from a matrix the games keep, rows
+/// first, whose first three columns are one long.
+fn quaternion_of(m: &asset_odyssey::model::Matrix) -> [f32; 4] {
+    let trace = m[0][0] + m[1][1] + m[2][2];
+    let q = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        [
+            (m[2][1] - m[1][2]) / s,
+            (m[0][2] - m[2][0]) / s,
+            (m[1][0] - m[0][1]) / s,
+            s / 4.0,
+        ]
+    } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
+        let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).sqrt() * 2.0;
+        [
+            s / 4.0,
+            (m[0][1] + m[1][0]) / s,
+            (m[0][2] + m[2][0]) / s,
+            (m[2][1] - m[1][2]) / s,
+        ]
+    } else if m[1][1] > m[2][2] {
+        let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0;
+        [
+            (m[0][1] + m[1][0]) / s,
+            s / 4.0,
+            (m[1][2] + m[2][1]) / s,
+            (m[0][2] - m[2][0]) / s,
+        ]
+    } else {
+        let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0;
+        [
+            (m[0][2] + m[2][0]) / s,
+            (m[1][2] + m[2][1]) / s,
+            s / 4.0,
+            (m[1][0] - m[0][1]) / s,
+        ]
+    };
+    let length = q
+        .iter()
+        .map(|part| part * part)
+        .sum::<f32>()
+        .sqrt()
+        .max(f32::EPSILON);
+    q.map(|part| part / length)
+}
+
+fn quaternion_product([ax, ay, az, aw]: [f32; 4], [bx, by, bz, bw]: [f32; 4]) -> [f32; 4] {
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+/// The node tree of a body (`is_body`) as `fmt_odyssey::mdl::written_tree`
+/// writes it, adjusted as the project says. The first node is the model's
+/// own, then each of the model's other nodes (its bones, hooks and other
+/// empty nodes) at its rest place and turn in its parent's, the
+/// adjustment's scale, turn and origin in their places. Then each mesh,
+/// under the model's node, with its vertices adjusted, and a skin mesh with
+/// its bones and weights. A mesh of more vertices than a KOTOR mesh can
+/// number is cut as `meshes` cuts one. A project's hook that is no node of
+/// the model hangs under the model's node.
+pub fn body_nodes(
+    model: &ModelIr,
+    project: &crate::project::ModelProject,
+    name: &str,
+    texture: impl Fn(Option<&str>) -> String,
+) -> Result<Vec<fmt_odyssey::mdl::WrittenNode>, String> {
+    use fmt_odyssey::mdl::{WrittenNode, WrittenSkin};
+    let adjust = &project.adjust;
+    // Each node's place and turn in the model's space, adjusted.
+    let worlds: Vec<([f32; 3], [f32; 4])> = (model.nodes.iter())
+        .map(|node| {
+            let world = node.world;
+            let place = [world[0][3], world[1][3], world[2][3]];
+            (
+                adjust.apply(place),
+                quaternion_product(adjust.turn, quaternion_of(&world)),
+            )
+        })
+        .collect();
+    let still = |name: &str, parent: Option<usize>| WrittenNode {
+        name: name.to_string(),
+        parent,
+        orientation: [0.0, 0.0, 0.0, 1.0],
+        ..WrittenNode::default()
+    };
+    let mut nodes = vec![still(name, None)];
+    for (index, node) in model.nodes.iter().enumerate().skip(1) {
+        let parent = node.parent.filter(|&parent| parent < index).unwrap_or(0);
+        let (at, turn) = worlds[index];
+        let (parent_at, parent_turn) = if parent == 0 {
+            ([0.0; 3], [0.0, 0.0, 0.0, 1.0])
+        } else {
+            worlds[parent]
+        };
+        let back = [
+            -parent_turn[0],
+            -parent_turn[1],
+            -parent_turn[2],
+            parent_turn[3],
+        ];
+        let gap = [
+            at[0] - parent_at[0],
+            at[1] - parent_at[1],
+            at[2] - parent_at[2],
+        ];
+        let mut placed = still(&node.name, Some(parent));
+        placed.position = Adjustment {
+            origin: [0.0; 3],
+            turn: back,
+            scale: 1.0,
+        }
+        .turned(gap);
+        placed.orientation = quaternion_product(back, turn);
+        nodes.push(placed);
+    }
+    for (name_at, mesh) in model.meshes.iter().enumerate() {
+        let single = ModelIr {
+            meshes: vec![mesh.clone()],
+            ..model.clone()
+        };
+        let pieces = meshes(&single, adjust, &format!("{name}{name_at}_"), &texture);
+        // Each piece keeps the vertices of `mesh` it took, in order: the
+        // skin of each is read off by matching places, so a piece of a cut
+        // mesh keeps its vertices' bones.
+        for (number, piece) in pieces.into_iter().enumerate() {
+            let skin = mesh.skin.as_ref().map(|skin| {
+                let mut vertex_bones = Vec::with_capacity(piece.positions.len());
+                let mut vertex_weights = Vec::with_capacity(piece.positions.len());
+                let adjusted: Vec<[f32; 3]> = mesh
+                    .positions
+                    .iter()
+                    .map(|point| adjust.apply(*point))
+                    .collect();
+                let mut lookup: std::collections::HashMap<[u32; 3], usize> =
+                    std::collections::HashMap::new();
+                for (at, point) in adjusted.iter().enumerate() {
+                    lookup.entry(point.map(f32::to_bits)).or_insert(at);
+                }
+                for point in &piece.positions {
+                    let source = lookup.get(&point.map(f32::to_bits)).copied().unwrap_or(0);
+                    vertex_bones.push(skin.vertex_joints.get(source).copied().unwrap_or([0; 4]));
+                    vertex_weights
+                        .push(skin.vertex_weights.get(source).copied().unwrap_or([0.0; 4]));
+                }
+                WrittenSkin {
+                    bones: skin.joints.clone(),
+                    vertex_bones,
+                    vertex_weights,
+                }
+            });
+            let mut placed = still(&format!("{name}{}", nodes.len()), Some(0));
+            placed.name = if number == 0 {
+                format!("{name}{name_at}")
+            } else {
+                format!("{name}{name_at}_{number}")
+            };
+            let mut piece = piece;
+            piece.name = placed.name.clone();
+            placed.mesh = Some(piece);
+            placed.skin = skin;
+            nodes.push(placed);
+        }
+    }
+    for (hook, point) in &project.hooks {
+        if !nodes.iter().any(|node| node.name == *hook) {
+            let mut placed = still(hook, Some(0));
+            placed.position = adjust.apply(*point);
+            nodes.push(placed);
+        }
+    }
+    if nodes.iter().any(|node| node.name.len() >= 32) {
+        return Err("a node's name is 32 characters or longer".into());
+    }
+    Ok(nodes)
 }
 
 /// `hooks`, each a name and a point of the model as read, as the adjusted

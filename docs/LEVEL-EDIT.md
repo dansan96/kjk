@@ -331,6 +331,11 @@ original games cannot load it.
   viewer opens.
 - **Texture size** keeps the textures as they are, or makes their longest
   side 2048 or 1024 pixels.
+- **Supermodel** is for a body: the model its animations come from, such
+  as `s_female02` for K1's Sith trooper. Left empty, the export takes the
+  one the source names. kjk's FBX export of a KOTOR body names its
+  supermodel (`kjk_supermodel`), and a body rigged on it in Blender keeps
+  that name.
 - **KOTOR shine** makes metal shine in the original look, for players
   without PBR. The material's metallic map becomes the color texture's
   alpha, one minus it, and a TXI names the games' `cm_baremetal`
@@ -350,6 +355,14 @@ original games cannot load it.
 - **Level project** writes the files into a level project's folder. The
   level project then loads the model when it is played or edited, and its
   own mod brings the files.
+
+A model with a skeleton, rigged by hand in Blender on a KOTOR body
+("Exporting to FBX"), is exported as a KOTOR body: its bones, weapon
+nodes, hooks and dummies in their tree at their rest places, each mesh
+bound to its bones with its weights, and the supermodel. kjk poses such a
+body by its bones' names, as it poses the game's own bodies. Exported as
+`n_sithsoldier`, a body rigged on K1's Sith trooper replaces every Sith
+trooper of K1.
 
 The files are the model (`MODEL.mdl` and `MODEL.mdx`) with its hooks, the
 color texture as a PNG (`TEXTURE.png`), and the material's normal,
@@ -446,8 +459,8 @@ to add up to one. Bones named `..._end`, which Blender's FBX export adds
 at the end of each chain, are left out. A scale on the armature, which
 Blender's export adds for its centimeters, is taken out of the bones'
 places, so they stay in meters. A model read from FBX keeps its skin in
-the viewer. Writing it into the game as a skinned KOTOR body comes with
-the auto-rig, later.
+the viewer, and a model project made from it exports as a KOTOR body
+("Exporting a model").
 
 A mesh whose texture is missing, because its material names none or the
 file is not found, is drawn in plain light grey, so the model still

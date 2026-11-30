@@ -102,6 +102,9 @@ pub struct ExportSettings {
     /// of a game's weapon (`w_blstrrfl_002`). Each is a copy of the model
     /// under its own name, drawn with the same textures.
     pub also: Vec<String>,
+    /// A body's supermodel, the model its animations come from. Empty for
+    /// the one its source names (`Imported::supermodel`).
+    pub supermodel: String,
 }
 
 /// What is wrong with `name` as a hook's name, if anything is: 1 to 31
@@ -318,6 +321,8 @@ impl ModelProject {
                 .and_then(|size| u32::try_from(size).ok())
                 .filter(|size| *size > 0),
             shine: (setting("shine").and_then(toml_edit::Item::as_bool)).unwrap_or(false),
+            supermodel: (setting("supermodel").and_then(toml_edit::Item::as_str))
+                .map_or_else(String::new, str::to_string),
             also: (setting("also").and_then(toml_edit::Item::as_array)).map_or_else(
                 Vec::new,
                 |names| {
@@ -369,6 +374,9 @@ impl ModelProject {
             export["size"] = toml_edit::value(i64::from(size));
         }
         export["shine"] = toml_edit::value(self.export.shine);
+        if !self.export.supermodel.is_empty() {
+            export["supermodel"] = toml_edit::value(self.export.supermodel.as_str());
+        }
         if !self.export.also.is_empty() {
             let mut names = toml_edit::Array::new();
             for name in &self.export.also {

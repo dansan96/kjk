@@ -1730,6 +1730,18 @@ impl ModelView {
                 self.export_typed.shine = *on == "on";
                 Ok(None)
             }
+            ["export", "supermodel", "source"] => {
+                self.export_typed.supermodel.clear();
+                Ok(None)
+            }
+            ["export", "supermodel", name] => {
+                if name.len() >= 32 || !name.is_ascii() {
+                    Err(format!("{name} does not fit a supermodel's name"))
+                } else {
+                    self.export_typed.supermodel = name.to_ascii_lowercase();
+                    Ok(None)
+                }
+            }
             ["export", "also", "none"] => {
                 self.export_typed.also.clear();
                 self.also_typed.clear();
@@ -3505,6 +3517,15 @@ fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
             ui.label("Texture name");
             ui.add(egui::TextEdit::singleline(&mut view.export_typed.texture).desired_width(150.0));
             ui.end_row();
+            ui.label("Supermodel").on_hover_text(
+                "For a body: the model its animations come from, such as s_female02 for K1's                  Sith trooper. Empty for the one the source names.",
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut view.export_typed.supermodel)
+                    .hint_text("As the source names it")
+                    .desired_width(150.0),
+            );
+            ui.end_row();
             ui.label("Texture size");
             egui::ComboBox::from_id_salt("export size")
                 .selected_text(match view.export_typed.size {
@@ -3631,7 +3652,13 @@ fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
             size,
             shine,
             also,
+            supermodel,
         } = view.export_typed.clone();
+        asked.push(if supermodel.trim().is_empty() {
+            "export supermodel source".to_string()
+        } else {
+            format!("export supermodel {}", supermodel.trim())
+        });
         asked.push(if also.is_empty() {
             "export also none".to_string()
         } else {
@@ -3939,6 +3966,7 @@ fn facts(view: &ModelView) -> serde_json::Value {
                 "size": project.export.size,
                 "shine": project.export.shine,
                 "also": project.export.also,
+                "supermodel": project.export.supermodel,
             })),
             "hooks": part.hooks.iter().map(|(name, point)| serde_json::json!({
                 "name": name,

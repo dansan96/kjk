@@ -14588,6 +14588,152 @@ fn model_projects_round_trip() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// `fmt_odyssey::mdl::written_tree`, a skinned KOTOR body written as MDL
+/// and MDX and read back as kjk reads a game's body
+/// (`asset_odyssey::model::ModelIr::from_model`), made by hand with no
+/// installs.
+///
+/// The body `c_test` names `s_test` as its supermodel. Its root has a bone
+/// `bone_a` 1 m up, and under it `bone_b` 0.5 m along Y, turned a quarter
+/// about Z, with a weapon node `rhand` 0.1 m along `bone_b`'s X. A skin mesh
+/// under the root has four vertices: the first bound to `bone_a` alone, the
+/// second to `bone_b` alone, the third to both half and half, the fourth a
+/// quarter and three quarters. Read back, the supermodel is `s_test`, the
+/// nodes hang as written at their places (`rhand` at (0, 0.6, 1)), the
+/// mesh's joints are `bone_a` and `bone_b`, and each vertex keeps its bones
+/// and weights. Skinned with the file's binds at rest, every vertex stands
+/// where it was written, within 0.0001.
+#[test]
+fn model_body_written() {
+    use fmt_odyssey::mdl::{WrittenMesh, WrittenNode, WrittenSkin, written_tree};
+
+    let quarter = std::f32::consts::FRAC_1_SQRT_2;
+    let node = |name: &str, parent: Option<usize>, position: [f32; 3], orientation: [f32; 4]| {
+        WrittenNode {
+            name: name.to_string(),
+            parent,
+            position,
+            orientation,
+            mesh: None,
+            skin: None,
+        }
+    };
+    let positions = vec![
+        [0.0, 0.0, 1.0],
+        [0.0, 0.5, 1.0],
+        [0.1, 0.25, 1.0],
+        [0.2, 0.4, 1.0],
+    ];
+    let mut mesh = node("c_test0", Some(0), [0.0; 3], [0.0, 0.0, 0.0, 1.0]);
+    mesh.mesh = Some(WrittenMesh {
+        name: "c_test0".to_string(),
+        texture: "c_test_tex".to_string(),
+        positions: positions.clone(),
+        normals: vec![[0.0, 0.0, 1.0]; 4],
+        uv1: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+        uv2: vec![[0.0, 0.0]; 4],
+        triangles: vec![[0, 1, 2], [0, 2, 3]],
+        ..WrittenMesh::default()
+    });
+    mesh.skin = Some(WrittenSkin {
+        bones: vec![1, 2],
+        vertex_bones: vec![[0, 0, 0, 0], [1, 0, 0, 0], [0, 1, 0, 0], [0, 1, 0, 0]],
+        vertex_weights: vec![
+            [1.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.0, 0.0],
+            [0.25, 0.75, 0.0, 0.0],
+        ],
+    });
+    let nodes = vec![
+        node("c_test", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0]),
+        node("bone_a", Some(0), [0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]),
+        node(
+            "bone_b",
+            Some(1),
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, quarter, quarter],
+        ),
+        node("rhand", Some(2), [0.1, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]),
+        mesh,
+    ];
+    let (mdl, mdx) = written_tree("c_test", "s_test", &nodes).unwrap();
+    let model = fmt_odyssey::mdl::Model::parse(&mdl, &mdx).unwrap();
+    assert_eq!(model.supermodel.as_deref(), Some("s_test"));
+    let read = asset_odyssey::model::ModelIr::from_model(&model);
+
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    let index = |name: &str| {
+        read.nodes
+            .iter()
+            .position(|node| node.name == name)
+            .unwrap()
+    };
+    let (a, b, hand) = (index("bone_a"), index("bone_b"), index("rhand"));
+    assert_eq!(read.nodes[b].parent, Some(a));
+    assert_eq!(read.nodes[hand].parent, Some(b));
+    let place = |at: usize| [0, 1, 2].map(|row| read.nodes[at].world[row][3]);
+    let at =
+        |node: usize, wanted: [f32; 3]| place(node).iter().zip(wanted).all(|(x, y)| near(*x, y));
+    assert!(at(a, [0.0, 0.0, 1.0]), "{:?}", place(a));
+    assert!(at(b, [0.0, 0.5, 1.0]), "{:?}", place(b));
+    assert!(at(hand, [0.0, 0.6, 1.0]), "{:?}", place(hand));
+
+    let mesh = read
+        .meshes
+        .iter()
+        .find(|mesh| mesh.skin.is_some())
+        .expect("a skin mesh");
+    let skin = mesh.skin.as_ref().unwrap();
+    assert_eq!(skin.joints, vec![a, b]);
+    let weight = |vertex: usize, bone: usize| -> f32 {
+        (0..4)
+            .filter(|&k| skin.joints[usize::from(skin.vertex_joints[vertex][k])] == bone)
+            .map(|k| skin.vertex_weights[vertex][k])
+            .sum()
+    };
+    for (vertex, (weight_a, weight_b)) in [(1.0, 0.0), (0.0, 1.0), (0.5, 0.5), (0.25, 0.75)]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(near(weight(vertex, a), weight_a), "vertex {vertex}");
+        assert!(near(weight(vertex, b), weight_b), "vertex {vertex}");
+    }
+    // At rest, each joint's place times its bind is no move at all.
+    let mesh_world = read.nodes[mesh.node].world;
+    for (vertex, point) in mesh.positions.iter().enumerate() {
+        let mut skinned = [0.0f32; 3];
+        for k in 0..4 {
+            let weight = skin.vertex_weights[vertex][k];
+            if weight == 0.0 {
+                continue;
+            }
+            let slot = usize::from(skin.vertex_joints[vertex][k]);
+            let (joint, bind) = (
+                read.nodes[skin.joints[slot]].world,
+                skin.inverse_binds[slot],
+            );
+            let local = [0, 1, 2]
+                .map(|row| (0..3).map(|c| bind[row][c] * point[c]).sum::<f32>() + bind[row][3]);
+            for row in 0..3 {
+                skinned[row] += weight
+                    * ((0..3).map(|c| joint[row][c] * local[c]).sum::<f32>() + joint[row][3]);
+            }
+        }
+        let rest = [0, 1, 2].map(|row| {
+            (0..3).map(|c| mesh_world[row][c] * point[c]).sum::<f32>() + mesh_world[row][3]
+        });
+        assert!(
+            (0..3).all(|axis| near(skinned[axis], rest[axis])),
+            "vertex {vertex}: {skinned:?} against {rest:?}"
+        );
+        assert!(
+            (0..3).all(|axis| near(rest[axis], positions[vertex][axis])),
+            "vertex {vertex} moved"
+        );
+    }
+}
+
 /// `model_edit::export` and `fmt_odyssey::mdl::written_with_hooks`, an
 /// imported model written as a KOTOR model that kjk reads
 /// (`docs/LEVEL-EDIT.md`, "Model projects"), on the box in
@@ -14744,6 +14890,7 @@ fn model_export_files() {
         size: None,
         shine: true,
         also: Vec::new(),
+        supermodel: String::new(),
     };
     let files = export::files(&project, &settings).unwrap();
     let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();

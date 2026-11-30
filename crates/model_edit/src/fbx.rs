@@ -309,6 +309,10 @@ pub const HOOK_ROLE: &str = "hook";
 /// node (`rhand`) or a dummy (`impact`): one the game finds by its name, to
 /// be kept under its bone.
 pub const NODE_ROLE: &str = "node";
+/// The custom property on a KOTOR model's own node that names its
+/// supermodel, the model its animations come from (`s_female02` for K1's
+/// Sith trooper), so a body rigged on it can name the same one.
+pub const SUPERMODEL: &str = "kjk_supermodel";
 /// The custom properties of a mesh's KOTOR settings: its self-illumination
 /// color (three numbers from 0 to 1, as text), its transparency hint, whether
 /// it casts a shadow (1 or 0), and its alpha.
@@ -1199,6 +1203,10 @@ fn model_files(
             NODE_ROLE
         };
         node.custom = vec![(ROLE.to_string(), Custom::Text(role.to_string()))];
+    }
+    if let (Some(root), Some(supermodel)) = (scene.nodes.first_mut(), &model.supermodel) {
+        root.custom
+            .push((SUPERMODEL.to_string(), Custom::Text(supermodel.clone())));
     }
     files.insert(0, (model_file(&model.name), scene.fbx()));
     Ok(files)

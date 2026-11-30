@@ -17,6 +17,7 @@ mod lamps;
 mod links;
 mod listen;
 mod markers;
+mod model_list;
 mod picker;
 mod play_lighting;
 mod quest_links;

@@ -61,6 +61,37 @@ rooms is listed on the left once for each level, as "Jedi Academy" and the
 level, beside its KOTOR level if it has one. A new map cannot start from a
 Jedi Academy level.
 
+Above the game tabs, Levels and Models switch what the picker lists. The
+Models tab lists every model of the game in the selected tab, with its
+kind and where it is found. The kinds are weapons, heads, bodies,
+placeables, doors, rooms and other. A row of filters shows one kind, each
+with how many models it holds, and the search box filters by name.
+
+- A KOTOR model's kind comes from the game's tables. A room is a model
+  that any level's layout (`.lyt`) places. A head is named in
+  `heads.2da`. A body or a creature is named in `appearance.2da`, in the
+  columns `modela` to `modelj` and `race`. A door is named in
+  `genericdoors.2da` and a placeable in `placeables.2da`. A model that no
+  table names is sorted by the start of its name: `w_` is a weapon,
+  `plc_` a placeable and `dor_` a door. Every other model is listed as
+  other.
+- A KOTOR model is found in the base game, in one level's own archives
+  ("Level" and the module), or in a mod in the game's `override/` folder
+  ("From a mod").
+- A Jedi Academy model is a `.glm` or `.md3` file under `models/`. Its
+  kind comes from its folder: `models/weapons2/` holds weapons,
+  `models/players/` characters (listed as bodies) and
+  `models/map_objects/` props (listed as placeables).
+
+The KOTOR models are read on the same thread as the module names. The list
+of the shared data shows first. The models that only a level holds, and
+the rooms of each level's layout, follow within about 20 seconds. A model
+selected in the list is named in the bar at the bottom, with its kind and
+where it is found. Opening it in a viewer is not built yet.
+`edit models`, `edit levels`, `edit tab GAME`, `edit kind KIND` (or
+`edit kind all`) and `edit search TEXT` drive the tab in a script, and
+`dump` reports each game's count of models by kind.
+
 `kjk-level-editor GAME MODULE` opens the module's entry area at once. `--project
 NAME` names the project. Without it, the project is named after the
 module. When the project does not exist yet, the editor creates it first: it

@@ -3,13 +3,15 @@
 //! with its entry area's name, to pick one to edit. When Jedi Academy is
 //! installed, its levels are listed too, to cut into rooms (`ja_rooms`).
 //! A project that keeps a Jedi Academy level's rooms is listed with that
-//! level, beside its KOTOR level if it has one.
+//! level, beside its KOTOR level if it has one. The Models tab lists each
+//! game's models instead, sorted by kind (`model_list`).
 //!
 //! A project is opened once in a process, before any install is read
 //! (`level_edit::active`), so the picker does not load the level itself. It
 //! starts the editor again, as a program of its own, on what was picked,
 //! and closes.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 
@@ -19,6 +21,8 @@ use fmt_odyssey::ResType;
 use vfs::Game;
 
 use kjk_game::scene::FlyControls;
+
+use crate::model_list::{self, Kind, Listed};
 
 /// A module the picker lists.
 struct Module {
@@ -38,6 +42,24 @@ pub(crate) struct Found {
     changed: Option<std::time::SystemTime>,
 }
 
+/// What the thread that reads the installs sends.
+enum Read {
+    /// A module's name: its game, its resref and its name.
+    Name(Game, String, String),
+    /// Models of a game to add to its list.
+    Models(Game, Vec<Listed>),
+    /// A game's models are all read.
+    ModelsDone(Game),
+}
+
+/// A game's models, for the Models tab.
+#[derive(Default)]
+struct Models {
+    listed: Vec<Listed>,
+    /// Whether the thread has read them all.
+    done: bool,
+}
+
 /// The picker's state.
 #[derive(Resource)]
 struct Picker {
@@ -45,9 +67,17 @@ struct Picker {
     games: Vec<(Game, Vec<Module>)>,
     tab: usize,
     projects: Vec<Found>,
-    /// The modules' names as the thread reads them.
-    names: std::sync::Mutex<Receiver<(Game, String, String)>>,
+    /// The modules' names and the models as the thread reads them.
+    names: std::sync::Mutex<Receiver<Read>>,
     search: String,
+    /// Whether the central panel lists models instead of levels.
+    showing_models: bool,
+    /// Each game's models.
+    models: BTreeMap<&'static str, Models>,
+    /// The kind of model listed; `None` lists every kind.
+    kind: Option<Kind>,
+    /// The model selected in the Models tab: its game and name.
+    model: Option<(Game, String)>,
     /// The module picked: its game and resref.
     picked: Option<(Game, String)>,
     project: String,
@@ -77,6 +107,7 @@ pub fn install(app: &mut App, headless: bool) {
         games.push((game, modules));
         indexes.push((game, index));
     }
+    let mut models = BTreeMap::new();
     // Jedi Academy's levels, to cut into rooms. A level is named as the
     // game names it: its path without `maps/` and `.bsp`.
     if let Ok(stack) = kjk_game::viewer_ja::stack(&discovery) {
@@ -92,13 +123,17 @@ pub fn install(app: &mut App, headless: bool) {
         if !levels.is_empty() {
             games.push((Game::JediAcademy, levels));
         }
+        let listed = model_list::ja(files.names());
+        models.insert(Game::JediAcademy.key(), Models { listed, done: true });
     }
     let (send, names) = channel();
     std::thread::Builder::new()
         .name("module names".into())
         .spawn(move || {
             for (game, index) in indexes {
-                read_names(game, &index, &send);
+                if read_names(game, &index, &send).is_none() {
+                    return;
+                }
             }
         })
         .expect("the names' thread starts");
@@ -108,6 +143,10 @@ pub fn install(app: &mut App, headless: bool) {
         projects: projects(),
         names: std::sync::Mutex::new(names),
         search: String::new(),
+        showing_models: false,
+        models,
+        kind: None,
+        model: None,
         picked: None,
         project: String::new(),
         new_map: String::new(),
@@ -133,16 +172,21 @@ pub fn install(app: &mut App, headless: bool) {
 }
 
 /// Each module's entry area's name (its ARE's `Name`), else the module's
-/// own (its IFO's `Mod_Name`), sent as it is read.
+/// own (its IFO's `Mod_Name`), sent as it is read. The game's models are
+/// sent too: the shared data's first, then each module's own. `None` once
+/// the picker has closed.
 fn read_names(
     game: Game,
     index: &vfs::DirIndex,
-    send: &std::sync::mpsc::Sender<(Game, String, String)>,
-) {
+    send: &std::sync::mpsc::Sender<Read>,
+) -> Option<()> {
     let Ok(base) = vfs::resolver::Resolver::base(game, index, vfs::resolver::TextureQuality::High)
     else {
-        return;
+        return send.send(Read::ModelsDone(game)).ok();
     };
+    let shared = model_list::kotor_shared(&base);
+    let mut listed: BTreeSet<String> = shared.iter().map(|model| model.name.clone()).collect();
+    send.send(Read::Models(game, shared)).ok()?;
     let talk = base.talk.get();
     let text = |loc: Option<&fmt_odyssey::gff::LocString>| -> Option<String> {
         let loc = loc?;
@@ -158,6 +202,9 @@ fn read_names(
         let Ok(resolver) = base.with_module(index, &resref) else {
             continue;
         };
+        let own = model_list::kotor_module(&resolver, &resref, &listed);
+        listed.extend(own.iter().map(|model| model.name.clone()));
+        send.send(Read::Models(game, own)).ok()?;
         let Some(ifo) = resolver
             .read("module", ResType::IFO)
             .and_then(|bytes| fmt_odyssey::gff::Gff::parse(&bytes).ok())
@@ -170,12 +217,12 @@ fn read_names(
             text(are.root.locstring("Name"))
         });
         let name = area.or_else(|| text(ifo.root.locstring("Mod_Name")));
-        if let Some(name) = name
-            && send.send((game, resref, name.trim().to_string())).is_err()
-        {
-            return;
+        if let Some(name) = name {
+            send.send(Read::Name(game, resref, name.trim().to_string()))
+                .ok()?;
         }
     }
+    send.send(Read::ModelsDone(game)).ok()
 }
 
 /// The Jedi Academy levels the projects keep rooms of
@@ -241,15 +288,32 @@ pub(crate) fn projects() -> Vec<Found> {
 
 fn take_names(mut picker: ResMut<Picker>) {
     let picker = &mut *picker;
-    let names: Vec<(Game, String, String)> = match picker.names.lock() {
+    let read: Vec<Read> = match picker.names.lock() {
         Ok(receiver) => receiver.try_iter().collect(),
         Err(_) => Vec::new(),
     };
-    for (game, resref, name) in names {
-        if let Some((_, modules)) = picker.games.iter_mut().find(|(g, _)| *g == game)
-            && let Some(module) = modules.iter_mut().find(|m| m.resref == resref)
-        {
-            module.name = Some(name);
+    for read in read {
+        match read {
+            Read::Name(game, resref, name) => {
+                if let Some((_, modules)) = picker.games.iter_mut().find(|(g, _)| *g == game)
+                    && let Some(module) = modules.iter_mut().find(|m| m.resref == resref)
+                {
+                    module.name = Some(name);
+                }
+            }
+            Read::Models(game, more) => {
+                // A model listed already takes the later one's kind: a room
+                // of the shared data is known as a room once a level's
+                // layout places it.
+                let models = picker.models.entry(game.key()).or_default();
+                for model in more {
+                    match (models.listed).binary_search_by(|listed| listed.name.cmp(&model.name)) {
+                        Ok(at) => models.listed[at].kind = model.kind,
+                        Err(at) => models.listed.insert(at, model),
+                    }
+                }
+            }
+            Read::ModelsDone(game) => picker.models.entry(game.key()).or_default().done = true,
         }
     }
 }
@@ -319,7 +383,8 @@ fn open(
     }
 }
 
-/// `edit open GAME MODULE [PROJECT]` and `edit search TEXT`, for checks.
+/// `edit open GAME MODULE [PROJECT]`, `edit search TEXT`, `edit tab GAME`,
+/// `edit models`, `edit levels` and `edit kind KIND`, for checks.
 fn commands(
     mut picker: ResMut<Picker>,
     mut requests: ResMut<console::EditRequests>,
@@ -345,6 +410,13 @@ fn commands(
                 open(&mut picker, &mut exit, (game, name, name), Some(base));
             }
             ["search", rest @ ..] => picker.search = rest.join(" "),
+            ["models"] => picker.showing_models = true,
+            ["levels"] => picker.showing_models = false,
+            ["kind", "all"] => picker.kind = None,
+            ["kind", kind] => match Kind::from_key(kind) {
+                Some(kind) => picker.kind = Some(kind),
+                None => picker.message = Some(format!("{kind} is not a kind of model")),
+            },
             ["tab", tab] => {
                 if let Some(at) = picker.games.iter().position(|(game, _)| game.key() == *tab) {
                     picker.tab = at;
@@ -453,6 +525,10 @@ fn window(
             });
         });
     egui::Panel::bottom("open").show(&mut root, |ui| {
+        if picker.showing_models {
+            model_bar(ui, picker);
+            return;
+        }
         ui.horizontal(|ui| {
             match &picker.picked {
                 Some((game, module)) => {
@@ -530,14 +606,22 @@ fn window(
     });
     egui::CentralPanel::default().show(&mut root, |ui| {
         ui.horizontal(|ui| {
+            ui.selectable_value(&mut picker.showing_models, false, "Levels");
+            ui.selectable_value(&mut picker.showing_models, true, "Models");
+            ui.separator();
             for at in 0..picker.games.len() {
                 let label = game_label(picker.games[at].0);
                 ui.selectable_value(&mut picker.tab, at, label);
             }
             ui.separator();
+            let hint = if picker.showing_models {
+                "Search models"
+            } else {
+                "Search names and modules"
+            };
             ui.add(
                 egui::TextEdit::singleline(&mut picker.search)
-                    .hint_text("Search names and modules")
+                    .hint_text(hint)
                     .desired_width(260.0),
             );
         });
@@ -545,6 +629,11 @@ fn window(
             ui.label("No supported games found (KOTOR 1, KOTOR 2, or Jedi Academy).");
             return;
         };
+        if picker.showing_models {
+            let game = *game;
+            model_list(ui, picker, game);
+            return;
+        }
         let game = *game;
         let search = picker.search.to_ascii_lowercase();
         let rows: Vec<(&str, &str)> = modules
@@ -595,6 +684,103 @@ fn window(
     }
 }
 
+/// The models of `models` that a search and a kind leave.
+fn shown<'a>(models: &'a [Listed], search: &str, kind: Option<Kind>) -> Vec<&'a Listed> {
+    let search = search.to_ascii_lowercase();
+    models
+        .iter()
+        .filter(|model| kind.is_none_or(|kind| model.kind == kind))
+        .filter(|model| search.is_empty() || model.name.contains(&search))
+        .collect()
+}
+
+/// The Models tab's list of `game`'s models, with a filter for each kind.
+fn model_list(ui: &mut egui::Ui, picker: &mut Picker, game: Game) {
+    let empty = Models::default();
+    let models = picker.models.get(game.key()).unwrap_or(&empty);
+    ui.horizontal_wrapped(|ui| {
+        let all = shown(&models.listed, &picker.search, None).len();
+        ui.selectable_value(&mut picker.kind, None, format!("All ({all})"));
+        for kind in Kind::ALL {
+            let count = shown(&models.listed, &picker.search, Some(kind)).len();
+            ui.selectable_value(
+                &mut picker.kind,
+                Some(kind),
+                format!("{} ({count})", kind.plural()),
+            );
+        }
+        if !models.done {
+            ui.separator();
+            ui.spinner();
+            ui.label("Reading models…");
+        }
+    });
+    let rows = shown(&models.listed, &picker.search, picker.kind);
+    let mut clicked = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show_rows(ui, 22.0, rows.len(), |ui, range| {
+            // A Jedi Academy model's name is its path, so its column is
+            // wider.
+            let width = if game == Game::JediAcademy {
+                460.0
+            } else {
+                220.0
+            };
+            for model in &rows[range] {
+                let picked = picker.model.as_ref() == Some(&(game, model.name.clone()));
+                ui.horizontal(|ui| {
+                    let row = ui
+                        .allocate_ui(egui::vec2(width, 20.0), |ui| {
+                            ui.set_min_width(width);
+                            ui.selectable_label(picked, &model.name)
+                        })
+                        .inner;
+                    if row.clicked() {
+                        clicked = Some(model.name.clone());
+                    }
+                    ui.allocate_ui(egui::vec2(90.0, 20.0), |ui| {
+                        ui.set_min_width(90.0);
+                        ui.label(model.kind.single());
+                    });
+                    ui.label(egui::RichText::new(source(model)).weak());
+                });
+            }
+        });
+    if let Some(name) = clicked {
+        picker.model = Some((game, name));
+    }
+}
+
+/// The Models tab's bottom bar: the model selected and where it is from.
+fn model_bar(ui: &mut egui::Ui, picker: &Picker) {
+    ui.horizontal(|ui| {
+        let found = picker.model.as_ref().and_then(|(game, name)| {
+            let models = picker.models.get(game.key())?;
+            let model = models.listed.iter().find(|model| &model.name == name)?;
+            Some((*game, model))
+        });
+        let Some((game, model)) = found else {
+            ui.label("No model selected");
+            return;
+        };
+        ui.label(format!("{} {}", game_label(game), model.name));
+        ui.separator();
+        ui.label(model.kind.single());
+        ui.separator();
+        ui.label(source(model));
+    });
+}
+
+/// Where a model is found, as its row and the bottom bar say.
+fn source(model: &Listed) -> String {
+    match (&model.module, model.from_mod) {
+        (_, true) => "From a mod".to_string(),
+        (Some(module), false) => format!("Level {module}"),
+        (None, false) => "Base game".to_string(),
+    }
+}
+
 /// The picker's facts for `dump`.
 fn publish(picker: Res<Picker>, mut facts: ResMut<console::DumpFacts>) {
     if !facts.wanted() {
@@ -610,6 +796,19 @@ fn publish(picker: Res<Picker>, mut facts: ResMut<console::DumpFacts>) {
             })).collect::<Vec<_>>(),
             "projects": picker.projects.iter().map(|p| serde_json::json!({
                 "name": p.name, "game": p.game, "module": p.module,
+            })).collect::<Vec<_>>(),
+            "showing_models": picker.showing_models,
+            "models": picker.models.iter().map(|(game, models)| serde_json::json!({
+                "game": game,
+                "done": models.done,
+                "count": models.listed.len(),
+                "from_mods": models.listed.iter().filter(|m| m.from_mod).count(),
+                "kinds": Kind::ALL.into_iter().map(|kind| (
+                    kind.key().to_string(),
+                    models.listed.iter().filter(|m| m.kind == kind).count().into(),
+                )).collect::<serde_json::Map<String, serde_json::Value>>(),
+                "shown": shown(&models.listed, &picker.search, picker.kind)
+                    .iter().take(20).map(|m| m.name.clone()).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "message": picker.message,
         }),

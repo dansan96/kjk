@@ -14761,14 +14761,20 @@ fn model_body_written() {
 /// `pelvis` 0.5 m up, `chest` 1 m above it, and a weapon node `rhand` under
 /// the chest. Its skin mesh reaches from the ground to 2 m: its two lowest
 /// vertices are bound to `pelvis`, its two highest to `chest`. Rigged on it,
-/// the box is scaled to the body's height of 2 m and stands on the ground.
-/// The body has no upper arm bones, so no arm is fitted. Every vertex is
+/// the box is scaled to the body's height of 2 m. The body has no upper arm
+/// bones, so no arm is fitted. Every vertex is
 /// weighted, to `pelvis` and `chest` only, its weights adding up to one, and
 /// the box's lowest vertices follow `pelvis` more than its highest do. The
 /// project takes the rigged model as its source, keeps the old one in
 /// `source/history/1`, and its adjustment starts again from none. Read
 /// back, the new source is a body: it names `s_body`, and it has the
-/// body's bones and its `rhand` node.
+/// body's bones and its `rhand` node. A fit of `chest` by hand (0.1 m up)
+/// is kept in the project's `model.toml` and read back the same. The rig
+/// says it used 1 joint fitted by hand. The fit says the box's chest stands
+/// 0.1 m higher than the body's, so the rig carries the box's top down: it
+/// ends below 1.99 m and above 1.9 m, and the box's bottom stays within
+/// 0.1 m of the ground. The project's fits are gone after the rig, as they
+/// were of the old source.
 #[test]
 fn model_rig_written() {
     use fmt_odyssey::mdl::{WrittenMesh, WrittenNode, WrittenSkin, written_tree};
@@ -14828,6 +14834,14 @@ fn model_rig_written() {
     )
     .unwrap();
 
+    // A joint fitted by hand, kept in the project's file.
+    project.fits = vec![model_edit::project::JointFit {
+        offset: [0.0, 0.0, 0.1],
+        ..model_edit::project::JointFit::new("chest")
+    }];
+    project.save().unwrap();
+    let project_read = ModelProject::open(&project.folder).unwrap();
+    assert_eq!(project_read.fits, project.fits);
     let (files, said) = model_edit::rig::rigged_files(
         &project,
         &body,
@@ -14837,10 +14851,12 @@ fn model_rig_written() {
     .unwrap();
     assert!(!said.blender);
     assert_eq!(said.arms, [None, None]);
+    assert_eq!(said.hand_fitted, 1);
     assert!((said.height - 2.0).abs() < 1e-4, "{said:?}");
     let history = model_edit::rig::take(&mut project, &files, &root.join("out")).unwrap();
     assert_eq!(history, "source/history/1");
     assert_eq!(project.adjust, model_edit::project::Adjustment::default());
+    assert!(project.fits.is_empty());
 
     let rigged = model_edit::import(&project.source_path()).unwrap();
     assert_eq!(rigged.supermodel.as_deref(), Some("s_body"));
@@ -14888,8 +14904,10 @@ fn model_rig_written() {
             }
         }
     }
+    // The chest's fit says the box's chest stands 0.1 m higher, so the rig
+    // carries its top down, below the 2 m it was scaled to.
     assert!(
-        low.abs() < 1e-3 && (high - 2.0).abs() < 1e-3,
+        low.abs() < 0.1 && high < 1.99 && high > 1.9,
         "{low} to {high}"
     );
     assert!(

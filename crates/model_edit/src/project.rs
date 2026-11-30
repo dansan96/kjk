@@ -66,6 +66,37 @@ impl Default for Adjustment {
     }
 }
 
+/// A joint of a body's skeleton fitted by hand to the model (`rig`): turned
+/// by `turn` (a quaternion, x y z w), scaled by `scale` and moved by
+/// `offset` (meters), all about where the joint stands, in the skeleton's
+/// space. Every joint under it is carried along. The rig binds the model to
+/// the fitted skeleton, then carries it back onto the KOTOR skeleton, whose
+/// joints stay where they are.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JointFit {
+    pub joint: String,
+    pub turn: [f32; 4],
+    pub offset: [f32; 3],
+    pub scale: f32,
+}
+
+impl JointFit {
+    /// The joint `joint`, not fitted yet.
+    pub fn new(joint: &str) -> JointFit {
+        JointFit {
+            joint: joint.to_string(),
+            turn: [0.0, 0.0, 0.0, 1.0],
+            offset: [0.0; 3],
+            scale: 1.0,
+        }
+    }
+
+    /// Whether the fit leaves the joint where it is.
+    pub fn is_none(&self) -> bool {
+        *self == JointFit::new(&self.joint)
+    }
+}
+
 /// A model project, as its `model.toml` has it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelProject {
@@ -80,6 +111,9 @@ pub struct ModelProject {
     pub hooks: Vec<(String, [f32; 3])>,
     /// How the model is exported (`export`).
     pub export: ExportSettings,
+    /// The joints of a body's skeleton fitted by hand to the model, for the
+    /// next rig (`rig`). Each joint is fitted at most once.
+    pub fits: Vec<JointFit>,
 }
 
 /// How a model project is exported (`export::files`).
@@ -160,6 +194,7 @@ impl ModelProject {
             adjust: Adjustment::default(),
             hooks: Vec::new(),
             export: ExportSettings::default(),
+            fits: Vec::new(),
         };
         let saved = made
             .map_err(|error| format!("{}: {error}", folder.display()))
@@ -233,6 +268,8 @@ impl ModelProject {
         self.source = format!("{SOURCE_FOLDER}/{file_name}");
         self.adjust = Adjustment::default();
         self.hooks = hooks;
+        // The fits were of the old source's skeleton.
+        self.fits.clear();
         self.save()?;
         Ok(history)
     }
@@ -333,6 +370,38 @@ impl ModelProject {
                 },
             ),
         };
+        // Each `[[fit]]`: a joint fitted by hand. A fit that does not read
+        // is left out.
+        let floats = |item: Option<&toml_edit::Item>| -> Option<Vec<f32>> {
+            (item?.as_array()?.iter())
+                .map(|value| {
+                    (value.as_float())
+                        .or_else(|| value.as_integer().map(|whole| whole as f64))
+                        .map(|value| value as f32)
+                })
+                .collect()
+        };
+        let fits = (document.get("fit"))
+            .and_then(toml_edit::Item::as_array_of_tables)
+            .map(|tables| {
+                (tables.iter())
+                    .filter_map(|table| {
+                        let joint = table.get("joint")?.as_str()?.to_string();
+                        let turn = <[f32; 4]>::try_from(floats(table.get("turn"))?).ok()?;
+                        let offset = <[f32; 3]>::try_from(floats(table.get("offset"))?).ok()?;
+                        let scale = (table.get("scale")?.as_float())
+                            .or_else(|| table.get("scale")?.as_integer().map(|n| n as f64))?
+                            as f32;
+                        Some(JointFit {
+                            joint,
+                            turn,
+                            offset,
+                            scale,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(Vec::new);
         Ok(ModelProject {
             name: text_of("name")?,
             folder: folder.to_path_buf(),
@@ -340,6 +409,7 @@ impl ModelProject {
             adjust,
             hooks,
             export,
+            fits,
         })
     }
 
@@ -394,6 +464,18 @@ impl ModelProject {
                 hooks.push(hook);
             }
             document["hook"] = toml_edit::Item::ArrayOfTables(hooks);
+        }
+        if !self.fits.is_empty() {
+            let mut fits = toml_edit::ArrayOfTables::new();
+            for fit in &self.fits {
+                let mut table = toml_edit::Table::new();
+                table["joint"] = toml_edit::value(fit.joint.as_str());
+                table["turn"] = list(&fit.turn);
+                table["offset"] = list(&fit.offset);
+                table["scale"] = toml_edit::value(f64::from(fit.scale));
+                fits.push(table);
+            }
+            document["fit"] = toml_edit::Item::ArrayOfTables(fits);
         }
         let text = format!(
             "# A model project of kjk's level editor (docs/LEVEL-EDIT.md, \"Model projects\").\n{document}"

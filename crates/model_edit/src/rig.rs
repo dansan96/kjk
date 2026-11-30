@@ -67,6 +67,8 @@ pub struct Said {
     pub rigid: usize,
     /// How many vertices the meshes have, all of them weighted.
     pub vertices: usize,
+    /// How many joints the creator fitted by hand (`JointFit`).
+    pub hand_fitted: usize,
 }
 
 impl Said {
@@ -77,11 +79,18 @@ impl Said {
             self.body, self.scale, self.height
         );
         match self.arms {
+            [Some(right), Some(left)] if right < LEAST_TURN && left < LEAST_TURN => said
+                .push_str(" The arms lay along the arm bones already, so no arm bone was turned."),
             [Some(right), Some(left)] => said.push_str(&format!(
                 " The arm bones were fitted to its arms: the right by {right:.1} degrees and the \
                  left by {left:.1} degrees."
             )),
             _ => said.push_str(" The body has no upper arm bones, so no arm was fitted."),
+        }
+        match self.hand_fitted {
+            0 => {}
+            1 => said.push_str(" 1 joint was fitted by hand."),
+            count => said.push_str(&format!(" {count} joints were fitted by hand.")),
         }
         if self.blender {
             said.push_str(" The weights are Blender's automatic weights.");
@@ -162,6 +171,50 @@ fn tips(points: &[Vec3], band: f32) -> [Option<Vec3>; 2] {
             .collect();
         (!tip.is_empty()).then(|| tip.iter().copied().sum::<Vec3>() / tip.len() as f32)
     })
+}
+
+/// The places of a skeleton's `nodes` (`worlds`, in the skeleton's space)
+/// with the joints `fits` names fitted: each turned, scaled and moved about
+/// where it stands, with every node under it carried along. A node comes
+/// after its parent, so a joint is fitted where the fits above it put it.
+/// A fit that names no node is left out.
+pub fn fitted_worlds(
+    nodes: &[asset_odyssey::model::NodeIr],
+    worlds: &[Mat4],
+    fits: &[crate::project::JointFit],
+) -> Vec<Mat4> {
+    let mut worlds = worlds.to_vec();
+    let under = |node: usize, top: usize| {
+        let mut at = Some(node);
+        while let Some(index) = at {
+            if index == top {
+                return true;
+            }
+            at = nodes.get(index).and_then(|node| node.parent);
+        }
+        false
+    };
+    for (index, node) in nodes.iter().enumerate() {
+        let Some(fit) = (fits.iter())
+            .find(|fit| fit.joint.eq_ignore_ascii_case(&node.name))
+            .filter(|fit| !fit.is_none())
+        else {
+            continue;
+        };
+        let Some(at) = worlds.get(index).map(|world| world.w_axis.truncate()) else {
+            continue;
+        };
+        let change = Mat4::from_translation(at + Vec3::from_array(fit.offset))
+            * Mat4::from_quat(Quat::from_array(fit.turn).normalize())
+            * Mat4::from_scale(Vec3::splat(fit.scale.max(0.001)))
+            * Mat4::from_translation(-at);
+        for other in index..nodes.len().min(worlds.len()) {
+            if under(other, index) {
+                worlds[other] = change * worlds[other];
+            }
+        }
+    }
+    worlds
 }
 
 /// The distance from `point` to the segment from `a` to `b`.
@@ -434,6 +487,13 @@ pub fn rigged_files(
         }
     }
 
+    // The joints the creator fitted by hand, after the arms.
+    let fitted = fitted_worlds(&body.nodes, &fitted, &project.fits);
+    let hand_fitted = (project.fits.iter())
+        .filter(|fit| !fit.is_none())
+        .filter(|fit| (body.nodes.iter()).any(|node| node.name.eq_ignore_ascii_case(&fit.joint)))
+        .count();
+
     // 3. The weights, on the fitted skeleton.
     let mut segments: Vec<(usize, Vec3, Vec3)> = Vec::new();
     for &node in &weighted {
@@ -649,6 +709,7 @@ pub fn rigged_files(
         own_weighed,
         rigid,
         vertices,
+        hand_fitted,
     };
     Ok((files, said))
 }
@@ -731,15 +792,23 @@ fn blender_weights(
     for &index in kept {
         let node = &body.nodes[index];
         let parent = node.parent.and_then(number);
-        let above = (node.parent)
+        // From each joint's fitted place and turn, without a scale: a
+        // scaled joint puts the joints under it farther away, and they
+        // stand there.
+        let placed = |world: &Mat4| {
+            let (_, turn, place) = world.to_scale_rotation_translation();
+            (place, turn.normalize())
+        };
+        let (place, turn) = placed(&fitted[index]);
+        let (above_place, above_turn) = (node.parent)
             .filter(|_| parent.is_some())
-            .map_or(Mat4::IDENTITY, |above| fitted[above]);
-        let (_, turn, place) = (above.inverse() * fitted[index]).to_scale_rotation_translation();
+            .map_or((Vec3::ZERO, Quat::IDENTITY), |above| placed(&fitted[above]));
+        let back = above_turn.inverse();
         scene.nodes.push(Node {
             name: node.name.clone(),
             parent: Some(parent.unwrap_or(0)),
-            translation: place.to_array(),
-            rotation: turn.normalize().to_array(),
+            translation: (back * (place - above_place)).to_array(),
+            rotation: (back * turn).normalize().to_array(),
             mesh: None,
             custom: Vec::new(),
             bone: bone[index],
@@ -893,4 +962,60 @@ pub fn take(
         ));
     }
     project.take_new_source(fbx, textures, imported.hooks.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A joint fitted by hand carries the joints under it, and leaves the
+    /// joints above it and beside it where they are. A fit of a joint below
+    /// it is made where the first fit put that joint.
+    #[test]
+    fn a_fitted_joint_carries_the_joints_under_it() {
+        use asset_odyssey::model::{IDENTITY, NodeIr};
+        let node = |name: &str, parent: Option<usize>| NodeIr {
+            name: name.to_string(),
+            parent,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            world: IDENTITY,
+            animated: true,
+        };
+        let nodes = vec![
+            node("root", None),
+            node("arm", Some(0)),
+            node("hand", Some(1)),
+            node("other", Some(0)),
+        ];
+        let worlds = vec![
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+        ];
+        let quarter = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let fits = vec![
+            crate::project::JointFit {
+                offset: [0.0, 0.0, 0.5],
+                turn: quarter.to_array(),
+                ..crate::project::JointFit::new("arm")
+            },
+            crate::project::JointFit {
+                scale: 2.0,
+                ..crate::project::JointFit::new("hand")
+            },
+        ];
+        let fitted = fitted_worlds(&nodes, &worlds, &fits);
+        let at = |index: usize| fitted[index].w_axis.truncate();
+        assert!(at(0).distance(Vec3::ZERO) < 1e-5);
+        assert!(at(1).distance(Vec3::new(1.0, 0.0, 0.5)) < 1e-5, "{}", at(1));
+        // The hand, 1 m along X from the arm, is turned a quarter about Z
+        // with it: 1 m along Y from the arm's new place.
+        assert!(at(2).distance(Vec3::new(1.0, 1.0, 0.5)) < 1e-5, "{}", at(2));
+        assert!(at(3).distance(Vec3::new(0.0, 1.0, 0.0)) < 1e-5);
+        // The hand's own scale is about its own place, so it stays there.
+        let (scale, _, _) = fitted[2].to_scale_rotation_translation();
+        assert!((scale - Vec3::splat(2.0)).length() < 1e-5, "{scale}");
+    }
 }

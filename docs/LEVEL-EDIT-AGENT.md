@@ -403,7 +403,11 @@ bodies are posed. `bones` says whether the bones are drawn (`shown`), and
 lists each body shown (`models`): its `model` name, whether it is the
 first model (`first`), and its `joints`. Each joint has its `name`, its
 place (`at`, in meters, as it is shown now) and the joint it hangs from
-(`parent`). `rig` says whether a rig is running (`running`), and the
+(`parent`). The first model's joints stand where their fits put them.
+`bones` also names the picked joint (`joint`), and lists the project's
+fits (`fits`), each with its `joint`, its `turn` (a quaternion, x y z w),
+its `offset` (meters) and its `scale`. `rig` says whether a rig is
+running (`running`), and the
 Rig section's `game` and `body`. `shown` is the box of everything shown.
 `orbit` is the camera: the point it turns around (`target`), its angle
 around that point from the X axis (`yaw`) and its height angle (`pitch`),
@@ -533,6 +537,19 @@ background, as an export does. Wait until `exporting` is false in
 one is kept in `source/history/`, and `message` says what the rig did.
 Check the result with `hold aimed` beside the KOTOR body (`compare k1
 n_sithsoldier`).
+
+Before a rig, a joint of the first model's skeleton can be fitted by hand
+to where the model's own joint is. `joint NAME` picks the joint, and the
+gizmo then moves it instead of the model. `joint off` lets go of it.
+`joint NAME move X Y Z` moves it (meters), `joint NAME turn x|y|z
+DEGREES` turns it, and `joint NAME scale FACTOR` scales it (0.1 to 10),
+each about where it stands, with every joint under it carried along.
+`joint NAME reset` takes the joint's fit away, and `joint reset` takes
+every fit away. `undo` takes the last change back. The fits are saved in
+the project's `model.toml` at once. The next `rig` binds the model to
+the fitted joints, carries it back onto the KOTOR skeleton, says how many
+joints were fitted by hand, and clears the fits. Only a model project's
+joints can be fitted, and not while a body is posed.
 
 A command that would leave no model from a file to fit, a scale of 0 or
 less or past 1000, and an axis that is not x, y or z are refused. For a

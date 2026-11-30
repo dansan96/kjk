@@ -550,6 +550,37 @@ where they need it. In a script, `edit rig k1 n_sithsoldier` rigs the
 model, and `edit rig k1 n_sithsoldier own` asks for kjk's own weights
 even where Blender is found.
 
+#### Fitting joints by hand
+
+After a rig, the skeleton's joints may not stand where the model's own
+joints are. For example, the model's elbow may be a few centimeters below
+the elbow joint, so the arm would bend in the wrong place. Such a joint
+can be fitted by hand, and the next rig then binds the model to it:
+
+1. Tick Bones in the Pose section, so the skeleton is drawn over the
+   model.
+2. Click a joint to pick it. The picked joint is drawn white, with its
+   name beside it.
+3. Turn, move or scale it with the gizmo (E, W and R), until it stands
+   where the model's own joint is. Every joint under it moves with it.
+   Ctrl+Z takes a change back.
+4. Press Rig again.
+
+The rig binds the model to the fitted joints, then carries the model back
+onto the KOTOR skeleton, as it does with the fitted arm bones. The rigged
+model keeps the KOTOR joints exactly where they are, because the game's
+animations are made for them. A fitted joint only tells the rig where the
+model's own joint is. The fits are kept in the project until the next rig
+and are cleared by it, as they belong to the source it replaces. The Rig
+section shows the picked joint and how many joints are fitted. Reset
+joint puts the picked joint back, and Reset all puts every joint back.
+
+In a script, `edit joint rforearm_g` picks a joint and `edit joint off`
+lets go of it. `edit joint rforearm_g move 0 0 0.02` moves it 2 cm up,
+`edit joint rforearm_g turn y 10` turns it 10 degrees about Y, and `edit
+joint rforearm_g scale 1.05` makes the bones under it 5% longer. `edit
+joint rforearm_g reset` and `edit joint reset` take the fits away.
+
 ### Working on a model in Blender
 
 The FBX section's **Open in Blender** writes the first model as FBX, as

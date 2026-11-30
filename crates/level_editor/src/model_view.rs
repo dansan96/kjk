@@ -40,7 +40,7 @@ use vfs::Game;
 use vfs::resolver::TextureQuality;
 
 use crate::model_list::{self, Listed};
-use model_edit::project::{Adjustment, ExportSettings, ModelProject};
+use model_edit::project::{Adjustment, ExportSettings, JointFit, ModelProject};
 
 /// How far the camera turns for each pixel the mouse is dragged, radians.
 const TURN_PER_PIXEL: f32 = 0.008;
@@ -86,6 +86,8 @@ const UNDO_MOST: usize = 100;
 /// The farthest the cursor may move between the left button going down and
 /// coming up, in pixels, for a click rather than a drag (`pick_clicks`).
 const CLICK_MOST: f32 = 4.0;
+/// How near a click must be to a joint to pick it (logical pixels).
+const JOINT_NEAR: f32 = 10.0;
 /// Hits along a pick's ray closer together than this, meters, are one
 /// surface: two triangles that share an edge (`ModelView::pick_point`).
 const SAME_HIT: f32 = 0.0005;
@@ -799,8 +801,17 @@ pub struct ModelView {
     /// The gizmo has the pointer: the camera does not turn, and no pick is
     /// made.
     gizmo_busy: bool,
-    /// The adjustment before each change, the latest last (`undo`).
-    undo: Vec<Adjust>,
+    /// What each change left behind, the latest last (`undo`).
+    undo: Vec<Undo>,
+    /// The joint of the first model's bones picked for fitting by hand
+    /// (`joint NAME`), which the gizmo then moves.
+    joint: Option<String>,
+    /// A drag of the gizmo on the picked joint: the joint's fit as the drag
+    /// has it now. It is saved when the drag ends (`end_joint_drag`).
+    joint_drag: Option<JointFit>,
+    /// Where the left button was pressed, for a click on a joint
+    /// (`joint_clicks`).
+    joint_pressed: Option<Vec2>,
     /// The more names the Export section's field holds, as typed.
     also_typed: String,
     /// The folder the FBX section writes into, as typed. Empty for the
@@ -826,6 +837,14 @@ pub struct ModelView {
     /// The Rig section's KOTOR body, and its game.
     rig_typed: String,
     rig_game: Game,
+}
+
+/// What a change left behind, for `undo`: the model's adjustment before it,
+/// or the project's joint fits before it.
+#[derive(Debug, Clone)]
+enum Undo {
+    Adjust(Adjust),
+    Fits(Vec<JointFit>),
 }
 
 /// The gizmo's tools, as the level editor's.
@@ -962,6 +981,9 @@ pub fn open(
         drag: None,
         gizmo_busy: false,
         undo: Vec::new(),
+        joint: None,
+        joint_drag: None,
+        joint_pressed: None,
         also_typed: String::new(),
         fbx_typed: String::new(),
         blender_typed: String::new(),
@@ -978,6 +1000,7 @@ pub fn open(
     }
     view.load_export();
     let scene = view.compose();
+    view.bones = bones_of(&scene);
     view.shown = Facts::of(&scene);
     view.orbit = view.shown.framing();
     Ok((view, scene))
@@ -1316,10 +1339,7 @@ impl ModelView {
     ) -> Result<(), String> {
         let was = self.parts[at].adjust;
         if remember && was != adjust {
-            self.undo.push(was);
-            if self.undo.len() > UNDO_MOST {
-                self.undo.remove(0);
-            }
+            self.remember(Undo::Adjust(was));
         }
         let part = &mut self.parts[at];
         part.set_adjust(adjust);
@@ -1346,7 +1366,160 @@ impl ModelView {
         let at = (self.adjustable()).ok_or("only a model from a file can be adjusted")?;
         let was = self.undo.pop().ok_or("Nothing to undo.")?;
         self.drag = None;
-        self.set_adjustment(at, was, (true, false))
+        self.joint_drag = None;
+        match was {
+            Undo::Adjust(was) => self.set_adjustment(at, was, (true, false)),
+            Undo::Fits(was) => {
+                let project = (self.parts[at].project.as_mut()).ok_or("no model project")?;
+                project.fits = was;
+                project.save()
+            }
+        }
+    }
+
+    /// `undo` keeps what a change left behind, at most `UNDO_MOST` of them.
+    fn remember(&mut self, was: Undo) {
+        self.undo.push(was);
+        if self.undo.len() > UNDO_MOST {
+            self.undo.remove(0);
+        }
+    }
+
+    /// The joint fits the first model's bones are shown with: its
+    /// project's, with a drag of the gizmo on a joint in the place of that
+    /// joint's fit. None while a body is posed, which shows the pose.
+    fn shown_fits(&self) -> Vec<JointFit> {
+        if !self.posed.is_empty() {
+            return Vec::new();
+        }
+        let mut fits = (self.parts.first())
+            .and_then(|part| part.project.as_ref())
+            .map_or_else(Vec::new, |project| project.fits.clone());
+        if let Some(now) = &self.joint_drag {
+            replace_fit(&mut fits, now.clone());
+        }
+        fits
+    }
+
+    /// The first model's bones, while it has a skin.
+    fn first_bones(&self) -> Option<&Bones> {
+        self.bones.iter().find(|bones| bones.first)
+    }
+
+    /// `joint`'s fit as the project keeps it, or none.
+    fn fit_of(&self, joint: &str) -> JointFit {
+        (self.parts.first())
+            .and_then(|part| part.project.as_ref())
+            .and_then(|project| {
+                (project.fits.iter()).find(|fit| fit.joint.eq_ignore_ascii_case(joint))
+            })
+            .cloned()
+            .unwrap_or_else(|| JointFit::new(joint))
+    }
+
+    /// The project's fit of a joint set to `fit`, and saved. The fits it had
+    /// are kept for `undo`.
+    fn set_fit(&mut self, fit: JointFit) -> Result<(), String> {
+        let project = (self.parts.first_mut())
+            .and_then(|part| part.project.as_mut())
+            .ok_or("Only a model project's joints can be fitted. Create a project first.")?;
+        let was = project.fits.clone();
+        replace_fit(&mut project.fits, fit);
+        if project.fits == was {
+            return Ok(());
+        }
+        let saved = project.save();
+        self.remember(Undo::Fits(was));
+        saved.map_err(|why| format!("Failed to save project: {why}"))
+    }
+
+    /// The gizmo's drag of the picked joint ended: its fit saved.
+    fn end_joint_drag(&mut self) {
+        if let Some(fit) = self.joint_drag.take()
+            && let Err(why) = self.set_fit(fit)
+        {
+            self.message = Some(why);
+        }
+    }
+
+    /// The `joint` command, for fitting the first model's skeleton by hand
+    /// before a rig: `joint NAME` picks a joint for the gizmo, `joint off`
+    /// lets go of it, `joint NAME turn x|y|z DEGREES`, `joint NAME move X Y
+    /// Z` (meters) and `joint NAME scale FACTOR` fit it, and `joint NAME
+    /// reset` takes its fit away. `joint reset` takes every fit away. A
+    /// joint carries every joint under it. What to say, if anything.
+    fn joint_command(&mut self, words: &[&str]) -> Result<Option<String>, String> {
+        let number = |word: &str| {
+            (word.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+                .ok_or(format!("{word} is not a number"))
+        };
+        if let ["off"] = words {
+            self.joint = None;
+            self.joint_drag = None;
+            return Ok(None);
+        }
+        if let ["reset"] = words {
+            let project = (self.parts.first_mut())
+                .and_then(|part| part.project.as_mut())
+                .ok_or("Only a model project's joints can be fitted. Create a project first.")?;
+            let was = std::mem::take(&mut project.fits);
+            let saved = project.save();
+            if !was.is_empty() {
+                self.remember(Undo::Fits(was));
+            }
+            saved?;
+            return Ok(Some(
+                "Every joint stands where the skeleton has it again.".into(),
+            ));
+        }
+        let [name, rest @ ..] = words else {
+            return Err("joint: give a joint's name, off or reset".into());
+        };
+        let bones = self.first_bones().ok_or("The first model has no bones.")?;
+        let joint = (bones.joints.iter())
+            .map(|&(node, _)| bones.nodes[node].name.clone())
+            .find(|known| known.eq_ignore_ascii_case(name))
+            .ok_or(format!("{name} is no bone of the first model."))?;
+        let mut fit = self.fit_of(&joint);
+        match rest {
+            [] => {
+                self.joint = Some(joint.clone());
+                self.joint_drag = None;
+                return Ok(Some(format!(
+                    "Joint {joint} is picked. Turn, move or scale it with the gizmo."
+                )));
+            }
+            ["turn", axis, degrees] => {
+                let axis = match *axis {
+                    "x" => Vec3::X,
+                    "y" => Vec3::Y,
+                    "z" => Vec3::Z,
+                    other => return Err(format!("joint turn: {other} is not x, y or z")),
+                };
+                let turn = Quat::from_axis_angle(axis, number(degrees)?.to_radians())
+                    * Quat::from_array(fit.turn);
+                fit.turn = turn.normalize().to_array();
+            }
+            ["move", x, y, z] => {
+                let by = Vec3::new(number(x)?, number(y)?, number(z)?);
+                fit.offset = (Vec3::from_array(fit.offset) + by).to_array();
+            }
+            ["scale", factor] => {
+                let factor = number(factor)?;
+                if !(0.1..=10.0).contains(&factor) {
+                    return Err("joint scale: give a factor from 0.1 to 10".into());
+                }
+                fit.scale = factor;
+            }
+            ["reset"] => fit = JointFit::new(&joint),
+            _ => {
+                return Err("joint: give turn, move, scale or reset after the joint's name".into());
+            }
+        }
+        self.joint = Some(joint);
+        self.set_fit(fit)?;
+        Ok(None)
     }
 
     /// The space the model from a file is shown in at its own origin, in the
@@ -2374,6 +2547,7 @@ pub fn install(app: &mut App, mut view: ModelView, headless: bool) {
                 grid,
                 hook_markers,
                 pick_clicks,
+                joint_clicks,
                 gizmo_keys,
                 drag_model,
                 orbit,
@@ -2513,10 +2687,12 @@ fn bone_lines(
         ))
         .with_clip_rect(view_rect);
     let corner = viewport_corner(camera);
+    let fits = view.shown_fits();
     for bones in &view.bones {
         let [r, g, b] = if bones.first { BONE_COLOR } else { GRIP_COLOR };
         let color = egui::Color32::from_rgb(r, g, b);
-        let spots: Vec<Option<egui::Pos2>> = (bones.joints.iter())
+        let joints = bones.joints(if bones.first { &fits } else { &[] });
+        let spots: Vec<Option<egui::Pos2>> = (joints.iter())
             .map(|joint| {
                 let spot = camera
                     .world_to_viewport(eye, game_to_bevy() * joint.at)
@@ -2525,14 +2701,29 @@ fn bone_lines(
                 Some(egui::pos2(spot.x, spot.y))
             })
             .collect();
-        for (joint, spot) in bones.joints.iter().zip(&spots) {
+        for (joint, spot) in joints.iter().zip(&spots) {
             let above = joint.parent.and_then(|parent| spots[parent]);
             if let (Some(spot), Some(above)) = (spot, above) {
                 painter.line_segment([*spot, above], egui::Stroke::new(2.0, color));
             }
         }
-        for spot in spots.iter().flatten() {
-            painter.circle_filled(*spot, 3.0, color);
+        for (joint, spot) in joints.iter().zip(&spots) {
+            let Some(spot) = spot else {
+                continue;
+            };
+            let picked = bones.first && view.joint.as_deref() == Some(joint.name.as_str());
+            if picked {
+                painter.circle_filled(*spot, 6.0, egui::Color32::WHITE);
+                painter.text(
+                    egui::pos2(spot.x + 8.0, spot.y - 8.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    &joint.name,
+                    egui::FontId::proportional(13.0),
+                    egui::Color32::WHITE,
+                );
+            } else {
+                painter.circle_filled(*spot, 3.0, color);
+            }
         }
     }
 }
@@ -2668,6 +2859,25 @@ fn gizmo_in_view(
     if view.held.is_some() && at != 0 {
         return;
     }
+    // The picked joint, while the bones are shown and no body is posed: the
+    // place it would stand at without its own fit, in the scene, and its
+    // fit as the gizmo starts from.
+    let picked = (view.joint.clone())
+        .filter(|_| view.show_bones && view.posed.is_empty() && at == 0)
+        .and_then(|joint| {
+            let bones = view.first_bones()?;
+            let others: Vec<JointFit> = (view.shown_fits().into_iter())
+                .filter(|fit| !fit.joint.eq_ignore_ascii_case(&joint))
+                .collect();
+            let node = bones.node_of(&joint)?;
+            let worlds = model_edit::rig::fitted_worlds(&bones.nodes, &bones.worlds, &others);
+            let base = bones.place * Mat4::from_translation(worlds[node].w_axis.truncate());
+            let fit = view
+                .joint_drag
+                .clone()
+                .unwrap_or_else(|| view.fit_of(&joint));
+            Some((base, fit))
+        });
     let modes = tool.modes();
     // The gizmo keeps the handles of the modes it had before
     // (transform-gizmo 0.11): a change of modes makes a new one.
@@ -2676,7 +2886,11 @@ fn gizmo_in_view(
         view.gizmo_modes = Some(modes);
     }
     let to_bevy = Mat4::from_quat(game_to_bevy());
-    let seen = eye.to_matrix().inverse() * to_bevy * view.part_frame(at);
+    let frame = match &picked {
+        Some((base, _)) => view.part_frame(at) * *base,
+        None => view.part_frame(at),
+    };
+    let seen = eye.to_matrix().inverse() * to_bevy * frame;
     let drawn_on = camera
         .logical_viewport_rect()
         .map(|area| {
@@ -2703,11 +2917,18 @@ fn gizmo_in_view(
         Some(drag) => (drag.now, drag.offset),
         None => (view.parts[at].adjust, Vec3::ZERO),
     };
-    let given = GizmoTransform::from_scale_rotation_translation(
-        bevy::math::DVec3::splat(f64::from(adjust.scale)),
-        bevy::math::DQuat::from_array(adjust.turn.to_array().map(f64::from)),
-        offset.as_dvec3(),
-    );
+    let given = match &picked {
+        Some((_, fit)) => GizmoTransform::from_scale_rotation_translation(
+            bevy::math::DVec3::splat(f64::from(fit.scale)),
+            bevy::math::DQuat::from_array(fit.turn.map(f64::from)),
+            Vec3::from_array(fit.offset).as_dvec3(),
+        ),
+        None => GizmoTransform::from_scale_rotation_translation(
+            bevy::math::DVec3::splat(f64::from(adjust.scale)),
+            bevy::math::DQuat::from_array(adjust.turn.to_array().map(f64::from)),
+            offset.as_dvec3(),
+        ),
+    };
     let (cursor, pressed, down) = ctx.input(|input| {
         (
             input.pointer.hover_pos(),
@@ -2738,7 +2959,31 @@ fn gizmo_in_view(
             .collect(),
         ..Default::default()
     });
-    match result.and_then(|(_, moved)| moved.first().copied()) {
+    let moved = result.and_then(|(_, moved)| moved.first().copied());
+    if let Some((_, fit)) = picked {
+        match moved {
+            Some(moved) => {
+                let [x, y, z] = [moved.rotation.v.x, moved.rotation.v.y, moved.rotation.v.z];
+                let turn = Quat::from_xyzw(x as f32, y as f32, z as f32, moved.rotation.s as f32);
+                view.joint_drag = Some(JointFit {
+                    turn: turn.normalize().to_array(),
+                    offset: [
+                        moved.translation.x,
+                        moved.translation.y,
+                        moved.translation.z,
+                    ]
+                    .map(|value| value as f32),
+                    scale: (moved.scale.x as f32).clamp(0.1, 10.0),
+                    ..fit
+                });
+            }
+            None if view.joint_drag.is_some() && !down => view.end_joint_drag(),
+            None => {}
+        }
+        view.gizmo_busy = view.gizmo.is_focused() || view.joint_drag.is_some();
+        return;
+    }
+    match moved {
         Some(moved) => {
             let start = view.drag.map_or(view.parts[at].adjust, |drag| drag.start);
             let scale = (moved.scale.x as f32).clamp(0.001, MOST_SCALE);
@@ -2921,6 +3166,62 @@ fn pick_clicks(
     }
 }
 
+/// While the bones are shown: a click (the left button pressed and let go
+/// within `CLICK_MOST` pixels) within `JOINT_NEAR` pixels of a joint of
+/// the first model's bones picks that joint for the gizmo, and a click
+/// elsewhere lets go of it. Not while a pick on the model is waited for,
+/// nor while a body is posed.
+fn joint_clicks(
+    mut view: ResMut<ModelView>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
+) {
+    let view = &mut *view;
+    if !view.show_bones || view.picking.is_some() || !view.posed.is_empty() {
+        view.joint_pressed = None;
+        return;
+    }
+    let cursor = windows.single().ok().and_then(Window::cursor_position);
+    if buttons.just_pressed(MouseButton::Left) {
+        view.joint_pressed = cursor.filter(|_| !view.pointer_on_panel && !view.gizmo_busy);
+    }
+    if !buttons.just_released(MouseButton::Left) {
+        return;
+    }
+    let (Some(pressed), Some(cursor)) = (view.joint_pressed.take(), cursor) else {
+        return;
+    };
+    let (Ok((camera, eye)), Some(bones)) = (cameras.single(), view.first_bones()) else {
+        return;
+    };
+    if pressed.distance(cursor) > CLICK_MOST {
+        return;
+    }
+    let corner = viewport_corner(camera);
+    let fits = view.shown_fits();
+    let nearest = (bones.joints(&fits).into_iter())
+        .filter_map(|joint| {
+            let spot = camera
+                .world_to_viewport(eye, game_to_bevy() * joint.at)
+                .ok()?
+                + corner;
+            Some((spot.distance(cursor), joint.name))
+        })
+        .filter(|(distance, _)| *distance <= JOINT_NEAR)
+        .min_by(|a, b| a.0.total_cmp(&b.0));
+    match nearest {
+        Some((_, name)) => {
+            view.message = Some(format!(
+                "Joint {name} is picked. Turn, move or scale it with the gizmo (E, W, R)."
+            ));
+            view.joint = Some(name);
+        }
+        None => view.joint = None,
+    }
+    view.joint_drag = None;
+}
+
 /// Where the camera's viewport begins in the window, in logical pixels:
 /// a point of the viewport is that far from a point of the window.
 fn viewport_corner(camera: &Camera) -> Vec2 {
@@ -3024,6 +3325,7 @@ fn command(
         ["hold", rest @ ..] => view.hold_command(rest)?,
         ["bones", rest @ ..] => view.bones_command(rest)?,
         ["rig", rest @ ..] => view.rig_command(rest)?,
+        ["joint", rest @ ..] => return view.joint_command(rest),
         ["pick", rest @ ..] => return view.pick_command(rest),
         ["blender", rest @ ..] => return view.blender_command(rest),
         ["picker"] => view.to_picker = true,
@@ -3324,6 +3626,11 @@ fn window(
             ["hold", rest @ ..] => Some(view.hold_command(rest)),
             ["bones", rest @ ..] => Some(view.bones_command(rest)),
             ["rig", rest @ ..] => Some(view.rig_command(rest)),
+            ["joint", rest @ ..] => Some(view.joint_command(rest).map(|said| {
+                if let Some(said) = said {
+                    view.message = Some(said);
+                }
+            })),
             ["pick", rest @ ..] => Some(view.pick_command(rest).map(|_| ())),
             ["blender", rest @ ..] => Some(view.blender_command(rest).map(|_| ())),
             _ => view.adjust_command(&words),
@@ -3415,7 +3722,7 @@ fn body_key(part: &Part) -> String {
     format!("{}:{}:{nodes}:{meshes}", part.key(), part.name)
 }
 
-/// A joint of a body shown (`bones_of`): its node's name, its place in
+/// A joint of a body shown (`Bones::joints`): its node's name, its place in
 /// game space, and the joint it hangs from, if it hangs from one.
 #[derive(Clone, Debug)]
 struct Joint {
@@ -3425,12 +3732,52 @@ struct Joint {
 }
 
 /// The bones of a body shown: its model's name, whether it is the first
-/// model, and its joints.
+/// model, where the model stands in the scene (`place`), its nodes with
+/// each one's place in the model's space as shown, and its joints: each a
+/// node that is a bone, with the joint it hangs from (an index into
+/// `joints`).
 #[derive(Clone, Debug)]
 struct Bones {
     model: String,
     first: bool,
-    joints: Vec<Joint>,
+    place: Mat4,
+    nodes: Vec<asset_odyssey::model::NodeIr>,
+    worlds: Vec<Mat4>,
+    joints: Vec<(usize, Option<usize>)>,
+}
+
+impl Bones {
+    /// Each joint where it stands with `fits` (`model_edit::rig::
+    /// fitted_worlds`), in game space.
+    fn joints(&self, fits: &[JointFit]) -> Vec<Joint> {
+        let worlds = match fits.is_empty() {
+            true => self.worlds.clone(),
+            false => model_edit::rig::fitted_worlds(&self.nodes, &self.worlds, fits),
+        };
+        (self.joints.iter())
+            .map(|&(node, parent)| Joint {
+                name: self.nodes[node].name.clone(),
+                at: self.place.transform_point3(worlds[node].w_axis.truncate()),
+                parent,
+            })
+            .collect()
+    }
+
+    /// The node of the joint named `name`.
+    fn node_of(&self, name: &str) -> Option<usize> {
+        (self.joints.iter())
+            .map(|&(node, _)| node)
+            .find(|&node| self.nodes[node].name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// `fits` with `fit` in the place of the fit of the same joint, if there
+/// is one. A fit that leaves its joint where it is is taken away.
+fn replace_fit(fits: &mut Vec<JointFit>, fit: JointFit) {
+    fits.retain(|known| !known.joint.eq_ignore_ascii_case(&fit.joint));
+    if !fit.is_none() {
+        fits.push(fit);
+    }
 }
 
 /// The bones of each body in `scene`: each model that hangs from no other
@@ -3476,7 +3823,6 @@ fn bones_of(scene: &LoadedScene) -> Vec<Bones> {
                 .unwrap_or(Mat4::IDENTITY);
             worlds.push(above * local);
         }
-        let place = kjk_game::scene::placement(placed);
         let mut numbers: Vec<Option<usize>> = vec![None; ir.nodes.len()];
         let mut joints = Vec::new();
         for (node, this) in ir.nodes.iter().enumerate() {
@@ -3484,15 +3830,15 @@ fn bones_of(scene: &LoadedScene) -> Vec<Bones> {
                 continue;
             }
             numbers[node] = Some(joints.len());
-            joints.push(Joint {
-                name: this.name.clone(),
-                at: place.transform_point3(worlds[node].w_axis.truncate()),
-                parent: (this.parent).and_then(|parent| numbers.get(parent).copied().flatten()),
-            });
+            let parent = (this.parent).and_then(|parent| numbers.get(parent).copied().flatten());
+            joints.push((node, parent));
         }
         all.push(Bones {
             model: ir.name.clone(),
             first: index == 0,
+            place: kjk_game::scene::placement(placed),
+            nodes: ir.nodes.clone(),
+            worlds,
             joints,
         });
     }
@@ -3725,6 +4071,45 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
             asked.push(format!("rig {game} {}", view.rig_typed.trim()));
         }
     });
+    if view.first_bones().is_some() {
+        let fitted = (view.parts.first())
+            .and_then(|part| part.project.as_ref())
+            .map_or(0, |project| project.fits.len());
+        ui.horizontal(|ui| {
+            match &view.joint {
+                Some(joint) => {
+                    ui.label(format!("Joint {joint}"));
+                    if ui
+                        .button("Reset joint")
+                        .on_hover_text("Put this joint back where the skeleton has it.")
+                        .clicked()
+                    {
+                        asked.push(format!("joint {joint} reset"));
+                    }
+                }
+                None => {
+                    ui.label("No joint is picked.");
+                }
+            }
+            if ui
+                .add_enabled(fitted > 0, egui::Button::new("Reset all"))
+                .on_hover_text("Put every joint back where the skeleton has it.")
+                .clicked()
+            {
+                asked.push("joint reset".to_string());
+            }
+        });
+        ui.label(
+            egui::RichText::new(format!(
+                "{fitted} joints are fitted by hand. With Bones shown, click a joint to pick it, \
+                 then turn, move or scale it with the gizmo (E, W, R) until it stands where the \
+                 model's own joint is. Every joint under it moves with it. The next rig binds the \
+                 model to the fitted joints, and the rigged model keeps the KOTOR joints where \
+                 they are. Ctrl+Z takes a change back."
+            ))
+            .weak(),
+        );
+    }
     let weights = match view.blender() {
         Some(_) => "Blender's automatic weights",
         None => "kjk's own weights (Blender was not found)",
@@ -4486,15 +4871,28 @@ fn facts(view: &ModelView) -> serde_json::Value {
             })),
             "bones": {
                 "shown": view.show_bones,
-                "models": view.bones.iter().map(|bones| serde_json::json!({
-                    "model": bones.model,
-                    "first": bones.first,
-                    "joints": bones.joints.iter().map(|joint| serde_json::json!({
-                        "name": joint.name,
-                        "at": joint.at.to_array(),
-                        "parent": joint.parent.map(|parent| bones.joints[parent].name.clone()),
-                    })).collect::<Vec<_>>(),
-                })).collect::<Vec<_>>(),
+                "models": view.bones.iter().map(|bones| {
+                    let fits = if bones.first { view.shown_fits() } else { Vec::new() };
+                    let joints = bones.joints(&fits);
+                    serde_json::json!({
+                        "model": bones.model,
+                        "first": bones.first,
+                        "joints": joints.iter().map(|joint| serde_json::json!({
+                            "name": joint.name,
+                            "at": joint.at.to_array(),
+                            "parent": joint.parent.map(|parent| joints[parent].name.clone()),
+                        })).collect::<Vec<_>>(),
+                    })
+                }).collect::<Vec<_>>(),
+                "joint": view.joint,
+                "fits": (view.parts.first())
+                    .and_then(|part| part.project.as_ref())
+                    .map_or_else(Vec::new, |project| project.fits.iter().map(|fit| serde_json::json!({
+                        "joint": fit.joint,
+                        "turn": fit.turn,
+                        "offset": fit.offset,
+                        "scale": fit.scale,
+                    })).collect::<Vec<_>>()),
             },
             "shown": { "min": view.shown.min.to_array(), "max": view.shown.max.to_array() },
             "message": view.message,

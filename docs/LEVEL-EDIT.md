@@ -140,6 +140,20 @@ A model from a file can be fitted to the games in the panel's Adjust
 section. The section is there whenever a model from a file is shown. It
 changes how the model is shown, not the file.
 
+- **Gizmo** puts the level editor's handles on the model, at its origin.
+  Off shows no handles. Move drags the model along an axis or across a
+  plane, and the origin stays where it is, so a drag moves the grip along
+  the model. Rotate turns the model about the origin around X, Y or Z, by
+  any angle. Scale scales it evenly about the origin. Q, W, E and R pick
+  Off, Move, Rotate and Scale, as in the level editor. With Snap ticked,
+  a move goes in steps of 1 cm, a turn in steps of 15°, and a scale in
+  steps of 10%. While a character holds the model, the handles stand in
+  his hand. A drag elsewhere in the view still turns the camera. The
+  model's adjustment is set, and its project saved, when the drag ends.
+  The camera stays where it is.
+- **Undo** (Ctrl+Z) takes back the last change of the scale, turn or
+  origin, whether it came from the gizmo, a button or a command. It
+  remembers the last 100 changes while the viewer is open.
 - **Scale** multiplies the model's size, from ×0.001 to ×1000. Match
   scales the model so that its longest side is as long as the other
   model's longest side. It needs a second model shown.
@@ -185,7 +199,8 @@ scale FACTOR`, `edit scale match`, `edit scale length METERS` (the
 longest side), `edit turn x|y|z DEGREES` (any angle), `edit origin
 center`, `edit origin bottom`, `edit origin X Y Z`, `edit origin move x|y|z
 METERS`, `edit pick origin ACROSS DOWN`, `edit pick hook NAME ACROSS
-DOWN` (a pixel of the window, across and down) and `edit reset` do
+DOWN` (a pixel of the window, across and down), `edit undo` and `edit
+reset` do
 the same. `dump` gives each model's adjustment (`adjust`: its scale, its
 turn as a quaternion, and the point of the file's model that is its
 origin). The adjustment is kept when the model is a model project

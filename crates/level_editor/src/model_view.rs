@@ -28,8 +28,14 @@ use bevy::mesh::PrimitiveTopology;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, EguiPlugin, EguiPrimaryContextPass, egui};
 use kjk_game::held_pose::{self, Grip, Holder, Stance};
-use kjk_game::scene::{FlyCamera, FlyControls, SceneContent, game_to_bevy, placement, to_mat4};
+use kjk_game::scene::{
+    FlyCamera, FlyControls, SceneContent, SceneModel, game_to_bevy, placement, to_mat4,
+};
 use kjk_game::viewer::{LoadedScene, Placed};
+use transform_gizmo_egui::math::Transform as GizmoTransform;
+use transform_gizmo_egui::{
+    EnumSet, Gizmo, GizmoConfig, GizmoInteraction, GizmoMode, GizmoOrientation,
+};
 use vfs::Game;
 use vfs::resolver::TextureQuality;
 
@@ -71,6 +77,12 @@ const SUGGESTIONS: usize = 12;
 /// grip is named (`ModelView::guessed_grip`). K1's blaster pistol is about
 /// 0.25 m long and its blaster rifle about 0.7 m.
 const RIFLE_LENGTH: f32 = 0.45;
+/// The gizmo's steps with Snap on: 1 cm, 15° and 10%.
+const SNAP_M: f32 = 0.01;
+const SNAP_DEG: f32 = 15.0;
+const SNAP_SCALE: f32 = 0.1;
+/// How many adjustments `undo` can take back.
+const UNDO_MOST: usize = 100;
 /// The farthest the cursor may move between the left button going down and
 /// coming up, in pixels, for a click rather than a drag (`pick_clicks`).
 const CLICK_MOST: f32 = 4.0;
@@ -652,6 +664,63 @@ pub struct ModelView {
     /// Where the cursor was when the left button went down, to tell a
     /// click from a drag.
     pressed_at: Option<Vec2>,
+    /// The gizmo on the model from a file: the tool it shows (none while it
+    /// is off), the modes it was made for, whether it snaps, and the drag
+    /// going on.
+    gizmo: Gizmo,
+    gizmo_tool: Option<GizmoTool>,
+    gizmo_modes: Option<EnumSet<GizmoMode>>,
+    snapping: bool,
+    drag: Option<Drag>,
+    /// The gizmo has the pointer: the camera does not turn, and no pick is
+    /// made.
+    gizmo_busy: bool,
+    /// The adjustment before each change, the latest last (`undo`).
+    undo: Vec<Adjust>,
+}
+
+/// The gizmo's tools, as the level editor's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GizmoTool {
+    Move,
+    Rotate,
+    Scale,
+}
+
+impl GizmoTool {
+    /// The word for it in the `gizmo` command and in `dump`.
+    fn word(tool: Option<GizmoTool>) -> &'static str {
+        match tool {
+            None => "off",
+            Some(GizmoTool::Move) => "move",
+            Some(GizmoTool::Rotate) => "rotate",
+            Some(GizmoTool::Scale) => "scale",
+        }
+    }
+
+    /// The gizmo's handles: arrows and planes to move, a ring about each
+    /// axis to turn, and one handle to scale evenly.
+    fn modes(self) -> EnumSet<GizmoMode> {
+        use transform_gizmo_egui::config::GizmoModeKind;
+        match self {
+            GizmoTool::Move => GizmoMode::all_from_kind(GizmoModeKind::Translate),
+            GizmoTool::Rotate => GizmoMode::RotateX | GizmoMode::RotateY | GizmoMode::RotateZ,
+            GizmoTool::Scale => EnumSet::only(GizmoMode::ScaleUniform),
+        }
+    }
+}
+
+/// A drag of the gizmo: the adjustment when it began, and the model as the
+/// drag has it now: moved by `offset` (in the space it is shown in at its
+/// own origin), then turned and scaled as `now` says about the origin it had
+/// when the drag began. Only the model's place in the scene follows the
+/// drag (`drag_model`). The adjustment is set when the drag ends
+/// (`ModelView::end_drag`).
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    start: Adjust,
+    offset: Vec3,
+    now: Adjust,
 }
 
 /// What a point picked on the model sets.
@@ -718,6 +787,13 @@ pub fn open(
         camera: None,
         scale_factor: 1.0,
         pressed_at: None,
+        gizmo: Gizmo::default(),
+        gizmo_tool: None,
+        gizmo_modes: None,
+        snapping: false,
+        drag: None,
+        gizmo_busy: false,
+        undo: Vec::new(),
     };
     if let Some(at) = view.adjustable() {
         view.scale_typed = view.parts[at].adjust.scale;
@@ -1016,14 +1092,34 @@ impl ModelView {
             .find(|(index, _)| *index != at)
             .map(|(_, part)| part);
         let adjust = change(&self.parts[at], other)?;
-        let part = &mut self.parts[at];
-        let was = part.adjust;
-        part.set_adjust(adjust);
+        let was = self.parts[at].adjust;
         // A small move of the origin keeps the camera where it is, so the
         // nudges can be watched from one place.
         let nudged = adjust.scale == was.scale
             && adjust.turn == was.turn
             && (adjust.origin - was.origin).length() * adjust.scale <= KEEP_CAMERA_BELOW;
+        self.set_adjustment(at, adjust, (nudged, true))
+    }
+
+    /// The model at `at` shown with `adjust`, which its project keeps. With
+    /// `keep_camera` the camera keeps its angles and distance
+    /// (`recompose_in_place`). With `remember` the adjustment it had is kept
+    /// for `undo`.
+    fn set_adjustment(
+        &mut self,
+        at: usize,
+        adjust: Adjust,
+        (keep_camera, remember): (bool, bool),
+    ) -> Result<(), String> {
+        let was = self.parts[at].adjust;
+        if remember && was != adjust {
+            self.undo.push(was);
+            if self.undo.len() > UNDO_MOST {
+                self.undo.remove(0);
+            }
+        }
+        let part = &mut self.parts[at];
+        part.set_adjust(adjust);
         let saved = match &mut part.project {
             Some(project) => {
                 project.adjust = adjust.to_saved();
@@ -1032,12 +1128,47 @@ impl ModelView {
             None => Ok(()),
         };
         self.scale_typed = adjust.scale;
-        if nudged {
+        if keep_camera {
             self.recompose_in_place();
         } else {
             self.recompose();
         }
         saved.map_err(|why| format!("Failed to save project: {why}"))
+    }
+
+    /// The model from a file shown with the adjustment it had before the
+    /// last change of its scale, turn or origin. The camera stays where it
+    /// is.
+    fn undo(&mut self) -> Result<(), String> {
+        let at = (self.adjustable()).ok_or("only a model from a file can be adjusted")?;
+        let was = self.undo.pop().ok_or("Nothing to undo.")?;
+        self.drag = None;
+        self.set_adjustment(at, was, (true, false))
+    }
+
+    /// The space the model from a file is shown in at its own origin, in the
+    /// scene's space: the hand that holds it, or where it stands beside the
+    /// other model.
+    fn part_frame(&self, at: usize) -> Mat4 {
+        match &self.held {
+            Some((_, hand)) => *hand,
+            None => Mat4::from_translation(self.shift(at)),
+        }
+    }
+
+    /// The gizmo's drag ended: the model's adjustment set to what the drag
+    /// left, its origin moved so that the model stays where the drag put it.
+    /// The camera stays where it is.
+    fn end_drag(&mut self) {
+        let (Some(drag), Some(at)) = (self.drag.take(), self.adjustable()) else {
+            return;
+        };
+        let turned = Mat3::from_quat(drag.now.turn) * drag.now.scale;
+        let origin = drag.start.origin - turned.inverse() * drag.offset;
+        let adjust = Adjust { origin, ..drag.now };
+        if let Err(why) = self.set_adjustment(at, adjust, (true, true)) {
+            self.message = Some(why);
+        }
     }
 
     /// The model from a file kept as a new model project named `name`,
@@ -1236,6 +1367,34 @@ impl ModelView {
                     self.adjust(|part, _| Ok(part.adjust.with_origin_at(point)))
                 }),
             ["reset"] => self.adjust(|_, _| Ok(Adjust::default())),
+            ["undo"] => self.undo(),
+            ["gizmo", "snap", on] => match *on {
+                "on" => {
+                    self.snapping = true;
+                    Ok(())
+                }
+                "off" => {
+                    self.snapping = false;
+                    Ok(())
+                }
+                other => Err(format!("gizmo snap {other}: give on or off")),
+            },
+            ["gizmo", tool] => {
+                let tool = match *tool {
+                    "off" => None,
+                    "move" => Some(GizmoTool::Move),
+                    "rotate" => Some(GizmoTool::Rotate),
+                    "scale" => Some(GizmoTool::Scale),
+                    other => {
+                        return Some(Err(format!(
+                            "gizmo {other}: give off, move, rotate or scale"
+                        )));
+                    }
+                };
+                self.gizmo_tool = tool;
+                self.drag = None;
+                Ok(())
+            }
             ["hook", name, "muzzle"] => self.set_hook(name, None),
             ["hook", name, x, y, z] => (|| Ok(Vec3::new(number(x)?, number(y)?, number(z)?)))()
                 .and_then(|point: Vec3| self.set_hook(name, Some(point))),
@@ -1499,6 +1658,8 @@ pub fn install(app: &mut App, mut view: ModelView, headless: bool) {
                 grid,
                 hook_markers,
                 pick_clicks,
+                gizmo_keys,
+                drag_model,
                 orbit,
                 place_camera,
             )
@@ -1695,7 +1856,7 @@ fn orbit(
     if !view.keys_on_panel && keys.just_pressed(KeyCode::KeyF) {
         view.orbit = view.framing();
     }
-    if view.pointer_on_panel {
+    if view.pointer_on_panel || view.gizmo_busy {
         return;
     }
     let orbit = &mut view.orbit;
@@ -1717,6 +1878,176 @@ fn orbit(
     };
     if steps != 0.0 {
         orbit.distance = (orbit.distance * ZOOM_PER_STEP.powf(steps)).clamp(NEAREST, FURTHEST);
+    }
+}
+
+/// The gizmo on the model from a file, in the part of the window the panel
+/// leaves free (`free`). It stands at the model's origin, its axes along
+/// the axes the model is shown in: the scene's, or those of the hand that
+/// holds it. A drag moves, turns or scales the model about that origin, as
+/// `Drag` says. The gizmo is fed the pointer itself rather than through an
+/// egui widget, so a drag elsewhere in the view still turns the camera.
+fn gizmo_in_view(
+    ctx: &egui::Context,
+    view: &mut ModelView,
+    cameras: &Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
+    free: egui::Rect,
+) {
+    view.gizmo_busy = false;
+    let (Some(tool), Some(at), Ok((camera, eye))) =
+        (view.gizmo_tool, view.adjustable(), cameras.single())
+    else {
+        view.drag = None;
+        return;
+    };
+    if view.held.is_some() && at != 0 {
+        return;
+    }
+    let modes = tool.modes();
+    // The gizmo keeps the handles of the modes it had before
+    // (transform-gizmo 0.11): a change of modes makes a new one.
+    if view.gizmo_modes != Some(modes) {
+        view.gizmo = Gizmo::default();
+        view.gizmo_modes = Some(modes);
+    }
+    let to_bevy = Mat4::from_quat(game_to_bevy());
+    let seen = eye.to_matrix().inverse() * to_bevy * view.part_frame(at);
+    let drawn_on = camera
+        .logical_viewport_rect()
+        .map(|area| {
+            egui::Rect::from_min_max(
+                egui::pos2(area.min.x, area.min.y),
+                egui::pos2(area.max.x, area.max.y),
+            )
+        })
+        .unwrap_or(free);
+    view.gizmo.update_config(GizmoConfig {
+        view_matrix: crate::ui::rows(seen),
+        projection_matrix: crate::ui::rows(camera.clip_from_view()),
+        viewport: drawn_on,
+        modes,
+        orientation: GizmoOrientation::Global,
+        snapping: view.snapping,
+        snap_distance: SNAP_M,
+        snap_angle: SNAP_DEG.to_radians(),
+        snap_scale: SNAP_SCALE,
+        pixels_per_point: ctx.pixels_per_point(),
+        ..GizmoConfig::default()
+    });
+    let (adjust, offset) = match &view.drag {
+        Some(drag) => (drag.now, drag.offset),
+        None => (view.parts[at].adjust, Vec3::ZERO),
+    };
+    let given = GizmoTransform::from_scale_rotation_translation(
+        bevy::math::DVec3::splat(f64::from(adjust.scale)),
+        bevy::math::DQuat::from_array(adjust.turn.to_array().map(f64::from)),
+        offset.as_dvec3(),
+    );
+    let (cursor, pressed, down) = ctx.input(|input| {
+        (
+            input.pointer.hover_pos(),
+            input.pointer.primary_pressed(),
+            input.pointer.primary_down(),
+        )
+    });
+    // With no pointer in the window, a point outside it: nothing is hovered.
+    let cursor = cursor.unwrap_or(egui::pos2(-1.0, -1.0));
+    let result = view.gizmo.update(
+        GizmoInteraction {
+            cursor_pos: (cursor.x, cursor.y),
+            hovered: !view.pointer_on_panel && free.contains(cursor),
+            drag_started: pressed,
+            dragging: down,
+        },
+        &[given],
+    );
+    let drawn = view.gizmo.draw();
+    egui::Painter::new(ctx.clone(), egui::LayerId::background(), free).add(egui::Mesh {
+        indices: drawn.indices,
+        vertices: (drawn.vertices.into_iter().zip(drawn.colors))
+            .map(|(at, [r, g, b, a])| egui::epaint::Vertex {
+                pos: at.into(),
+                uv: egui::Pos2::default(),
+                color: egui::Rgba::from_rgba_premultiplied(r, g, b, a).into(),
+            })
+            .collect(),
+        ..Default::default()
+    });
+    match result.and_then(|(_, moved)| moved.first().copied()) {
+        Some(moved) => {
+            let start = view.drag.map_or(view.parts[at].adjust, |drag| drag.start);
+            let scale = (moved.scale.x as f32).clamp(0.001, MOST_SCALE);
+            let [x, y, z] = [moved.rotation.v.x, moved.rotation.v.y, moved.rotation.v.z];
+            let turn = Quat::from_xyzw(x as f32, y as f32, z as f32, moved.rotation.s as f32);
+            let offset = Vec3::new(
+                moved.translation.x as f32,
+                moved.translation.y as f32,
+                moved.translation.z as f32,
+            );
+            view.drag = Some(Drag {
+                start,
+                offset,
+                now: Adjust {
+                    origin: start.origin,
+                    turn: turn.normalize(),
+                    scale,
+                },
+            });
+        }
+        None if view.drag.is_some() && !down => view.end_drag(),
+        None => {}
+    }
+    view.gizmo_busy = view.gizmo.is_focused() || view.drag.is_some();
+}
+
+/// While the gizmo is dragged: the model from a file placed where the drag
+/// has it, without building the scene again. The scene is built again once
+/// the drag ends (`ModelView::end_drag`).
+fn drag_model(view: Res<ModelView>, mut roots: Query<(&Name, &mut Transform), With<SceneModel>>) {
+    let (Some(drag), Some(at)) = (&view.drag, view.adjustable()) else {
+        return;
+    };
+    let part = &view.parts[at];
+    // A model the hand holds hangs under the hand's node: its place is in
+    // the hand's space already.
+    let outer = match &view.held {
+        Some(_) => Mat4::IDENTITY,
+        None => Mat4::from_translation(view.shift(at)),
+    };
+    let placed =
+        Transform::from_matrix(outer * Mat4::from_translation(drag.offset) * drag.now.matrix());
+    for (name, mut transform) in &mut roots {
+        if (part.scene.models.iter()).any(|model| model.ir.name == name.as_str()) {
+            *transform = placed;
+        }
+    }
+}
+
+/// The gizmo's keys, as the level editor's: Q turns it off, W moves, E
+/// turns and R scales. Ctrl+Z takes back the last adjustment.
+fn gizmo_keys(mut view: ResMut<ModelView>, keys: Res<ButtonInput<KeyCode>>) {
+    if view.keys_on_panel || view.adjustable().is_none() {
+        return;
+    }
+    let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    if ctrl {
+        if keys.just_pressed(KeyCode::KeyZ)
+            && let Err(why) = view.undo()
+        {
+            view.message = Some(why);
+        }
+        return;
+    }
+    for (key, tool) in [
+        (KeyCode::KeyQ, None),
+        (KeyCode::KeyW, Some(GizmoTool::Move)),
+        (KeyCode::KeyE, Some(GizmoTool::Rotate)),
+        (KeyCode::KeyR, Some(GizmoTool::Scale)),
+    ] {
+        if keys.just_pressed(key) {
+            view.gizmo_tool = tool;
+            view.drag = None;
+        }
     }
 }
 
@@ -1750,7 +2081,7 @@ fn pick_clicks(
     }
     let cursor = window.and_then(Window::cursor_position);
     if buttons.just_pressed(MouseButton::Left) {
-        view.pressed_at = cursor.filter(|_| !view.pointer_on_panel);
+        view.pressed_at = cursor.filter(|_| !view.pointer_on_panel && !view.gizmo_busy);
     }
     if buttons.just_released(MouseButton::Left)
         && let (Some(pressed), Some(cursor)) = (view.pressed_at.take(), cursor)
@@ -2085,9 +2416,11 @@ fn window(
                 );
             });
         });
-    hook_labels(&ctx, view, &cameras, root.available_rect_before_wrap());
+    let free = root.available_rect_before_wrap();
+    hook_labels(&ctx, view, &cameras, free);
     view.pointer_on_panel = ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui();
     view.keys_on_panel = ctx.egui_wants_keyboard_input();
+    gizmo_in_view(&ctx, view, &cameras, free);
     if let Some((key, name)) = picked {
         view.compare_name = name.clone();
         // A model that does not read is said in the panel (`compare`).
@@ -2244,6 +2577,55 @@ fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>
 /// `asked`.
 fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
     ui.strong("Adjust");
+    ui.horizontal(|ui| {
+        ui.label("Gizmo");
+        for (tool, label, tip) in [
+            (None, "Off", "No gizmo on the model. (Q)"),
+            (
+                Some(GizmoTool::Move),
+                "Move",
+                "Drag the model to move it against its origin. (W)",
+            ),
+            (
+                Some(GizmoTool::Rotate),
+                "Rotate",
+                "Turn the model about its origin. (E)",
+            ),
+            (
+                Some(GizmoTool::Scale),
+                "Scale",
+                "Scale the model about its origin. (R)",
+            ),
+        ] {
+            if ui
+                .selectable_label(view.gizmo_tool == tool, label)
+                .on_hover_text(tip)
+                .clicked()
+            {
+                asked.push(format!("gizmo {}", GizmoTool::word(tool)));
+            }
+        }
+        let mut snapping = view.snapping;
+        if ui
+            .checkbox(&mut snapping, "Snap")
+            .on_hover_text(
+                "Move in steps of 1 cm, turn in steps of 15°, and scale in steps of 10%.",
+            )
+            .changed()
+        {
+            asked.push(format!(
+                "gizmo snap {}",
+                if snapping { "on" } else { "off" }
+            ));
+        }
+        if ui
+            .add_enabled(!view.undo.is_empty(), egui::Button::new("Undo"))
+            .on_hover_text("Take back the last change of the scale, turn or origin. (Ctrl+Z)")
+            .clicked()
+        {
+            asked.push("undo".to_string());
+        }
+    });
     if let Some(picked) = &view.picking {
         let what = match picked {
             Picked::Origin => "the origin".to_string(),
@@ -2847,6 +3229,8 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "models": view.parts.iter().enumerate().map(|(at, p)| part(at, p)).collect::<Vec<_>>(),
             "layout": view.layout.key(),
             "picking": view.picking.as_ref().map(Picked::words),
+            "gizmo": { "tool": GizmoTool::word(view.gizmo_tool), "snap": view.snapping },
+            "undo": view.undo.len(),
             "grips": view.compared_origins().iter()
                 .map(|(name, at)| serde_json::json!({"name": name, "at": at.to_array()}))
                 .collect::<Vec<_>>(),

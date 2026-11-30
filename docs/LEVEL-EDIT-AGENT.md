@@ -419,7 +419,12 @@ longest side that long), `turn x|y|z DEGREES` (around the origin, any
 angle), `origin center`, `origin bottom` (the middle of its box's
 bottom), `origin X Y Z` (the point now shown there becomes the origin),
 `origin move x|y|z METERS` (the origin moves that far along that axis,
-and the model the other way) and `reset`. `pick origin ACROSS DOWN` sets the origin at the model's
+and the model the other way), `undo` (takes back the last change of the
+scale, turn or origin) and `reset`. The gizmo is for the person's mouse.
+`gizmo off|move|rotate|scale` and `gizmo snap on|off` set what it shows,
+and `gizmo` in `live.json` gives its `tool` and `snap`. `undo` there
+counts the changes that can be taken back. To move, turn or scale the
+model, use the commands above. `pick origin ACROSS DOWN` sets the origin at the model's
 point under that pixel of `view.png` (across from the left, down from the
 top), and `pick hook NAME ACROSS DOWN` sets a hook there. The point is
 the middle of the part under the pixel, as seen from the camera. Take a

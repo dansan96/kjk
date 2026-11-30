@@ -616,7 +616,7 @@ fn framing(point: Vec3, eye: Vec3) -> CameraPose {
 }
 
 /// A Bevy matrix as the gizmo takes one: rows, in `f64`.
-fn rows(matrix: Mat4) -> mint::RowMatrix4<f64> {
+pub(crate) fn rows(matrix: Mat4) -> mint::RowMatrix4<f64> {
     let c = matrix.to_cols_array_2d();
     let row = |r: usize| mint::Vector4 {
         x: f64::from(c[0][r]),

@@ -781,6 +781,13 @@ pub struct ModelView {
     /// The folder the FBX section writes into, as typed. Empty for the
     /// default (`ModelView::fbx_folder`).
     fbx_typed: String,
+    /// Blender's program as typed. Empty for the one found
+    /// (`find_blender`).
+    blender_typed: String,
+    /// The FBX file Blender was opened with, watched for Blender's saves.
+    watch: Option<Watch>,
+    /// The command line the viewer last started Blender with.
+    blender_started: Vec<String>,
     /// The part of the window the panel leaves free, in physical pixels:
     /// the camera's view is centered on it (`fit_viewport`). None until the
     /// panel is first drawn, and in a run without a window.
@@ -819,6 +826,20 @@ impl GizmoTool {
             GizmoTool::Scale => EnumSet::only(GizmoMode::ScaleUniform),
         }
     }
+}
+
+/// An FBX file opened in Blender, watched for Blender's saves over it
+/// (`watch_blender`): its size and the time it last changed as last seen,
+/// as seen the check before (a save is taken once two checks agree, so a
+/// file still being written is not read), and whether Blender has saved it
+/// since it was opened or last imported.
+#[derive(Debug, Clone)]
+struct Watch {
+    file: std::path::PathBuf,
+    seen: Option<(std::time::SystemTime, u64)>,
+    before: Option<(std::time::SystemTime, u64)>,
+    changed: bool,
+    checked: f64,
 }
 
 /// A drag of the gizmo: the adjustment when it began, and the model as the
@@ -907,6 +928,9 @@ pub fn open(
         undo: Vec::new(),
         also_typed: String::new(),
         fbx_typed: String::new(),
+        blender_typed: String::new(),
+        watch: None,
+        blender_started: Vec::new(),
         free: None,
         exporting: None,
     };
@@ -1395,11 +1419,36 @@ impl ModelView {
     /// with its node tree. A model from a file is written from its model
     /// project, as the viewer shows it.
     fn export_fbx(&mut self, folder: Option<String>) -> Result<(), String> {
+        let (folder, files, _) = self.fbx_job(folder)?;
+        self.in_background(move || {
+            let files = files()?;
+            let written = model_edit::export::write(&folder, &files)?;
+            let main = files.first().map_or("", |(name, _)| name.as_str());
+            Ok(format!(
+                "Wrote {main} and {} more files into {}.",
+                written.len().saturating_sub(1),
+                folder.display()
+            ))
+        })
+    }
+
+    /// What an FBX export of the first model writes: the folder (`folder`,
+    /// or `fbx_folder`), the job that makes the files, and the FBX file's
+    /// path.
+    fn fbx_job(
+        &self,
+        folder: Option<String>,
+    ) -> Result<(std::path::PathBuf, Box<FilesJob>, std::path::PathBuf), String> {
         let folder = match folder.filter(|folder| !folder.trim().is_empty()) {
             Some(folder) => std::path::PathBuf::from(folder),
             None => self.fbx_folder()?,
         };
         let part = self.parts.first().ok_or("no model is shown")?;
+        let file = match (&part.project, part.scene.models.first()) {
+            (Some(project), _) => model_edit::fbx::project_file(&project.name),
+            (None, Some(placed)) => model_edit::fbx::model_file(&placed.ir.name),
+            (None, None) => return Err("the model has nothing to write".into()),
+        };
         let files: Box<FilesJob> = match (&part.from, &part.project) {
             (From::File { .. }, Some(project)) => {
                 let project = project.clone();
@@ -1425,16 +1474,168 @@ impl ModelView {
                 Box::new(move || model_edit::fbx::game_files(&model, &textures))
             }
         };
+        let path = folder.join(file);
+        Ok((folder, files, path))
+    }
+
+    /// Blender's program: the one typed in the FBX section, else
+    /// `find_blender`'s.
+    fn blender(&self) -> Option<std::path::PathBuf> {
+        let typed = self.blender_typed.trim();
+        if typed.is_empty() {
+            find_blender()
+        } else {
+            Some(std::path::PathBuf::from(typed))
+        }
+    }
+
+    /// The first model written as FBX, as `export_fbx` writes it, then
+    /// Blender started with that file imported into an empty scene. The
+    /// viewer then watches the file for Blender's saves over it
+    /// (`watch_blender`).
+    fn open_in_blender(&mut self, folder: Option<String>) -> Result<(), String> {
+        let blender = self.blender().ok_or(
+            "Blender was not found. Type the path of its program in the FBX section, or send \
+             `blender path PATH`.",
+        )?;
+        let (folder, files, path) = self.fbx_job(folder)?;
+        let shown = path.display().to_string();
+        if shown.contains(['\'', '\n']) {
+            return Err(format!(
+                "{shown}: Blender cannot be given a path with a quote in it"
+            ));
+        }
+        // Blender's newer FBX importer where it has one, else its older one.
+        let script = format!(
+            "import bpy\n\
+             for thing in list(bpy.data.objects):\n    bpy.data.objects.remove(thing)\n\
+             try:\n    bpy.ops.wm.fbx_import(filepath=r'{shown}')\n\
+             except Exception:\n    bpy.ops.import_scene.fbx(filepath=r'{shown}')\n"
+        );
+        let started = vec![
+            blender.display().to_string(),
+            "--python-expr".to_string(),
+            script.clone(),
+        ];
+        self.blender_started = started;
+        self.watch = Some(Watch {
+            file: path.clone(),
+            seen: None,
+            before: None,
+            changed: false,
+            checked: 0.0,
+        });
         self.in_background(move || {
             let files = files()?;
-            let written = model_edit::export::write(&folder, &files)?;
-            let main = files.first().map_or("", |(name, _)| name.as_str());
+            model_edit::export::write(&folder, &files)?;
+            std::process::Command::new(&blender)
+                .arg("--python-expr")
+                .arg(&script)
+                .spawn()
+                .map_err(|error| format!("Failed to start {}: {error}", blender.display()))?;
             Ok(format!(
-                "Wrote {main} and {} more files into {}.",
-                written.len().saturating_sub(1),
-                folder.display()
+                "Opened {} in Blender. Export it from Blender over the same file, with Custom \
+                 Properties ticked, and the viewer offers to import the changes.",
+                path.display()
             ))
         })
+    }
+
+    /// Blender's save of the watched file taken in. A model project takes
+    /// the file as its new source (`ModelProject::take_new_source`): the old
+    /// source is kept in `source/history/`, the adjustment starts again
+    /// from none, and the hooks are the ones the file marks. A file without
+    /// marked hooks keeps the project's hooks where they were. A game's
+    /// model is replaced in the viewer by the file, to be kept as a new
+    /// project. What to say when it is done.
+    fn import_blender(&mut self) -> Result<String, String> {
+        let watch = self
+            .watch
+            .as_mut()
+            .ok_or("No file is being watched for Blender's saves.")?;
+        watch.changed = false;
+        let file = watch.file.clone();
+        let imported = model_edit::import(&file)?;
+        let part = self.parts.first().ok_or("no model is shown")?;
+        let Some(project) = part.project.clone() else {
+            self.parts[0] = Part::import(&file.display().to_string())?;
+            self.parts.truncate(1);
+            self.recompose();
+            return Ok(format!(
+                "Opened Blender's {}. Create a model project to keep it.",
+                file.display()
+            ));
+        };
+        let before = (part.facts.size(), part.facts.triangles);
+        let (hooks, kept_hooks) = if imported.hooks.is_empty() {
+            let moved = (project.hooks.iter())
+                .map(|(name, point)| (name.clone(), project.adjust.apply(*point)))
+                .collect();
+            (moved, !project.hooks.is_empty())
+        } else {
+            (imported.hooks.clone(), false)
+        };
+        let mut project = project;
+        let history = project.take_new_source(&file, &imported.texture_files, hooks)?;
+        self.parts[0] = Part::from_project(&project.name)?;
+        self.undo.clear();
+        self.recompose_in_place();
+        let after = (self.parts[0].facts.size(), self.parts[0].facts.triangles);
+        let size = |size: Vec3| format!("{:.3} × {:.3} × {:.3} m", size.x, size.y, size.z);
+        let mut said = format!(
+            "Took Blender's file as the project's source. Size {} before, {} now. Triangles {} \
+             before, {} now. The old source is in {history}.",
+            size(before.0),
+            size(after.0),
+            before.1,
+            after.1
+        );
+        if kept_hooks {
+            said.push_str(
+                " The file marks no hooks (Custom Properties was not ticked in Blender's \
+                 export?), so the hooks stay where they were.",
+            );
+        }
+        Ok(said)
+    }
+
+    /// The `blender` command: `blender open [FOLDER]` (`open_in_blender`),
+    /// `blender import` (`import_blender`), `blender ignore` (Blender's save
+    /// left as it is), and `blender path PATH` (Blender's program, kept for
+    /// the next time).
+    fn blender_command(&mut self, words: &[&str]) -> Result<Option<String>, String> {
+        match words {
+            ["open", rest @ ..] => {
+                let folder = (!rest.is_empty()).then(|| rest.join(" "));
+                self.open_in_blender(folder)
+                    .map(|()| Some("Opening in Blender.".to_string()))
+            }
+            ["import"] => {
+                let said = self.import_blender()?;
+                self.message = Some(said.clone());
+                Ok(Some(said))
+            }
+            ["ignore"] => {
+                if let Some(watch) = &mut self.watch {
+                    watch.changed = false;
+                }
+                Ok(None)
+            }
+            ["path", rest @ ..] if !rest.is_empty() => {
+                let path = rest.join(" ");
+                if !std::path::Path::new(&path).is_file() {
+                    return Err(format!("{path}: no such program"));
+                }
+                self.blender_typed = path.clone();
+                if let Some(kjk) = store::kjk_folder(|var| std::env::var(var).ok()) {
+                    std::fs::create_dir_all(&kjk)
+                        .and_then(|()| std::fs::write(kjk.join(BLENDER_PATH_FILE), &path))
+                        .map_err(|error| format!("Failed to keep Blender's path: {error}"))?;
+                }
+                Ok(None)
+            }
+            _ => Err("blender: give open, import, ignore or path PATH".into()),
+        }
     }
 
     /// The model names of the games that are variants of the Export
@@ -1920,7 +2121,7 @@ pub fn install(app: &mut App, mut view: ModelView, headless: bool) {
                 .chain(),
         )
         .add_systems(EguiPrimaryContextPass, window)
-        .add_systems(Update, (publish, link, back_to_picker, export_done))
+        .add_systems(Update, (publish, link, back_to_picker, export_done, watch_blender))
         .add_systems(Last, take_shot);
 }
 
@@ -2278,6 +2479,89 @@ fn drag_model(view: Res<ModelView>, mut roots: Query<(&Name, &mut Transform), Wi
     }
 }
 
+/// The file Blender was opened with, checked once a second. Once the
+/// export that wrote it has ended, its size and time are taken as they
+/// are. A later change, seen the same at two checks in a row, is Blender's
+/// save: the panel then offers to import it.
+fn watch_blender(mut view: ResMut<ModelView>, time: Res<Time>) {
+    let now = time.elapsed_secs_f64();
+    let exporting = view.exporting.is_some();
+    let Some(watch) = &mut view.watch else {
+        return;
+    };
+    if exporting || now - watch.checked < 1.0 {
+        return;
+    }
+    watch.checked = now;
+    let Some(state) = std::fs::metadata(&watch.file)
+        .ok()
+        .and_then(|meta| Some((meta.modified().ok()?, meta.len())))
+    else {
+        return;
+    };
+    match watch.seen {
+        None => watch.seen = Some(state),
+        Some(seen) if seen == state => watch.before = None,
+        Some(_) if watch.before == Some(state) => {
+            watch.seen = Some(state);
+            watch.before = None;
+            watch.changed = true;
+        }
+        Some(_) => watch.before = Some(state),
+    }
+}
+
+/// The file in kjk's folder that keeps the path of Blender's program, once
+/// it is set (`blender path PATH`).
+const BLENDER_PATH_FILE: &str = "blender-path.txt";
+
+/// Blender's program: the one `KJK_BLENDER` names, else the one kept in
+/// kjk's folder (`BLENDER_PATH_FILE`), else the newest Blender in the usual
+/// place of the system: `Program Files\Blender Foundation\` on Windows,
+/// `/Applications/Blender.app` on a Mac, and `blender` on the `PATH`
+/// elsewhere.
+fn find_blender() -> Option<std::path::PathBuf> {
+    let program = |path: std::path::PathBuf| path.is_file().then_some(path);
+    if let Some(named) = std::env::var_os("KJK_BLENDER").map(std::path::PathBuf::from) {
+        return program(named);
+    }
+    let kept = store::kjk_folder(|var| std::env::var(var).ok())
+        .and_then(|kjk| std::fs::read_to_string(kjk.join(BLENDER_PATH_FILE)).ok())
+        .map(|text| std::path::PathBuf::from(text.trim()));
+    if let Some(found) = kept.and_then(program) {
+        return Some(found);
+    }
+    if cfg!(windows) {
+        let root = std::env::var_os("ProgramFiles")
+            .map_or_else(
+                || std::path::PathBuf::from("C:\\Program Files"),
+                std::path::PathBuf::from,
+            )
+            .join("Blender Foundation");
+        // The newest version first: "Blender 5.3" before "Blender 4.5".
+        let mut versions: Vec<(Vec<u32>, std::path::PathBuf)> = std::fs::read_dir(&root)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let numbers = (name.split(|c: char| !c.is_ascii_digit()))
+                    .filter_map(|part| part.parse().ok())
+                    .collect();
+                program(entry.path().join("blender.exe")).map(|path| (numbers, path))
+            })
+            .collect();
+        versions.sort();
+        return versions.pop().map(|(_, path)| path);
+    }
+    if cfg!(target_os = "macos") {
+        return program(std::path::PathBuf::from(
+            "/Applications/Blender.app/Contents/MacOS/Blender",
+        ));
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .find_map(|folder| program(folder.join("blender")))
+}
+
 /// An export on its own thread ended: what it says becomes the panel's
 /// message.
 fn export_done(mut view: ResMut<ModelView>) {
@@ -2467,6 +2751,7 @@ fn command(
         }
         ["hold", rest @ ..] => view.hold_command(rest)?,
         ["pick", rest @ ..] => return view.pick_command(rest),
+        ["blender", rest @ ..] => return view.blender_command(rest),
         ["picker"] => view.to_picker = true,
         ["close"] => {
             exit.write(AppExit::Success);
@@ -2755,6 +3040,7 @@ fn window(
         let done = match words.as_slice() {
             ["hold", rest @ ..] => Some(view.hold_command(rest)),
             ["pick", rest @ ..] => Some(view.pick_command(rest).map(|_| ())),
+            ["blender", rest @ ..] => Some(view.blender_command(rest).map(|_| ())),
             _ => view.adjust_command(&words),
         };
         if let Some(Err(why)) = done {
@@ -2849,11 +3135,73 @@ fn fbx_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
             view.fbx_typed = folder.display().to_string();
         }
     });
+    let found = view.blender();
+    ui.horizontal(|ui| {
+        ui.label("Blender");
+        ui.add(
+            egui::TextEdit::singleline(&mut view.blender_typed)
+                .hint_text(found.as_ref().map_or_else(
+                    || "Not found: type its program's path".to_string(),
+                    |path| path.display().to_string(),
+                ))
+                .desired_width(170.0),
+        );
+        if ui.button("Browse").clicked()
+            && let Some(program) = rfd::FileDialog::new()
+                .set_title("Blender's program")
+                .pick_file()
+        {
+            asked.push(format!("blender path {}", program.display()));
+        }
+    });
+    if let Some(watch) = &view.watch {
+        let name = watch
+            .file
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        if watch.changed {
+            ui.colored_label(ui.visuals().warn_fg_color, format!("Blender saved {name}."));
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Import changes")
+                    .on_hover_text(
+                        "Take Blender's file in. A model project keeps its old source in \
+                         source/history.",
+                    )
+                    .clicked()
+                {
+                    asked.push("blender import".to_string());
+                }
+                if ui.button("Ignore").clicked() {
+                    asked.push("blender ignore".to_string());
+                }
+            });
+        } else {
+            ui.label(egui::RichText::new(format!("Watching {name} for Blender's saves.")).weak());
+        }
+    }
     let label = if view.exporting.is_some() {
         "Exporting…"
     } else {
         "Export FBX"
     };
+    if ui
+        .add_enabled(
+            view.exporting.is_none() && found.is_some(),
+            egui::Button::new("Open in Blender"),
+        )
+        .on_hover_text(
+            "Write the model as FBX, then open it in Blender. In Blender, export over the same \
+             file with Custom Properties ticked, and the viewer offers to take the changes in.",
+        )
+        .clicked()
+    {
+        asked.push(
+            format!("blender open {}", view.fbx_typed.trim())
+                .trim_end()
+                .to_string(),
+        );
+    }
     if ui
         .add_enabled(view.exporting.is_none(), egui::Button::new(label))
         .on_hover_text(
@@ -3640,6 +3988,12 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "gizmo": { "tool": GizmoTool::word(view.gizmo_tool), "snap": view.snapping },
             "undo": view.undo.len(),
             "exporting": view.exporting.is_some(),
+            "blender": {
+                "program": view.blender().map(|path| path.display().to_string()),
+                "watching": view.watch.as_ref().map(|watch| watch.file.display().to_string()),
+                "changed": view.watch.as_ref().is_some_and(|watch| watch.changed),
+                "started": view.blender_started,
+            },
             "grips": view.compared_origins().iter()
                 .map(|(name, at)| serde_json::json!({"name": name, "at": at.to_array()}))
                 .collect::<Vec<_>>(),

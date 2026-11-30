@@ -770,7 +770,7 @@ fn without_ending(name: &str) -> &str {
 /// The FBX file's name for a model named `name`: the last part of its path
 /// without its ending, or for a Jedi Academy player's `model.glm`, the
 /// player's folder and `model` (`kyle_model`).
-fn model_file(name: &str) -> String {
+pub fn model_file(name: &str) -> String {
     let parts: Vec<&str> = without_ending(name)
         .split(['/', '\\'])
         .filter(|part| !part.is_empty())
@@ -781,6 +781,11 @@ fn model_file(name: &str) -> String {
         [] => "model".to_string(),
     };
     format!("{}.fbx", file_safe(&stem))
+}
+
+/// The FBX file's name for the model project named `name`.
+pub fn project_file(name: &str) -> String {
+    format!("{}.fbx", file_safe(name))
 }
 
 /// A model of KOTOR 1 or KOTOR 2 as FBX, with its textures as PNG files:
@@ -1051,10 +1056,7 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
             custom: vec![(ROLE.to_string(), Custom::Text(HOOK_ROLE.to_string()))],
         });
     }
-    files.insert(
-        0,
-        (format!("{}.fbx", file_safe(&project.name)), scene.fbx()),
-    );
+    files.insert(0, (project_file(&project.name), scene.fbx()));
     Ok(files)
 }
 

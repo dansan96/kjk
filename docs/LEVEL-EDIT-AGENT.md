@@ -466,7 +466,17 @@ does: wait until `exporting` is false, then read `message`. Hooks and
 KOTOR's mesh settings travel as custom properties (`kjk_role`,
 `kjk_self_illum`, `kjk_transparency_hint`, `kjk_shadow`, `kjk_alpha`).
 An FBX file opened with `--models fbx PATH` or `import PATH` has the
-hooks it marks in `hooks` at once. `project create NAME` keeps the model from a file as a model
+hooks it marks in `hooks` at once.
+
+`blender open [FOLDER]` writes the FBX as `export fbx` does, then starts
+Blender with it (`docs/LEVEL-EDIT.md`, "Working on a model in Blender").
+That opens a window on the person's screen, so send it only when the
+person wants Blender open. `blender` in `live.json` gives Blender's
+`program` (null when none is found), the file it `watching`, whether
+Blender has `changed` it, and the command line it was `started` with.
+When `changed` is true, `blender import` takes the file in and answers
+with the size and triangles before and after, and `blender ignore` leaves
+it. `blender path PATH` sets Blender's program and keeps it. `project create NAME` keeps the model from a file as a model
 project (`docs/LEVEL-EDIT.md`, "Model projects"), and from then on each
 adjustment is saved in it at once. A model's `project` in `live.json`
 gives the project's `name` and `folder`, or is null. `compare project

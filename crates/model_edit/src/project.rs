@@ -20,6 +20,9 @@ pub const PROJECT_FILE: &str = "model.toml";
 
 /// The folder in a project that holds its copies of the source files.
 pub const SOURCE_FOLDER: &str = "source";
+/// The folder in `source/` that keeps the sources a project had before
+/// (`ModelProject::take_new_source`).
+pub const HISTORY_FOLDER: &str = "history";
 
 /// The folder that holds the model projects: `KJK_MODEL_PROJECTS` when it
 /// is set, else `model-projects` in kjk's own folder, beside the level
@@ -166,6 +169,69 @@ impl ModelProject {
             return Err(why);
         }
         Ok(project)
+    }
+
+    /// The model file at `file`, changed in another program, made the
+    /// project's source, with copies of it and of `textures` (the texture
+    /// files it names) in `source/`. The files `source/` held before move
+    /// into `source/history/<n>/`, the first free number, so nothing is
+    /// lost. The file holds the model as the project showed it, so the
+    /// adjustment starts again from none, and the project takes `hooks`
+    /// (points of the new file's model). Saved at once. The history
+    /// folder's path from the project's folder, such as `source/history/1`.
+    pub fn take_new_source(
+        &mut self,
+        file: &Path,
+        textures: &[PathBuf],
+        hooks: Vec<(String, [f32; 3])>,
+    ) -> Result<String, String> {
+        let file_name = file
+            .file_name()
+            .ok_or(format!("{}: not a file", file.display()))?
+            .to_string_lossy()
+            .into_owned();
+        let sources = self.folder.join(SOURCE_FOLDER);
+        let mut number = 1;
+        while sources
+            .join(HISTORY_FOLDER)
+            .join(number.to_string())
+            .exists()
+        {
+            number += 1;
+        }
+        let history = format!("{SOURCE_FOLDER}/{HISTORY_FOLDER}/{number}");
+        let kept = self
+            .folder
+            .join(SOURCE_FOLDER)
+            .join(HISTORY_FOLDER)
+            .join(number.to_string());
+        let shown = |error: std::io::Error| format!("{}: {error}", sources.display());
+        // The new files are read before the old ones move, as they may be
+        // among them.
+        let mut incoming = vec![(file_name.clone(), std::fs::read(file).map_err(shown)?)];
+        for texture in textures {
+            if let Some(name) = texture.file_name() {
+                let name = name.to_string_lossy().into_owned();
+                if !incoming.iter().any(|(known, _)| *known == name) {
+                    incoming.push((name, std::fs::read(texture).map_err(shown)?));
+                }
+            }
+        }
+        std::fs::create_dir_all(&kept).map_err(shown)?;
+        for entry in std::fs::read_dir(&sources).map_err(shown)? {
+            let entry = entry.map_err(shown)?;
+            if entry.path().is_file() {
+                std::fs::rename(entry.path(), kept.join(entry.file_name())).map_err(shown)?;
+            }
+        }
+        for (name, bytes) in &incoming {
+            std::fs::write(sources.join(name), bytes).map_err(shown)?;
+        }
+        self.source = format!("{SOURCE_FOLDER}/{file_name}");
+        self.adjust = Adjustment::default();
+        self.hooks = hooks;
+        self.save()?;
+        Ok(history)
     }
 
     /// The project in `folder`, read from its `model.toml`.
@@ -349,4 +415,55 @@ pub fn list(root: &Path) -> Vec<ModelProject> {
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.cmp(&b.1.name)));
     found.into_iter().map(|(_, project)| project).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new source from another program: the old one moves into
+    /// `source/history/1`, the project names the new file, its adjustment
+    /// starts again from none and it takes the hooks given. A second new
+    /// source goes to `source/history/2`.
+    #[test]
+    fn a_new_source_keeps_the_old_one() {
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../approved_tests/models");
+        let root = std::env::temp_dir().join(format!("kjk-model-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut project = ModelProject::create(&root, "box", &models.join("box.fbx"), &[]).unwrap();
+        project.adjust.scale = 2.0;
+        project.save().unwrap();
+        let changed = root.join("changed.fbx");
+        std::fs::copy(models.join("box.fbx"), &changed).unwrap();
+
+        let history = project
+            .take_new_source(
+                &changed,
+                &[],
+                vec![("bullethook".to_string(), [1.0, 0.0, 0.0])],
+            )
+            .unwrap();
+        assert_eq!(history, "source/history/1");
+        assert!(project.folder.join("source/history/1/box.fbx").is_file());
+        assert!(!project.folder.join("source/box.fbx").exists());
+        assert_eq!(project.source, "source/changed.fbx");
+        assert_eq!(project.adjust, Adjustment::default());
+        let read = ModelProject::open(&project.folder).unwrap();
+        assert_eq!(read.source, "source/changed.fbx");
+        assert_eq!(
+            read.hooks,
+            vec![("bullethook".to_string(), [1.0, 0.0, 0.0])]
+        );
+
+        let again = project.take_new_source(&changed, &[], Vec::new()).unwrap();
+        assert_eq!(again, "source/history/2");
+        assert!(
+            project
+                .folder
+                .join("source/history/2/changed.fbx")
+                .is_file()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }

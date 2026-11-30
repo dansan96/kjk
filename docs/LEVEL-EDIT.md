@@ -423,6 +423,37 @@ model in the FBX is the creator's own copy for their work: it must not be
 shared. That holds for Jedi Academy's models too. In a script, `edit
 export fbx [FOLDER]` writes the file.
 
+### Working on a model in Blender
+
+The FBX section's **Open in Blender** writes the first model as FBX, as
+Export FBX does, then starts Blender with the file imported into an empty
+scene. The viewer finds Blender by itself: the program `KJK_BLENDER`
+names, else the one set before, else the newest Blender in
+`Program Files\Blender Foundation\` on Windows, in `/Applications` on a
+Mac, or on the `PATH` elsewhere. When it is not found, type the path of
+Blender's program in the section's Blender field, or choose it with
+Browse. The viewer keeps that path for the next time.
+
+The viewer then watches the FBX file. Work on the model in Blender, then
+export it with File > Export > FBX over the same file, with **Custom
+Properties** ticked. Once Blender has saved it, the section says so and
+offers two buttons:
+
+- **Import changes** takes Blender's file in. For a model project, the
+  file becomes the project's new source, with the textures it names. The
+  old source moves into `source/history/1/` (then `2/`, and so on), so
+  nothing is lost. The file already holds the model as the project
+  showed it, so the adjustment starts again from none. The hooks are the
+  ones the file marks. A file that marks no hooks, because Custom
+  Properties was not ticked, keeps the project's hooks where they were.
+  The panel then says the size and the triangle count before and after.
+  For a game's model, the viewer shows Blender's file in its place, to
+  be kept as a new model project.
+- **Ignore** leaves Blender's save alone. The next save is offered again.
+
+In a script, `edit blender open [FOLDER]`, `edit blender import`, `edit
+blender ignore` and `edit blender path PATH` do the same.
+
 `kjk-level-editor GAME MODULE` opens the module's entry area at once. `--project
 NAME` names the project. Without it, the project is named after the
 module. When the project does not exist yet, the editor creates it first: it

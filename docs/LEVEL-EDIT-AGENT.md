@@ -331,6 +331,80 @@ as `kjb_339`: `details` gives the name under `behaviour.scripts`, and
 `script try` takes it. A trial's player carries nothing, so a block that
 begins with `if_has_item` shows only what happens without the item.
 
+## The picker and the model viewer
+
+The picker (the editor started with no level) and the model viewer
+(`kjk-level-editor --models GAME MODEL`) have the link too. It is on when
+the program starts with `KJK_EDITOR_LINK` set, or when the person ticks
+**Agent link** in the window. Each uses the same folder, `inbox.txt` and
+`answers` as the level editor. When one of them starts another (the
+picker opens a level or a model, or the viewer goes back to the picker),
+the link stays on with the same folder. Only one of them runs at a time.
+
+`live.json` says which window it is in `window`: `picker` or
+`model_viewer`. The level editor's `live.json` has no `window`. Wait until
+`window` names the window you expect before sending its commands. Both
+windows take `shot`, which writes `view.png` as the level editor's does,
+and a run without a window answers that it has nothing to picture.
+
+**The picker** writes these fields:
+
+- `showing` is `levels` or `models`, the list the picker shows.
+- `tab` is the game whose list is shown: `k1`, `tsl` or `ja`.
+- `kind` is the kind of model shown (`weapons`, `heads`, `bodies`,
+  `placeables`, `doors`, `rooms` or `other`), or null for every kind.
+  `search` is the text in the search box.
+- `model` is the model selected, with its `game`, `name`, `kind`, the
+  `level` whose files alone hold it (null for most models) and
+  `from_mod`. `level` is the level selected in the Levels list.
+- `models` gives, for each game, how many models are read (`count`) and
+  whether all of them are (`done`). The KOTOR games' models take about 20
+  seconds to read after the picker opens.
+- `projects` lists the projects, and `message` is the picker's last
+  message.
+
+The picker takes `models` and `levels` (the list to show), `tab GAME`,
+`kind KIND` or `kind all`, `search TEXT`, `model NAME` (selects a model of
+the tab's game), `view` (opens the selected model in the viewer), and the
+level commands `open GAME MODULE [PROJECT]` and `new GAME BASE NAME`. It
+also takes `list [GAME]`, which writes `models.json`: every model of that
+game, or of the tab's game, with its `name`, `kind`, `level` and
+`from_mod`, and `done` saying whether the list is whole. Send `list` again
+once `done` is true in `live.json`.
+
+**The model viewer** writes `models`: the model opened first, then the
+model it is compared with, if any. Each has its `game`, `name` and
+`level`, where it stands (`at`, in meters), its `size` and its box (`min`
+and `max`, in meters, Z up), its `triangles`, `vertices` and `meshes`,
+its `textures`, and the textures the game's files lack (`missing`).
+`layout` is `side` or `overlay`. `shown` is the box of everything shown.
+`orbit` is the camera: the point it turns around (`target`), its angle
+around that point from the X axis (`yaw`) and its height angle (`pitch`),
+both in degrees, and its distance in meters. `catalog` counts the models
+of each game that the Compare field can suggest. `message` is the
+viewer's last message.
+
+The viewer takes `compare GAME MODEL [LEVEL]` (shows a second model, in
+the place of one compared before), `uncompare`, `layout side` or `layout
+overlay`, `frame` (the camera frames everything shown), `orbit YAW PITCH
+[DISTANCE]`, `picker` (closes the viewer and opens the picker) and `close`
+(closes the viewer). A model that fails to load answers why and leaves
+what is shown as it was. A change of models or of layout frames the
+camera again, so send `orbit` after it.
+
+For example, to compare K1's blaster rifle with Jedi Academy's E-11,
+start the viewer with `KJK_EDITOR_LINK=1 kjk-level-editor --models k1
+w_blstrrfl_001`, and send:
+
+```
+compare ja models/weapons2/blaster_r/blaster_w.glm
+layout side
+orbit 0 10
+```
+
+Then read `models` in `live.json`. The first model's `size` is K1's
+rifle, and the second's is Jedi Academy's E-11.
+
 ## What to be careful with
 
 - The editor saves only on `save`, or when the person saves. Leave saving

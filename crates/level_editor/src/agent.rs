@@ -269,15 +269,9 @@ impl Link {
         cameras: &Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
         camera_request: &mut console::CameraRequest,
     ) {
-        let inbox = self.folder.join("inbox.txt");
-        // Taken first, so lines the agent writes meanwhile wait for the
-        // next turn.
-        let taken = self.folder.join("inbox.taken");
-        if std::fs::rename(&inbox, &taken).is_err() {
+        let Some(text) = take_inbox(&self.folder) else {
             return;
-        }
-        let text = std::fs::read_to_string(&taken).unwrap_or_else(|_| String::new());
-        let _ = std::fs::remove_file(&taken);
+        };
         for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
             let owned = words_of(line);
             let words: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -524,12 +518,7 @@ impl Link {
     /// Writes `value` as the file `name` of the link's folder, beside then
     /// over the old one.
     fn write_json(&self, name: &str, value: &serde_json::Value) -> Result<(), String> {
-        let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-        let path = self.folder.join(name);
-        let fresh = self.folder.join(format!("{name}.new"));
-        std::fs::write(&fresh, text)
-            .and_then(|()| std::fs::rename(&fresh, &path))
-            .map_err(|error| format!("{}: {error}", path.display()))
+        write_json_in(&self.folder, name, value)
     }
 
     /// Writes `catalog.json`: every name a command can add or set, by what
@@ -779,19 +768,185 @@ impl Link {
                 .collect::<Vec<_>>(),
             "guide": "README.md in this folder (docs/LEVEL-EDIT-AGENT.md)",
         });
-        let text = serde_json::to_string_pretty(&live).unwrap_or_else(|_| live.to_string());
-        if text == self.written {
-            return;
-        }
-        let path = self.folder.join("live.json");
-        let fresh = self.folder.join("live.json.new");
-        if std::fs::write(&fresh, &text)
-            .and_then(|()| std::fs::rename(&fresh, &path))
-            .is_ok()
-        {
-            self.written = text;
+        write_live(&self.folder, &mut self.written, &live);
+    }
+}
+
+/// The inbox's text, taken out of the folder: `None` when there is none.
+/// It is taken first, so lines the agent writes meanwhile wait for the
+/// next turn.
+fn take_inbox(folder: &std::path::Path) -> Option<String> {
+    let inbox = folder.join("inbox.txt");
+    let taken = folder.join("inbox.taken");
+    std::fs::rename(&inbox, &taken).ok()?;
+    let text = std::fs::read_to_string(&taken).unwrap_or_else(|_| String::new());
+    // A file left behind is taken over by the next inbox's rename.
+    let _ = std::fs::remove_file(&taken);
+    Some(text)
+}
+
+/// Writes `live` as `live.json`, beside then over the old one, when it
+/// differs from `written`, the text written last.
+fn write_live(folder: &std::path::Path, written: &mut String, live: &serde_json::Value) {
+    let text = serde_json::to_string_pretty(live).unwrap_or_else(|_| live.to_string());
+    if text == *written {
+        return;
+    }
+    let path = folder.join("live.json");
+    let fresh = folder.join("live.json.new");
+    if std::fs::write(&fresh, &text)
+        .and_then(|()| std::fs::rename(&fresh, &path))
+        .is_ok()
+    {
+        *written = text;
+    }
+}
+
+/// The link of the picker and of the model viewer: the same folder, inbox
+/// and answers as the level editor's (`Link`), with the window's own
+/// commands and state. It is on when the program starts with `VAR` set,
+/// or when its window's Agent link box is ticked.
+///
+/// Besides the window's commands, it takes `shot`: a picture of the window
+/// as `view.png` in its folder, once the next frame is drawn.
+pub struct WindowLink {
+    folder: PathBuf,
+    written: String,
+    last: Instant,
+    answers: VecDeque<(u64, String, String)>,
+    answered: u64,
+    /// A run without a window has no picture to take.
+    headless: bool,
+    /// The picture `shot` asked for, until it is taken.
+    shot: Option<PathBuf>,
+}
+
+impl WindowLink {
+    /// The link, when `VAR` turns it on as the program starts.
+    pub fn from_env(headless: bool) -> Option<WindowLink> {
+        (std::env::var(VAR).ok()).filter(|value| !value.is_empty() && value != "0")?;
+        match WindowLink::open(headless) {
+            Ok(link) => Some(link),
+            Err(why) => {
+                warn!(target: "editor", "agent link: {why}");
+                None
+            }
         }
     }
+
+    /// Turns the link on: its folder made, with the README for agents.
+    pub fn open(headless: bool) -> Result<WindowLink, String> {
+        let folder = Link::open()?.folder;
+        Ok(WindowLink {
+            folder,
+            written: String::new(),
+            last: Instant::now() - EVERY,
+            answers: VecDeque::new(),
+            answered: 0,
+            headless,
+            shot: None,
+        })
+    }
+
+    /// Runs each line of the inbox, then writes what the window shows, with
+    /// the answers, as `live.json`; at most every `EVERY`. `run` takes the
+    /// window's `state`, a line's words without an `edit` in front, and
+    /// the link's folder. It answers `Ok` with what to say after `ok`, if
+    /// anything, or the reason the command failed. `live` gives what the
+    /// window shows.
+    pub fn tick<S>(
+        &mut self,
+        state: &mut S,
+        mut run: impl FnMut(&mut S, &[&str], &std::path::Path) -> Result<Option<String>, String>,
+        live: impl FnOnce(&S) -> serde_json::Value,
+    ) {
+        if self.last.elapsed() < EVERY {
+            return;
+        }
+        self.last = Instant::now();
+        let text = take_inbox(&self.folder).unwrap_or_else(String::new);
+        for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            let owned = words_of(line);
+            let words: Vec<&str> = owned.iter().map(String::as_str).collect();
+            let words = match words.as_slice() {
+                ["edit", rest @ ..] => rest,
+                words => words,
+            };
+            let answered = match words {
+                ["shot"] => self.ask_shot(),
+                words => run(state, words, &self.folder),
+            };
+            let answer = match answered {
+                Ok(None) => "ok".to_string(),
+                Ok(Some(more)) => format!("ok: {more}"),
+                Err(why) => why,
+            };
+            self.answered += 1;
+            self.answers
+                .push_back((self.answered, line.to_string(), answer));
+            while self.answers.len() > ANSWERS {
+                self.answers.pop_front();
+            }
+        }
+        let mut live = live(state);
+        if let Some(fields) = live.as_object_mut() {
+            fields.insert("answered".into(), self.answered.into());
+            let answers = (self.answers.iter())
+                .map(|(n, command, answer)| {
+                    serde_json::json!({"n": n, "command": command, "answer": answer})
+                })
+                .collect::<Vec<_>>();
+            fields.insert("answers".into(), answers.into());
+            fields.insert(
+                "guide".into(),
+                "README.md in this folder (docs/LEVEL-EDIT-AGENT.md)".into(),
+            );
+        }
+        write_live(&self.folder, &mut self.written, &live);
+    }
+
+    /// `shot`: the old picture removed, so the file is there again only
+    /// once the new one is written.
+    fn ask_shot(&mut self) -> Result<Option<String>, String> {
+        if self.headless {
+            return Err("shot: this run has no window to picture".to_string());
+        }
+        let path = self.folder.join("view.png");
+        // A picture that is not there needs no removing.
+        let _ = std::fs::remove_file(&path);
+        self.shot = Some(path);
+        Ok(Some(
+            "view.png is written once the next frame is drawn".to_string(),
+        ))
+    }
+
+    /// The picture `shot` asked for, to take now (`screenshot`).
+    pub fn take_shot(&mut self) -> Option<PathBuf> {
+        self.shot.take()
+    }
+}
+
+/// A picture of the window, written to `path` as a PNG once the frame is
+/// drawn.
+pub fn screenshot(commands: &mut Commands, path: PathBuf) {
+    commands
+        .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+        .observe(bevy::render::view::screenshot::save_to_disk(path));
+}
+
+/// Writes `value` as the file `name` of `folder`, beside then over the old
+/// one, so a reader never finds half a file.
+pub fn write_json_in(
+    folder: &std::path::Path,
+    name: &str,
+    value: &serde_json::Value,
+) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
+    let path = folder.join(name);
+    let fresh = folder.join(format!("{name}.new"));
+    std::fs::write(&fresh, text)
+        .and_then(|()| std::fs::rename(&fresh, &path))
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// One template in `catalog.json`: its name, the name the game shows for

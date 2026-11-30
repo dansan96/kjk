@@ -127,6 +127,7 @@ fn main() -> ExitCode {
     let script = cli.cmds.clone().unwrap_or_else(String::new);
     let (game, module) = match (&cli.game, &cli.module) {
         (Some(game), Some(model)) if cli.models => {
+            let headless = cli.headless;
             let (view, scene) = match model_view::open(game, model, cli.level.as_deref()) {
                 Ok(opened) => opened,
                 Err(error) => {
@@ -137,11 +138,13 @@ fn main() -> ExitCode {
             return run(runtime::RunOptions {
                 commands,
                 script,
-                headless: cli.headless,
+                headless,
                 size,
                 games: Box::new(|| serde_json::Value::Null),
                 scene: runtime::Scene::Loaded(Box::new(scene)),
-                plugins: Some(Box::new(move |app| model_view::install(app, view))),
+                plugins: Some(Box::new(move |app| {
+                    model_view::install(app, view, headless)
+                })),
                 asks_before_closing: false,
                 sound: false,
             });

@@ -290,9 +290,9 @@ pub struct ModelView {
     /// grid and the framing go by.
     shown: Facts,
     orbit: Orbit,
-    /// The scene and the grid to build again, after a change of models or
-    /// of layout.
-    scene_stale: bool,
+    /// The scene to show in the place of the one shown, after a change of
+    /// models or of layout, and the grid to build again for it.
+    pending: Option<LoadedScene>,
     grid_stale: bool,
     /// The Compare field: the game and the name typed.
     compare_game: Game,
@@ -303,6 +303,11 @@ pub struct ModelView {
     pointer_on_panel: bool,
     keys_on_panel: bool,
     fonts_set: bool,
+    /// The agent link, while it is on (`agent::WindowLink`).
+    link: Option<crate::agent::WindowLink>,
+    headless: bool,
+    /// Back to the picker, asked for this frame.
+    to_picker: bool,
 }
 
 /// `name` of `game` read into a viewer and its first scene. `level` names
@@ -321,7 +326,7 @@ pub fn open(
         layout: Layout::SideBySide,
         shown: Facts::default(),
         orbit: Facts::default().framing(),
-        scene_stale: false,
+        pending: None,
         grid_stale: true,
         compare_game: game,
         compare_name: String::new(),
@@ -330,6 +335,9 @@ pub fn open(
         pointer_on_panel: false,
         keys_on_panel: false,
         fonts_set: false,
+        link: None,
+        headless: false,
+        to_picker: false,
     };
     let scene = view.compose();
     view.shown = Facts::of(&scene);
@@ -406,38 +414,59 @@ impl ModelView {
     }
 
     /// Reads `name` of `game` and shows it beside the first model, in the
-    /// place of any model compared before.
-    fn compare(&mut self, game: Game, name: &str, level: Option<&str>) {
+    /// place of any model compared before. A model that does not read
+    /// leaves what is shown as it was, and the panel says why.
+    fn compare(&mut self, game: Game, name: &str, level: Option<&str>) -> Result<(), String> {
         match Part::read(game, name, level) {
             Ok(part) => {
                 self.parts.truncate(1);
                 self.parts.push(part);
-                self.scene_stale = true;
                 self.message = None;
+                self.recompose();
+                Ok(())
             }
-            Err(why) => self.message = Some(format!("Failed to load: {why}")),
+            Err(why) => {
+                let why = format!("Failed to load: {why}");
+                self.message = Some(why.clone());
+                Err(why)
+            }
         }
+    }
+
+    /// The models composed into a new scene, which `rebuild` shows, and
+    /// the camera framing them. The camera is framed now, so a command that
+    /// moves it after this one in the same turn keeps its place.
+    fn recompose(&mut self) {
+        let scene = self.compose();
+        self.shown = Facts::of(&scene);
+        self.orbit = self.shown.framing();
+        self.pending = Some(scene);
     }
 
     fn stop_comparing(&mut self) {
         self.message = None;
         if self.parts.len() > 1 {
             self.parts.truncate(1);
-            self.scene_stale = true;
+            self.recompose();
         }
     }
 
     fn set_layout(&mut self, layout: Layout) {
         if self.layout != layout {
             self.layout = layout;
-            self.scene_stale = self.parts.len() > 1;
+            if self.parts.len() > 1 {
+                self.recompose();
+            }
         }
     }
 }
 
-/// Adds the viewer to the game's app.
-pub fn install(app: &mut App, mut view: ModelView) {
+/// Adds the viewer to the game's app. `headless` is a run without a
+/// window.
+pub fn install(app: &mut App, mut view: ModelView, headless: bool) {
     view.catalog = Catalog::start();
+    view.headless = headless;
+    view.link = crate::agent::WindowLink::from_env(headless);
     app.insert_resource(view)
         .insert_resource(kjk_game::rolloff::LightingMode::Enhanced)
         // The viewer moves the camera itself (`orbit`).
@@ -465,19 +494,17 @@ pub fn install(app: &mut App, mut view: ModelView) {
                 .chain(),
         )
         .add_systems(EguiPrimaryContextPass, window)
-        .add_systems(Update, publish);
+        .add_systems(Update, (publish, link, back_to_picker))
+        .add_systems(Last, take_shot);
 }
 
-/// After a change of models or of layout: the scene drawn anew, the camera
-/// framing everything shown.
+/// After a change of models or of layout: the scene composed for it shown
+/// in the place of the old one (`recompose`), and the grid built again.
 fn rebuild(mut view: ResMut<ModelView>, mut commands: Commands) {
     view.catalog.take();
-    if !std::mem::take(&mut view.scene_stale) {
+    let Some(scene) = view.pending.take() else {
         return;
-    }
-    let scene = view.compose();
-    view.shown = Facts::of(&scene);
-    view.orbit = view.shown.framing();
+    };
     view.grid_stale = true;
     commands.insert_resource(SceneContent(Box::new(scene)));
 }
@@ -602,41 +629,126 @@ fn place_camera(view: Res<ModelView>, mut cameras: Query<&mut Transform, With<Fl
     }
 }
 
-/// `edit frame` frames the models again. `edit orbit YAW PITCH [DISTANCE]`
-/// places the camera: its turn around the models from the +X axis and its
-/// height angle in degrees, and its distance in meters. `edit compare GAME
-/// MODEL [LEVEL]` shows a second model, `edit uncompare` takes it away, and
-/// `edit layout side` or `edit layout overlay` stands it beside the first
-/// or over it.
-fn commands(mut view: ResMut<ModelView>, mut requests: ResMut<console::EditRequests>) {
+/// The viewer's commands from `--cmds`; a refused one is said in the panel.
+fn commands(
+    mut view: ResMut<ModelView>,
+    mut requests: ResMut<console::EditRequests>,
+    mut exit: MessageWriter<AppExit>,
+) {
     for words in std::mem::take(&mut requests.0) {
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        let number = |word: &str| word.parse::<f32>().ok().filter(|value| value.is_finite());
-        match words.as_slice() {
-            ["frame"] => view.orbit = view.shown.framing(),
-            ["compare", game, name, rest @ ..] => match Game::from_key(game) {
-                Some(game) => view.compare(game, name, rest.first().copied()),
-                None => view.message = Some(format!("{game} is not k1, tsl or ja")),
-            },
-            ["uncompare"] => view.stop_comparing(),
-            ["layout", "side"] => view.set_layout(Layout::SideBySide),
-            ["layout", "overlay"] => view.set_layout(Layout::Overlay),
-            ["orbit", yaw, pitch, rest @ ..] => {
-                let distance = rest.first().map(|word| number(word));
-                match (number(yaw), number(pitch), distance) {
-                    (Some(yaw), Some(pitch), None | Some(Some(_))) => {
-                        let orbit = &mut view.orbit;
-                        orbit.yaw = yaw.to_radians();
-                        orbit.pitch = pitch.to_radians().clamp(-STEEPEST, STEEPEST);
-                        if let Some(Some(distance)) = distance {
-                            orbit.distance = distance.clamp(NEAREST, FURTHEST);
-                        }
-                    }
-                    _ => warn!(target: "editor", "edit {}: not numbers", words.join(" ")),
-                }
-            }
-            _ => warn!(target: "editor", "edit {}: not a model viewer command", words.join(" ")),
+        if let Err(why) = command(&mut view, &mut exit, &words) {
+            view.message = Some(why);
         }
+    }
+}
+
+/// One of the viewer's commands. `frame` frames the models again.
+/// `orbit YAW PITCH [DISTANCE]` places the camera: its turn around the
+/// models from the +X axis and its height angle in degrees, and its
+/// distance in meters. `compare GAME MODEL [LEVEL]` shows a second model,
+/// `uncompare` takes it away, and `layout side` or `layout overlay` stands
+/// it beside the first or over it. `picker` starts the picker again and
+/// closes the viewer, and `close` closes it.
+fn command(
+    view: &mut ModelView,
+    exit: &mut MessageWriter<AppExit>,
+    words: &[&str],
+) -> Result<Option<String>, String> {
+    let number = |word: &str| {
+        (word.parse::<f32>().ok())
+            .filter(|value| value.is_finite())
+            .ok_or(format!("{word} is not a number"))
+    };
+    match words {
+        ["frame"] => view.orbit = view.shown.framing(),
+        ["compare", game, name, rest @ ..] => {
+            let game = Game::from_key(game).ok_or(format!("{game} is not k1, tsl or ja"))?;
+            view.compare(game, name, rest.first().copied())?;
+        }
+        ["uncompare"] => view.stop_comparing(),
+        ["layout", "side"] => view.set_layout(Layout::SideBySide),
+        ["layout", "overlay"] => view.set_layout(Layout::Overlay),
+        ["orbit", yaw, pitch, rest @ ..] if rest.len() <= 1 => {
+            let (yaw, pitch) = (number(yaw)?, number(pitch)?);
+            let distance = rest.first().map(|word| number(word)).transpose()?;
+            let orbit = &mut view.orbit;
+            orbit.yaw = yaw.to_radians();
+            orbit.pitch = pitch.to_radians().clamp(-STEEPEST, STEEPEST);
+            if let Some(distance) = distance {
+                orbit.distance = distance.clamp(NEAREST, FURTHEST);
+            }
+        }
+        ["picker"] => view.to_picker = true,
+        ["close"] => {
+            exit.write(AppExit::Success);
+        }
+        _ => {
+            return Err(format!(
+                "edit {}: not a model viewer command",
+                words.join(" ")
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// The agent link's turn: the inbox's commands run, and `live.json`
+/// written with what the viewer shows.
+fn link(mut view: ResMut<ModelView>, mut exit: MessageWriter<AppExit>) {
+    let Some(mut link) = view.link.take() else {
+        return;
+    };
+    link.tick(
+        &mut *view,
+        |view, words, _| command(view, &mut exit, words),
+        |view| {
+            let mut live = facts(view);
+            if let Some(fields) = live.as_object_mut() {
+                fields.insert("window".into(), "model_viewer".into());
+            }
+            live
+        },
+    );
+    view.link = Some(link);
+}
+
+/// The picture of the window that the link's `shot` asked for.
+fn take_shot(mut view: ResMut<ModelView>, mut commands: Commands) {
+    if let Some(path) = view
+        .link
+        .as_mut()
+        .and_then(crate::agent::WindowLink::take_shot)
+    {
+        crate::agent::screenshot(&mut commands, path);
+    }
+}
+
+/// Back to the picker, when asked: this program started again with no
+/// model, and the viewer closed. The agent link stays on in the picker when
+/// it is on here. A run without a window only says what it would start.
+fn back_to_picker(mut view: ResMut<ModelView>, mut exit: MessageWriter<AppExit>) {
+    if !std::mem::take(&mut view.to_picker) {
+        return;
+    }
+    if view.headless {
+        info!(target: "editor", "would start kjk-level-editor");
+        view.message = Some("would start kjk-level-editor".to_string());
+        return;
+    }
+    let started = std::env::current_exe().and_then(|me| {
+        let mut start = std::process::Command::new(me);
+        match crate::agent::carried(view.link.is_some()) {
+            Some(name) => start.env(crate::agent::VAR, name),
+            None => start.env_remove(crate::agent::VAR),
+        };
+        start.spawn()
+    });
+    match started {
+        Ok(_) => {
+            exit.write(AppExit::Success);
+        }
+        Err(why) => view.message = Some(format!("Failed to launch picker: {why}")),
     }
 }
 
@@ -738,6 +850,37 @@ fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
                     ui.colored_label(ui.visuals().warn_fg_color, message);
                 }
                 ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Back to picker")
+                        .on_hover_text("Close the viewer and open the picker.")
+                        .clicked()
+                    {
+                        view.to_picker = true;
+                    }
+                    let mut on = view.link.is_some();
+                    if ui
+                        .checkbox(&mut on, "Agent link")
+                        .on_hover_text(
+                            "Let an agent on this computer read the viewer and send it commands.",
+                        )
+                        .changed()
+                    {
+                        view.link = if on {
+                            match crate::agent::WindowLink::open(view.headless) {
+                                Ok(link) => Some(link),
+                                Err(why) => {
+                                    view.message =
+                                        Some(format!("Failed to start agent link: {why}"));
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                    }
+                });
+                ui.separator();
                 let fine = view.shown.size().max_element() < FINE_GRID_BELOW;
                 ui.label(
                     egui::RichText::new(if fine {
@@ -760,7 +903,8 @@ fn window(mut contexts: EguiContexts, mut view: ResMut<ModelView>) {
     view.keys_on_panel = ctx.egui_wants_keyboard_input();
     if let Some((game, name)) = picked {
         view.compare_name = name.clone();
-        view.compare(game, &name, None);
+        // A model that does not read is said in the panel (`compare`).
+        let _ = view.compare(game, &name, None);
     }
     if remove {
         view.stop_comparing();
@@ -857,10 +1001,15 @@ fn textures(ui: &mut egui::Ui, view: &ModelView) {
 }
 
 /// The viewer's facts for `dump`.
-fn publish(view: Res<ModelView>, mut facts: ResMut<console::DumpFacts>) {
-    if !facts.wanted() {
-        return;
+fn publish(view: Res<ModelView>, mut dump: ResMut<console::DumpFacts>) {
+    if dump.wanted() {
+        dump.0.insert("model_view".into(), facts(&view));
     }
+}
+
+/// What the viewer shows: each model with where it stands, its size, its
+/// counts and its textures, the layout, the message and the camera.
+fn facts(view: &ModelView) -> serde_json::Value {
     let part = |at: usize, part: &Part| {
         let model = &part.facts;
         serde_json::json!({
@@ -879,9 +1028,7 @@ fn publish(view: Res<ModelView>, mut facts: ResMut<console::DumpFacts>) {
         })
     };
     let orbit = &view.orbit;
-    facts.0.insert(
-        "model_view".into(),
-        serde_json::json!({
+    serde_json::json!({
             "models": view.parts.iter().enumerate().map(|(at, p)| part(at, p)).collect::<Vec<_>>(),
             "layout": view.layout.key(),
             "shown": { "min": view.shown.min.to_array(), "max": view.shown.max.to_array() },
@@ -895,6 +1042,5 @@ fn publish(view: Res<ModelView>, mut facts: ResMut<console::DumpFacts>) {
                 "pitch": orbit.pitch.to_degrees(),
                 "distance": orbit.distance,
             },
-        }),
-    );
+    })
 }

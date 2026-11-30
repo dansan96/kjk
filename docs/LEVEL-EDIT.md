@@ -146,6 +146,13 @@ overlay` stands it beside the first or over it. `dump` lists both models,
 each with where it stands, and how many models each game's suggestions
 hold.
 
+Back to picker closes the viewer and opens the picker again (`edit
+picker` in a script, and `edit close` closes the viewer). The viewer and
+the picker each have an Agent link box. With it ticked, an agent on the
+same computer can read the window and send it commands, as it can with
+the level editor (`docs/LEVEL-EDIT-AGENT.md`, "The picker and the model
+viewer").
+
 `kjk-level-editor GAME MODULE` opens the module's entry area at once. `--project
 NAME` names the project. Without it, the project is named after the
 module. When the project does not exist yet, the editor creates it first: it

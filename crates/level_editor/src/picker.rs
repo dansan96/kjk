@@ -12,7 +12,6 @@
 //! and closes.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 
 use bevy::prelude::*;
@@ -88,6 +87,8 @@ struct Picker {
     message: Option<String>,
     headless: bool,
     fonts_set: bool,
+    /// The agent link, while it is on (`agent::WindowLink`).
+    link: Option<crate::agent::WindowLink>,
 }
 
 /// Adds the picker to the game's app.
@@ -150,6 +151,7 @@ pub fn install(app: &mut App, headless: bool) {
         kind: None,
         model: None,
         view_model: false,
+        link: crate::agent::WindowLink::from_env(headless),
         picked: None,
         project: String::new(),
         new_map: String::new(),
@@ -171,7 +173,8 @@ pub fn install(app: &mut App, headless: bool) {
     .add_systems(Startup, crate::ui::egui_writes_gamma)
     .add_systems(Update, (crate::ui::attach_egui, take_names, commands))
     .add_systems(EguiPrimaryContextPass, window)
-    .add_systems(Update, publish);
+    .add_systems(Update, (publish, link))
+    .add_systems(Last, take_shot);
 }
 
 /// Each module's entry area's name (its ARE's `Name`), else the module's
@@ -327,62 +330,76 @@ fn take_names(mut picker: ResMut<Picker>) {
 /// Any project keeps its rooms, whatever game the project edits. A
 /// headless picker (a check) names what it would start.
 fn open(
-    picker: &mut Picker,
+    picker: &Picker,
     exit: &mut MessageWriter<AppExit>,
     (game, module, project): (Game, &str, &str),
     base: Option<&str>,
-) {
+) -> Result<Option<String>, String> {
     if base.is_some() && game == Game::JediAcademy {
-        picker.message =
-            Some("Select a KOTOR 1 or KOTOR 2 level as the base for a new map.".to_string());
-        return;
+        return Err("Select a KOTOR 1 or KOTOR 2 level as the base for a new map.".to_string());
     }
     if base.is_some()
         && let Some(problem) = level_edit::map::name_problem(module)
     {
-        picker.message = Some(format!("{problem}."));
-        return;
+        return Err(format!("{problem}."));
     }
-    let folder = match level_edit::folder_of(project, |var| std::env::var(var).ok()) {
-        Ok(folder) => folder,
-        Err(why) => {
-            picker.message = Some(why);
-            return;
-        }
-    };
+    let folder = level_edit::folder_of(project, |var| std::env::var(var).ok())?;
     // A project of another game cannot take the level. Any other project
     // takes a level of its game beside the ones it has (`main::setup`).
     if game != Game::JediAcademy
         && let Ok(found) = level_edit::Project::open(&folder)
         && found.game != game.key()
     {
-        picker.message = Some(format!(
+        return Err(format!(
             "Project \"{project}\" already uses {} {}. Choose another name.",
             found.game, found.module
         ));
-        return;
     }
     // The names as `child::project_arg` says they are given.
     let mut args = vec![crate::child::project_arg(project)];
     args.extend(base.map(|base| format!("--new-map={base}")));
     args.extend(["--", game.key(), module].map(str::to_string));
+    start(picker, exit, args, "editor")
+}
+
+/// This program started again with `args`, and the picker closed. The
+/// agent link stays on in the program started when it is on here. A
+/// headless picker (a check) only names what it would start.
+fn start(
+    picker: &Picker,
+    exit: &mut MessageWriter<AppExit>,
+    args: Vec<String>,
+    what: &str,
+) -> Result<Option<String>, String> {
     if picker.headless {
         let message = format!("would start kjk-level-editor {}", args.join(" "));
         info!(target: "editor", "{message}");
-        picker.message = Some(message);
-        return;
+        return Ok(Some(message));
     }
-    let me: Result<PathBuf, String> = std::env::current_exe().map_err(|error| error.to_string());
-    match me.and_then(|me| {
-        std::process::Command::new(me)
-            .args(args)
-            .spawn()
-            .map_err(|error| error.to_string())
-    }) {
+    let me = std::env::current_exe().map_err(|error| error.to_string());
+    let started = me.and_then(|me| {
+        let mut start = std::process::Command::new(me);
+        start.args(args);
+        match crate::agent::carried(picker.link.is_some()) {
+            Some(name) => start.env(crate::agent::VAR, name),
+            None => start.env_remove(crate::agent::VAR),
+        };
+        start.spawn().map_err(|error| error.to_string())
+    });
+    match started {
         Ok(_) => {
             exit.write(AppExit::Success);
+            Ok(None)
         }
-        Err(why) => picker.message = Some(format!("Failed to launch editor: {why}")),
+        Err(why) => Err(format!("Failed to launch {what}: {why}")),
+    }
+}
+
+/// What a command answered, said in the picker's message line.
+fn say(picker: &mut Picker, answer: Result<Option<String>, String>) {
+    match answer {
+        Ok(Some(message)) | Err(message) => picker.message = Some(message),
+        Ok(None) => {}
     }
 }
 
@@ -396,44 +413,100 @@ fn commands(
 ) {
     for words in std::mem::take(&mut requests.0) {
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        match words.as_slice() {
-            ["open", game, module, rest @ ..] => {
-                let Some(game) = Game::from_key(game) else {
-                    picker.message = Some(format!("{game} is not k1, tsl or ja"));
-                    continue;
-                };
-                let project =
-                    (rest.first()).map_or_else(|| project_for(module), |name| name.to_string());
-                open(&mut picker, &mut exit, (game, module, &project), None);
-            }
-            ["new", game, base, name] => {
-                let Some(game) = Game::from_key(game) else {
-                    picker.message = Some(format!("{game} is not k1 or tsl"));
-                    continue;
-                };
-                open(&mut picker, &mut exit, (game, name, name), Some(base));
-            }
-            ["search", rest @ ..] => picker.search = rest.join(" "),
-            ["models"] => picker.showing_models = true,
-            ["levels"] => picker.showing_models = false,
-            ["kind", "all"] => picker.kind = None,
-            ["kind", kind] => match Kind::from_key(kind) {
-                Some(kind) => picker.kind = Some(kind),
-                None => picker.message = Some(format!("{kind} is not a kind of model")),
-            },
-            ["tab", tab] => {
-                if let Some(at) = picker.games.iter().position(|(game, _)| game.key() == *tab) {
-                    picker.tab = at;
-                }
-            }
-            ["model", name] => {
-                if let Some((game, _)) = picker.games.get(picker.tab) {
-                    picker.model = Some((*game, name.to_string()));
-                }
-            }
-            ["view"] => view_model(&mut picker, &mut exit),
-            _ => picker.message = Some(format!("edit {}: not a picker command", words.join(" "))),
+        let answer = command(&mut picker, &mut exit, &words, None);
+        say(&mut picker, answer);
+    }
+}
+
+/// One of the picker's commands. The agent link's own (`list`) need its
+/// `folder`. The answer is `Ok` with anything to say, or the reason.
+fn command(
+    picker: &mut Picker,
+    exit: &mut MessageWriter<AppExit>,
+    words: &[&str],
+    folder: Option<&std::path::Path>,
+) -> Result<Option<String>, String> {
+    let game_of = |key: &str| Game::from_key(key).ok_or(format!("{key} is not k1, tsl or ja"));
+    match words {
+        ["open", game, module, rest @ ..] => {
+            let game = game_of(game)?;
+            let project =
+                (rest.first()).map_or_else(|| project_for(module), |name| name.to_string());
+            open(picker, exit, (game, module, &project), None)
         }
+        ["new", game, base, name] => open(picker, exit, (game_of(game)?, name, name), Some(base)),
+        ["search", rest @ ..] => {
+            picker.search = rest.join(" ");
+            Ok(None)
+        }
+        ["models"] => {
+            picker.showing_models = true;
+            Ok(None)
+        }
+        ["levels"] => {
+            picker.showing_models = false;
+            Ok(None)
+        }
+        ["kind", "all"] => {
+            picker.kind = None;
+            Ok(None)
+        }
+        ["kind", kind] => {
+            picker.kind =
+                Some(Kind::from_key(kind).ok_or(format!("{kind} is not a kind of model"))?);
+            Ok(None)
+        }
+        ["tab", tab] => {
+            let at = (picker.games.iter())
+                .position(|(game, _)| game.key() == *tab)
+                .ok_or(format!("{tab} is not installed"))?;
+            picker.tab = at;
+            Ok(None)
+        }
+        ["model", name] => {
+            let (game, _) = picker.games.get(picker.tab).ok_or("no game is installed")?;
+            picker.model = Some((*game, name.to_string()));
+            Ok(None)
+        }
+        ["view"] => view_model(picker, exit),
+        // Every model of a game, or of the tab's game, as the Models tab
+        // lists them.
+        ["list", rest @ ..] => {
+            let folder = folder.ok_or("list writes into the agent link's folder")?;
+            let game = match rest {
+                [] => picker
+                    .games
+                    .get(picker.tab)
+                    .map(|(game, _)| *game)
+                    .ok_or("no game is installed")?,
+                [game] => game_of(game)?,
+                _ => return Err("list takes a game: k1, tsl or ja".to_string()),
+            };
+            let empty = Models::default();
+            let models = picker.models.get(game.key()).unwrap_or(&empty);
+            let listed: Vec<serde_json::Value> = (models.listed.iter())
+                .map(|model| {
+                    serde_json::json!({
+                        "name": model.name,
+                        "kind": model.kind.key(),
+                        "level": model.module,
+                        "from_mod": model.from_mod,
+                    })
+                })
+                .collect();
+            let count = listed.len();
+            let file =
+                serde_json::json!({ "game": game.key(), "done": models.done, "models": listed });
+            crate::agent::write_json_in(folder, "models.json", &file)?;
+            Ok(Some(if models.done {
+                format!("{count} models listed in models.json")
+            } else {
+                format!(
+                    "{count} models listed in models.json so far; the rest are still being read"
+                )
+            }))
+        }
+        _ => Err(format!("edit {}: not a picker command", words.join(" "))),
     }
 }
 
@@ -634,6 +707,27 @@ fn window(
                     .hint_text(hint)
                     .desired_width(260.0),
             );
+            ui.separator();
+            let mut on = picker.link.is_some();
+            if ui
+                .checkbox(&mut on, "Agent link")
+                .on_hover_text(
+                    "Let an agent on this computer read the picker and send it commands.",
+                )
+                .changed()
+            {
+                picker.link = if on {
+                    match crate::agent::WindowLink::open(picker.headless) {
+                        Ok(link) => Some(link),
+                        Err(why) => {
+                            picker.message = Some(format!("Failed to start agent link: {why}"));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+            }
         });
         let Some((game, modules)) = picker.games.get(picker.tab) else {
             ui.label("No supported games found (KOTOR 1, KOTOR 2, or Jedi Academy).");
@@ -687,13 +781,16 @@ fn window(
         }
     });
     if picker.view_model {
-        view_model(picker, &mut exit);
+        let answer = view_model(picker, &mut exit);
+        say(picker, answer);
     }
     if let Some((game, base, name)) = making {
-        open(picker, &mut exit, (game, &name, &name), Some(&base));
+        let answer = open(picker, &mut exit, (game, &name, &name), Some(&base));
+        say(picker, answer);
     }
     if let Some((game, module, project)) = opening {
-        open(picker, &mut exit, (game, &module, &project), None);
+        let answer = open(picker, &mut exit, (game, &module, &project), None);
+        say(picker, answer);
     }
 }
 
@@ -778,39 +875,20 @@ fn selected_model(picker: &Picker) -> Option<(Game, &Listed)> {
 }
 
 /// The viewer started on the selected model (`model_view`), and the picker
-/// closed. A headless picker (a check) names what it would start.
-fn view_model(picker: &mut Picker, exit: &mut MessageWriter<AppExit>) {
+/// closed. A model selected by name (`edit model`) before the list holds
+/// it is opened from the game's shared data. A headless picker (a check)
+/// names what it would start.
+fn view_model(
+    picker: &mut Picker,
+    exit: &mut MessageWriter<AppExit>,
+) -> Result<Option<String>, String> {
     picker.view_model = false;
-    let Some((game, model)) = selected_model(picker) else {
-        picker.message = Some("Select a model first.".to_string());
-        return;
-    };
+    let (game, name) = picker.model.clone().ok_or("Select a model first.")?;
+    let level = selected_model(picker).and_then(|(_, model)| model.module.clone());
     let mut args = vec!["--models".to_string()];
-    args.extend(
-        model
-            .module
-            .as_ref()
-            .map(|level| format!("--level={level}")),
-    );
-    args.extend(["--".to_string(), game.key().to_string(), model.name.clone()]);
-    if picker.headless {
-        let message = format!("would start kjk-level-editor {}", args.join(" "));
-        info!(target: "editor", "{message}");
-        picker.message = Some(message);
-        return;
-    }
-    let me: Result<PathBuf, String> = std::env::current_exe().map_err(|error| error.to_string());
-    match me.and_then(|me| {
-        std::process::Command::new(me)
-            .args(args)
-            .spawn()
-            .map_err(|error| error.to_string())
-    }) {
-        Ok(_) => {
-            exit.write(AppExit::Success);
-        }
-        Err(why) => picker.message = Some(format!("Failed to launch viewer: {why}")),
-    }
+    args.extend(level.map(|level| format!("--level={level}")));
+    args.extend(["--".to_string(), game.key().to_string(), name]);
+    start(picker, exit, args, "viewer")
 }
 
 /// The Models tab's bottom bar: the model selected, where it is from, and
@@ -850,6 +928,63 @@ fn source(model: &Listed) -> String {
         (Some(module), false) => format!("Level {module}"),
         (None, false) => "Base game".to_string(),
     }
+}
+
+/// The agent link's turn: the inbox's commands run, and `live.json`
+/// written with what the picker shows.
+fn link(mut picker: ResMut<Picker>, mut exit: MessageWriter<AppExit>) {
+    let Some(mut link) = picker.link.take() else {
+        return;
+    };
+    link.tick(
+        &mut *picker,
+        |picker, words, folder| command(picker, &mut exit, words, Some(folder)),
+        live,
+    );
+    picker.link = Some(link);
+}
+
+/// The picture of the window that the link's `shot` asked for.
+fn take_shot(mut picker: ResMut<Picker>, mut commands: Commands) {
+    if let Some(path) = picker
+        .link
+        .as_mut()
+        .and_then(crate::agent::WindowLink::take_shot)
+    {
+        crate::agent::screenshot(&mut commands, path);
+    }
+}
+
+/// What the picker shows, for the agent link's `live.json`.
+fn live(picker: &Picker) -> serde_json::Value {
+    let model = selected_model(picker).map(|(game, model)| {
+        serde_json::json!({
+            "game": game.key(),
+            "name": model.name,
+            "kind": model.kind.key(),
+            "level": model.module,
+            "from_mod": model.from_mod,
+        })
+    });
+    serde_json::json!({
+        "window": "picker",
+        "showing": if picker.showing_models { "models" } else { "levels" },
+        "tab": picker.games.get(picker.tab).map(|(game, _)| game.key()),
+        "kind": picker.kind.map(Kind::key),
+        "search": picker.search,
+        "model": model,
+        "level": picker.picked.as_ref().map(|(game, module)| {
+            serde_json::json!({ "game": game.key(), "module": module })
+        }),
+        "message": picker.message,
+        "models": picker.models.iter().map(|(game, models)| (
+            game.to_string(),
+            serde_json::json!({ "count": models.listed.len(), "done": models.done }),
+        )).collect::<serde_json::Map<String, serde_json::Value>>(),
+        "projects": picker.projects.iter().map(|p| serde_json::json!({
+            "name": p.name, "game": p.game, "module": p.module,
+        })).collect::<Vec<_>>(),
+    })
 }
 
 /// The picker's facts for `dump`.

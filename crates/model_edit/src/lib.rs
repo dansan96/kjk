@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+pub mod export;
 pub mod project;
 
 use asset_odyssey::model::{IDENTITY, MeshIr, ModelIr, NodeIr};

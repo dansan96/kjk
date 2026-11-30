@@ -14101,3 +14101,113 @@ fn model_projects_round_trip() {
 
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// `model_edit::export` and `fmt_odyssey::mdl::written_with_hooks`, an
+/// imported model written as a KOTOR model that kjk reads
+/// (`docs/LEVEL-EDIT.md`, "Model projects"), on the box in
+/// `crates/approved_tests/models/`. No installs.
+///
+/// The box (1 m along X, 0.2 m along Y, 0.5 m along Z) is adjusted: the
+/// middle of its +X face becomes its origin, it is turned a quarter turn
+/// around Z, and it is scaled twice over. Written with a `bullethook` at
+/// the middle of its -X face and read back by kjk's model reader, it is
+/// 0.4 m along X, 2 m along Y (from -2 to 0) and 1 m along Z, of 12
+/// triangles, drawn with the texture it was given. The hook is a node at
+/// (0, -2, 0). A corner that the FBX file places at (1, 1) of the texture
+/// is written at (1, 1) again, as the games count texture places. A mesh of
+/// 25,000 separate triangles, 75,000 vertices, is cut into two meshes of at
+/// most 65,535 vertices each, with every triangle kept. A hook's name of 32
+/// characters is refused.
+#[test]
+fn model_export_written() {
+    use asset_odyssey::model::ModelIr;
+    use fmt_odyssey::mdl::{Model, WrittenHook, written_with_hooks};
+    use model_edit::export;
+    use model_edit::project::Adjustment;
+
+    let models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+    let imported = model_edit::import(&models.join("box.fbx")).unwrap();
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let adjust = Adjustment {
+        origin: [0.5, 0.0, 0.0],
+        turn: [0.0, 0.0, half, half],
+        scale: 2.0,
+    };
+    let meshes = export::meshes(&imported.model, &adjust, "w_box", |_| "w_box_tex".into());
+    let hooks = export::hooks(&[("bullethook".to_string(), [-0.5, 0.0, 0.0])], &adjust);
+    let (mdl, mdx) = written_with_hooks("w_box", &meshes, &hooks).unwrap();
+    let read = ModelIr::from_model(&Model::parse(&mdl, &mdx).unwrap());
+
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
+    let mut triangles = 0;
+    for mesh in &read.meshes {
+        assert_eq!(mesh.texture.as_deref(), Some("w_box_tex"));
+        triangles += mesh.indices.len() / 3;
+        for point in &mesh.positions {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(point[axis]);
+                max[axis] = max[axis].max(point[axis]);
+            }
+        }
+    }
+    assert_eq!(triangles, 12);
+    for (axis, (low, high)) in [(-0.2, 0.2), (-2.0, 0.0), (-0.5, 0.5)]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            near(min[axis], low) && near(max[axis], high),
+            "axis {axis}: {min:?} {max:?}"
+        );
+    }
+    let hook = read.node("bullethook").expect("the hook is a node");
+    let at = [hook.world[0][3], hook.world[1][3], hook.world[2][3]];
+    assert!(
+        near(at[0], 0.0) && near(at[1], -2.0) && near(at[2], 0.0),
+        "{at:?}"
+    );
+    // The FBX file's (1, 1) corner of the front face, at (0.5, -0.1, 0.25)
+    // before the adjustment, is at (0.2, 0, 0.5) after it.
+    assert!(
+        (read.meshes.iter()).any(|mesh| {
+            (mesh.positions.iter().zip(&mesh.uv1)).any(|(point, uv)| {
+                near(point[0], 0.2)
+                    && near(point[1], 0.0)
+                    && near(point[2], 0.5)
+                    && *uv == [1.0, 1.0]
+            })
+        }),
+        "the corner's texture place is the file's again"
+    );
+
+    let mut many = imported.model.clone();
+    let count = 25_000;
+    many.meshes[0].positions = (0..count * 3)
+        .map(|at| [at as f32 * 0.001, (at % 3) as f32, 0.0])
+        .collect();
+    many.meshes[0].normals = vec![[0.0, 0.0, 1.0]; count * 3];
+    many.meshes[0].uv1 = vec![[0.0, 0.0]; count * 3];
+    many.meshes[0].indices = (0..(count * 3) as u32).collect();
+    let pieces = export::meshes(&many, &Adjustment::default(), "big", |_| "big".into());
+    assert_eq!(pieces.len(), 2);
+    assert!(
+        pieces
+            .iter()
+            .all(|piece| piece.positions.len() <= export::MOST_VERTICES)
+    );
+    assert_eq!(
+        pieces
+            .iter()
+            .map(|piece| piece.triangles.len())
+            .sum::<usize>(),
+        count
+    );
+    assert_eq!(pieces[1].name, "big1");
+
+    let long = WrittenHook {
+        name: "h".repeat(32),
+        position: [0.0; 3],
+    };
+    assert!(written_with_hooks("w_box", &meshes, &[long]).is_err());
+}

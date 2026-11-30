@@ -4387,6 +4387,7 @@ name = "model_edit"
 version = "0.0.0"
 dependencies = [
  "asset_odyssey",
+ "fmt_odyssey",
  "image",
  "store",
  "toml_edit",

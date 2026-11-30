@@ -1484,6 +1484,28 @@ pub struct WrittenMesh {
 /// fit or is not ASCII, or when there are more than 65,534 meshes (a node's
 /// number has 16 bits, and the root takes 0).
 pub fn written(name: &str, meshes: &[WrittenMesh]) -> Result<(Vec<u8>, Vec<u8>), FormatError> {
+    written_with_hooks(name, meshes, &[])
+}
+
+/// A plain node of a model `written_with_hooks` lays out: a point the game
+/// finds by its name, such as a gun's `bullethook`, where its shots leave
+/// it. Its name has fewer than 32 characters.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WrittenHook {
+    pub name: String,
+    /// Its place in the model's space, meters.
+    pub position: [f32; 3],
+}
+
+/// `written`, with `hooks` as plain nodes under the root, after the meshes,
+/// each at its place in its node header. kjk reads a node's place from its
+/// header (`Model::parse`), so a hook needs no controller. The meshes and
+/// the hooks together are at most 65,534 nodes.
+pub fn written_with_hooks(
+    name: &str,
+    meshes: &[WrittenMesh],
+    hooks: &[WrittenHook],
+) -> Result<(Vec<u8>, Vec<u8>), FormatError> {
     const GEOMETRY: usize = 80;
     const MODEL: usize = 116;
     const MESH: usize = 332;
@@ -1491,13 +1513,27 @@ pub fn written(name: &str, meshes: &[WrittenMesh]) -> Result<(Vec<u8>, Vec<u8>),
     if name.len() >= 32 || !name.is_ascii() {
         return Err(unsupported(format!("{name:?} does not fit a model's name")));
     }
-    // Each mesh is a node numbered from 1. More of them than 16 bits count
-    // used to wrap round to numbers already given.
-    if meshes.len() >= usize::from(u16::MAX) {
+    // Each mesh and each hook is a node numbered from 1. More of them than
+    // 16 bits count used to wrap round to numbers already given.
+    if meshes.len() + hooks.len() >= usize::from(u16::MAX) {
         return Err(unsupported(format!(
             "{name}: {} meshes, more than a model can number",
-            meshes.len()
+            meshes.len() + hooks.len()
         )));
+    }
+    for hook in hooks {
+        if hook.name.is_empty() || hook.name.len() >= 32 || !hook.name.is_ascii() {
+            return Err(unsupported(format!(
+                "{:?} does not fit a node's name",
+                hook.name
+            )));
+        }
+        if !hook.position.iter().all(|value| value.is_finite()) {
+            return Err(unsupported(format!(
+                "{}: its place is not a number",
+                hook.name
+            )));
+        }
     }
     for mesh in meshes {
         let count = mesh.positions.len();
@@ -1563,6 +1599,7 @@ pub fn written(name: &str, meshes: &[WrittenMesh]) -> Result<(Vec<u8>, Vec<u8>),
     // The name table: the root's name, then each mesh's.
     let names: Vec<&str> = std::iter::once(name)
         .chain(meshes.iter().map(|mesh| mesh.name.as_str()))
+        .chain(hooks.iter().map(|hook| hook.name.as_str()))
         .collect();
     let table_at = data.len();
     data.resize(table_at + names.len() * 4, 0);
@@ -1677,6 +1714,15 @@ pub fn written(name: &str, meshes: &[WrittenMesh]) -> Result<(Vec<u8>, Vec<u8>),
                 put_u16(&mut data, face + 26 + side * 2, *corner);
             }
         }
+    }
+    // The hooks: plain nodes, each at its place.
+    for (index, hook) in hooks.iter().enumerate() {
+        let number = (meshes.len() + index + 1) as u16;
+        let at = node_header(&mut data, FLAG_HEADER, number, root as u32);
+        for (axis, value) in hook.position.iter().enumerate() {
+            put_f32(&mut data, at + 16 + axis * 4, *value);
+        }
+        children.push(at as u32);
     }
     // The root's children.
     let children_at = data.len();

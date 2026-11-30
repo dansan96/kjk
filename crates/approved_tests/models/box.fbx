@@ -1,0 +1,106 @@
+; FBX 7.4.0 project file
+; A box made by hand for the approved test `model_import_fbx`. It is laid
+; out as Blender's FBX writer lays out a model: Y up, in centimeters, with
+; the mesh turned -90 degrees about X and scaled 100 times, so that the
+; box's own numbers are meters with Z up. The box is 1 m along X, 0.2 m
+; along Y and 0.5 m along Z, centered on its origin. Each face maps the
+; whole texture once.
+FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 7400
+	Creator: "kjk test fixture"
+}
+GlobalSettings:  {
+	Version: 1000
+	Properties70:  {
+		P: "UpAxis", "int", "Integer", "",1
+		P: "UpAxisSign", "int", "Integer", "",1
+		P: "FrontAxis", "int", "Integer", "",2
+		P: "FrontAxisSign", "int", "Integer", "",1
+		P: "CoordAxis", "int", "Integer", "",0
+		P: "CoordAxisSign", "int", "Integer", "",1
+		P: "OriginalUpAxis", "int", "Integer", "",-1
+		P: "OriginalUpAxisSign", "int", "Integer", "",1
+		P: "UnitScaleFactor", "double", "Number", "",1
+		P: "OriginalUnitScaleFactor", "double", "Number", "",1
+	}
+}
+Objects:  {
+	Geometry: 1000, "Geometry::box", "Mesh" {
+		Vertices: *24 {
+			a: -0.5,-0.1,-0.25,0.5,-0.1,-0.25,0.5,0.1,-0.25,-0.5,0.1,-0.25,-0.5,-0.1,0.25,0.5,-0.1,0.25,0.5,0.1,0.25,-0.5,0.1,0.25
+		}
+		PolygonVertexIndex: *24 {
+			a: 0,3,2,-2,4,5,6,-8,0,1,5,-5,1,2,6,-6,2,3,7,-7,3,0,4,-8
+		}
+		GeometryVersion: 124
+		LayerElementUV: 0 {
+			Version: 101
+			Name: "UVMap"
+			MappingInformationType: "ByPolygonVertex"
+			ReferenceInformationType: "IndexToDirect"
+			UV: *8 {
+				a: 0,0,1,0,1,1,0,1
+			}
+			UVIndex: *24 {
+				a: 0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3,0,1,2,3
+			}
+		}
+		LayerElementMaterial: 0 {
+			Version: 101
+			Name: ""
+			MappingInformationType: "AllSame"
+			ReferenceInformationType: "IndexToDirect"
+			Materials: *1 {
+				a: 0
+			}
+		}
+		Layer: 0 {
+			Version: 100
+			LayerElement:  {
+				Type: "LayerElementUV"
+				TypedIndex: 0
+			}
+			LayerElement:  {
+				Type: "LayerElementMaterial"
+				TypedIndex: 0
+			}
+		}
+	}
+	Model: 2000, "Model::box", "Mesh" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Rotation", "Lcl Rotation", "", "A",-90,0,0
+			P: "Lcl Scaling", "Lcl Scaling", "", "A",100,100,100
+		}
+	}
+	Material: 3000, "Material::paint", "" {
+		Version: 102
+		ShadingModel: "phong"
+		MultiLayer: 0
+		Properties70:  {
+			P: "DiffuseColor", "Color", "", "A",1,1,1
+		}
+	}
+	Texture: 4000, "Texture::box_color", "" {
+		Type: "TextureVideoClip"
+		Version: 202
+		TextureName: "Texture::box_color"
+		FileName: "box_color.png"
+		RelativeFilename: "box_color.png"
+	}
+	Texture: 4001, "Texture::box_normal", "" {
+		Type: "TextureVideoClip"
+		Version: 202
+		TextureName: "Texture::box_normal"
+		FileName: "box_normal.png"
+		RelativeFilename: "box_normal.png"
+	}
+}
+Connections:  {
+	C: "OO",2000,0
+	C: "OO",1000,2000
+	C: "OO",3000,2000
+	C: "OP",4000,3000, "DiffuseColor"
+	C: "OP",4001,3000, "NormalMap"
+}

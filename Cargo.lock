@@ -262,6 +262,7 @@ dependencies = [
  "game",
  "launcher",
  "level_edit",
+ "model_edit",
  "net",
  "original_find",
  "ragdoll",

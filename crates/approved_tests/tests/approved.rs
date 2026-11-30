@@ -13922,3 +13922,104 @@ fn lent_powers_deduplicate_master_force_barrier_by_display_name() {
         Some(k1_master_row.to_string().as_str())
     );
 }
+
+/// `model_edit::import`, a model made in another program read into kjk's
+/// own model description for the level editor's model viewer
+/// (`docs/LEVEL-EDIT.md`, "The model viewer"), on the box in
+/// `crates/approved_tests/models/`, made by hand. No installs.
+///
+/// The box is laid out as Blender's FBX writer lays out a model: Y up, in
+/// centimeters, the mesh turned -90 degrees about X and scaled 100 times.
+/// It comes in as kjk's space has it: 1 m along X, 0.2 m along Y and 0.5 m
+/// along Z, centered on the origin. Its six square faces are 12 triangles,
+/// and each triangle faces out of the box. The file's own facts are read:
+/// who wrote it, its unit of 1 centimeter and its Y up. Its material lists
+/// both the color and the normal map it names, and draws the color, read
+/// from the PNG beside the file. The texture's top row is red, and a corner
+/// that the file places at the bottom of the texture is placed at the top
+/// row, as kjk reads images from their top row. A file that is not there
+/// is refused.
+#[test]
+fn model_import_fbx() {
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+    let imported = model_edit::import(&folder.join("box.fbx")).expect("the box imports");
+
+    assert_eq!(imported.source.creator, "kjk test fixture");
+    assert!((imported.source.unit_meters - 0.01).abs() < 1e-9);
+    assert_eq!(imported.source.up, "+Y");
+
+    let model = &imported.model;
+    assert_eq!(model.nodes.len(), 1);
+    assert_eq!(model.meshes.len(), 1);
+    let mesh = &model.meshes[0];
+    assert_eq!(mesh.indices.len(), 36, "six faces of two triangles");
+    // Four corners for each face: a face's normal and texture places are
+    // its own, so its corners are not shared with the faces beside it.
+    assert_eq!(mesh.positions.len(), 24);
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+    let (mut min, mut max) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for point in &mesh.positions {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+    for (axis, half) in [0.5, 0.1, 0.25].into_iter().enumerate() {
+        assert!(
+            near(min[axis], -half) && near(max[axis], half),
+            "axis {axis}: {min:?} {max:?}"
+        );
+    }
+    // Each triangle winds counter-clockwise seen from outside the box.
+    for triangle in mesh.indices.chunks(3) {
+        let [a, b, c] = [0, 1, 2].map(|at| mesh.positions[triangle[at] as usize]);
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let facing = [
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0],
+        ];
+        let middle = [0, 1, 2].map(|axis| (a[axis] + b[axis] + c[axis]) / 3.0);
+        let outward: f32 = (0..3).map(|axis| facing[axis] * middle[axis]).sum();
+        assert!(outward > 0.0, "a triangle faces into the box: {triangle:?}");
+    }
+    // The front face's top right corner is at the file's (1, 1) of the
+    // texture, which kjk places at (1, 0).
+    assert!(
+        (mesh.positions.iter().zip(&mesh.uv1)).any(|(point, uv)| near(point[0], 0.5)
+            && near(point[1], -0.1)
+            && near(point[2], 0.25)
+            && *uv == [1.0, 0.0]),
+        "the corner's texture place is flipped",
+    );
+
+    assert_eq!(imported.materials.len(), 1);
+    let material = &imported.materials[0];
+    assert_eq!(material.name, "paint");
+    assert_eq!(
+        material.maps,
+        vec![
+            ("DiffuseColor".to_string(), "box_color.png".to_string()),
+            ("NormalMap".to_string(), "box_normal.png".to_string()),
+        ]
+    );
+    assert_eq!(material.drawn.as_deref(), Some("import:box_color"));
+    assert_eq!(mesh.texture.as_deref(), Some("import:box_color"));
+    assert!(imported.missing.is_empty(), "{:?}", imported.missing);
+    let texture = &imported.textures["import:box_color"];
+    assert_eq!((texture.width, texture.height), (2, 2));
+    assert!(!texture.facts.alpha);
+    assert_eq!(
+        &texture.mips[0][..4],
+        &[255, 0, 0, 255],
+        "the top row is red"
+    );
+    assert_eq!(
+        &texture.mips[0][8..12],
+        &[0, 0, 255, 255],
+        "the bottom row is blue"
+    );
+
+    assert!(model_edit::import(&folder.join("no box.fbx")).is_err());
+}

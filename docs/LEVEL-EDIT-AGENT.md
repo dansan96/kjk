@@ -523,7 +523,7 @@ weight. While a body is posed, `pick` is refused and `hooks` is empty.
 them. The first model's bones are yellow, a compared model's cyan, and
 they follow the pose.
 
-`rig [k1|k2] BODY [own]` binds the first model, a model project's, to the
+`rig [k1|tsl] BODY [own]` binds the first model, a model project's, to the
 skeleton of the KOTOR body `BODY`, such as `rig k1 n_sithsoldier`. The
 game defaults to KOTOR 1. Turn the model to face +Y first (`turn z 180`
 for a model that faces −Y). The rig scales the model to the body's

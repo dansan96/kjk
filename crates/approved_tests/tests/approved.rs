@@ -14774,7 +14774,9 @@ fn model_body_written() {
 /// 0.1 m higher than the body's, so the rig carries the box's top down: it
 /// ends below 1.99 m and above 1.9 m, and the box's bottom stays within
 /// 0.1 m of the ground. The project's fits are gone after the rig, as they
-/// were of the old source.
+/// were of the old source. The same body with a `headhook` node, and no
+/// weight on a head bone, is refused: it is a body with a separate head
+/// model.
 #[test]
 fn model_rig_written() {
     use fmt_odyssey::mdl::{WrittenMesh, WrittenNode, WrittenSkin, written_tree};
@@ -14914,6 +14916,23 @@ fn model_rig_written() {
         lowest.1 > highest.1,
         "lowest {lowest:?}, highest {highest:?}"
     );
+
+    // A body whose head is a model of its own: a `headhook`, and no weight
+    // on a head bone. The rig refuses it.
+    let mut with_hook = nodes.clone();
+    with_hook.insert(4, node("headhook", Some(2), [0.0, 0.0, 0.3]));
+    let (mdl, mdx) = written_tree("c_body", "s_body", &with_hook, Some(1)).unwrap();
+    let headless = asset_odyssey::model::ModelIr::from_model(
+        &fmt_odyssey::mdl::Model::parse(&mdl, &mdx).unwrap(),
+    );
+    let refused = model_edit::rig::rigged_files(
+        &project,
+        &headless,
+        model_edit::rig::Weigher::Own,
+        &root.join("work"),
+    )
+    .unwrap_err();
+    assert!(refused.contains("separate head model"), "{refused}");
 
     std::fs::remove_dir_all(&root).unwrap();
 }

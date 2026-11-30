@@ -26,6 +26,9 @@
 //! 5. The meshes are carried from the fitted skeleton back onto the KOTOR
 //!    skeleton, as posing the fitted bones back to their rest would carry
 //!    them. The written skeleton is the KOTOR body's own.
+//!
+//! A body whose head is a model of its own, such as a party member's or
+//! the player's (`p_carthbb`, `pmbbm`), is refused (`separate_head`).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -131,6 +134,19 @@ const MOST_TURN: f32 = 40.0;
 const TIP_SHARE: f32 = 0.066;
 /// The most bones a vertex follows, as a KOTOR skin mesh has.
 const MOST_BONES: usize = 4;
+/// The node a body with a separate head hangs that head at.
+const HEAD_HOOK: &str = "headhook";
+
+/// Why a body with a separate head model is not rigged.
+pub fn separate_head(body: &str) -> String {
+    format!(
+        "{body} has a separate head model, which the game hangs at the body's headhook node. \
+         A model with its own head would show two heads on it, and the rig would scale it to \
+         the body's height without a head. Rig on a body whose own meshes include the head, \
+         such as K1's n_sithsoldier. Bodies with a separate head cannot be rigged yet."
+    )
+}
+
 /// The head's bone, which a metal helmet follows alone, and the bones of
 /// the neck it takes their weight from.
 const HEAD: &str = "head_g";
@@ -409,6 +425,14 @@ pub fn rigged_files(
             "{}: the body has no skin to take its bones from",
             body.name
         ));
+    }
+    // A body whose head is a model of its own: its skin has no weight on
+    // the head's bone, and the game hangs the head at its `headhook`.
+    let head_hangs = (body.nodes.iter()).any(|node| node.name.eq_ignore_ascii_case(HEAD_HOOK));
+    let head_weighted =
+        (weighted.iter()).any(|&node| body.nodes[node].name.eq_ignore_ascii_case(HEAD));
+    if head_hangs && !head_weighted {
+        return Err(separate_head(&body.name));
     }
 
     // 1. The body's height.

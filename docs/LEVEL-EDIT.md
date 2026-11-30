@@ -538,6 +538,33 @@ The rig goes in five steps:
    skeleton. The rigged model keeps the body's joints exactly where they
    are, because the game's animations are made for them there.
 
+A body to rig on must have its head in its own meshes, as most armored,
+alien and named characters of the games have. K1 has about 60 such bodies
+and TSL about 80, among them K1's and TSL's Sith troopers (`n_sithsoldier`),
+TSL's Sith commando (`n_sithcommando`), the Mandalorians
+(`n_mandalorian`) and Malak (`n_darthmalak`). The player's bodies, the
+party members' bodies and most common people's bodies have no head of
+their own. The game hangs a separate head model on them, at their
+`headhook` node: Carth's body `p_carthbb` takes the head `p_carthh`, and
+the player's bodies, such as `pmbbm`, take the head the player chose. K1
+has 107 such bodies and TSL has 123. The rig refuses them and says why. A
+model with its own head would show two heads on such a body, and it
+would be scaled to the body's height without its head. Bodies with a
+separate head cannot be rigged yet.
+
+After a rig, check the model in the Pose section beside the body it was
+rigged on, with the Bones shown:
+
+- In Aimed and Firing, both hands should close around the rifle. A hand
+  beside the gun means the arm does not lie along the arm bones. Fit the
+  shoulder or the elbow joint by hand and rig again.
+- In Aimed, the head should rest on the stock without bending. A helmet
+  that bends is not metal in the material's metallic map, so it was not
+  kept rigid. Fix its weights in Blender.
+- In Walking, the knees and hips should bend where the model's own
+  knees and hips are. A thigh plate that folds above the knee means the
+  knee joint stands too high or too low. Fit it by hand and rig again.
+
 The rigged model becomes the project's source, with its textures and its
 normal, roughness and metallic maps. The old source is kept in the
 project's history (`source/history/`), and the adjustment starts again

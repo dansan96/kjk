@@ -1646,7 +1646,7 @@ impl ModelView {
         Ok(())
     }
 
-    /// The `rig` command: `rig [k1|k2] BODY [own]` binds the first model, a
+    /// The `rig` command: `rig [k1|tsl] BODY [own]` binds the first model, a
     /// model project's, to the skeleton of the KOTOR body `BODY`
     /// (`model_edit::rig`), in the background. The weights are Blender's
     /// automatic weights where Blender is found, else kjk's own, and `own`
@@ -1654,8 +1654,11 @@ impl ModelView {
     /// source, and the viewer reads it again when the rig is done.
     fn rig_command(&mut self, words: &[&str]) -> Result<(), String> {
         let (game, rest) = match words {
-            ["k1", rest @ ..] => (Game::Kotor1, rest),
-            ["k2", rest @ ..] => (Game::Kotor2, rest),
+            [key, rest @ ..]
+                if matches!(Game::from_key(key), Some(Game::Kotor1 | Game::Kotor2)) =>
+            {
+                (Game::from_key(key).unwrap_or(self.rig_game), rest)
+            }
             rest => (self.rig_game, rest),
         };
         let (body, own) = match rest {
@@ -4064,11 +4067,11 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
             .on_hover_text("Bind the model to this body's skeleton.")
             .clicked()
         {
-            let game = match view.rig_game {
-                Game::Kotor2 => "k2",
-                _ => "k1",
-            };
-            asked.push(format!("rig {game} {}", view.rig_typed.trim()));
+            asked.push(format!(
+                "rig {} {}",
+                view.rig_game.key(),
+                view.rig_typed.trim()
+            ));
         }
     });
     if view.first_bones().is_some() {

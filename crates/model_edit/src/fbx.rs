@@ -133,7 +133,7 @@ fn three(values: [f64; 3]) -> Vec<Value> {
 // The binary layout.
 
 /// The array values longer than this many bytes are compressed with zlib.
-const COMPRESS_FROM: usize = 128;
+const COMPRESS_FROM: usize = 1024;
 
 fn put_value(out: &mut Vec<u8>, value: &Value) {
     let array = |out: &mut Vec<u8>, kind: u8, count: usize, bytes: Vec<u8>| {
@@ -267,6 +267,11 @@ pub struct Mesh {
     pub uv2: Vec<[f32; 2]>,
     pub triangles: Vec<[u32; 3]>,
     pub material: usize,
+    /// The bones that move the mesh's vertices: for each, its node (an
+    /// index into `Scene::nodes`) and the vertices it moves with their
+    /// weights. Empty for a mesh no bone moves. The scene's nodes as placed
+    /// are the pose the mesh is bound in.
+    pub skin: Vec<(usize, Vec<(u32, f32)>)>,
 }
 
 /// A node of the scene's tree: its name, its parent (an index into
@@ -283,6 +288,8 @@ pub struct Node {
     /// kjk's own data on the node, as custom properties (`HOOK_ROLE`,
     /// `mesh_custom`).
     pub custom: Vec<(String, Custom)>,
+    /// A bone of a skeleton: Blender makes it a bone of an armature.
+    pub bone: bool,
 }
 
 /// A custom property's value, as Blender shows it on an object.
@@ -384,6 +391,70 @@ pub struct Scene {
     pub materials: Vec<Material>,
 }
 
+/// A 4 × 4 matrix, rows first, its place in the last column.
+type Matrix4 = [[f64; 4]; 4];
+
+/// A turn (x y z w) then a place, as one matrix.
+fn place_matrix(place: [f32; 3], [x, y, z, w]: [f32; 4]) -> Matrix4 {
+    let [x, y, z, w] = [x, y, z, w].map(f64::from);
+    let length = (x * x + y * y + z * z + w * w).sqrt().max(f64::EPSILON);
+    let [x, y, z, w] = [x, y, z, w].map(|value| value / length);
+    let [px, py, pz] = place.map(f64::from);
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y - w * z),
+            2.0 * (x * z + w * y),
+            px,
+        ],
+        [
+            2.0 * (x * y + w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z - w * x),
+            py,
+        ],
+        [
+            2.0 * (x * z - w * y),
+            2.0 * (y * z + w * x),
+            1.0 - 2.0 * (x * x + y * y),
+            pz,
+        ],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
+}
+
+fn multiply(a: &Matrix4, b: &Matrix4) -> Matrix4 {
+    let mut out = [[0.0; 4]; 4];
+    for (row, out_row) in out.iter_mut().enumerate() {
+        for (column, value) in out_row.iter_mut().enumerate() {
+            *value = (0..4).map(|k| a[row][k] * b[k][column]).sum();
+        }
+    }
+    out
+}
+
+/// The inverse of a matrix that only turns and moves: its turn
+/// transposed, and its place turned back and negated.
+fn rigid_inverse(m: &Matrix4) -> Matrix4 {
+    let mut out = [[0.0; 4]; 4];
+    for row in 0..3 {
+        for column in 0..3 {
+            out[row][column] = m[column][row];
+        }
+        out[row][3] = -(0..3).map(|k| m[k][row] * m[k][3]).sum::<f64>();
+    }
+    out[3][3] = 1.0;
+    out
+}
+
+/// A matrix as FBX writes one: 16 numbers, a column at a time, so its place
+/// is the 13th to the 15th.
+fn columns(m: &Matrix4) -> Vec<f64> {
+    (0..4)
+        .flat_map(|column| (0..4).map(move |row| m[row][column]))
+        .collect()
+}
+
 /// An object's name as FBX writes it: the name, two separator bytes, and
 /// the object's class.
 fn object_name(name: &str, class: &str) -> String {
@@ -434,8 +505,25 @@ impl Scene {
         let mut count = |kind: &'static str| *counts.entry(kind).or_insert(0) += 1;
 
         let node_ids: Vec<i64> = self.nodes.iter().map(|_| id()).collect();
+        // Each node's place in the scene, its parents' turns and places
+        // over its own: the pose a skinned mesh is bound in.
+        let mut worlds: Vec<Matrix4> = Vec::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let local = place_matrix(node.translation, node.rotation);
+            let world = match node.parent.and_then(|parent| worlds.get(parent)) {
+                Some(parent) => multiply(parent, &local),
+                None => local,
+            };
+            worlds.push(world);
+        }
+        // The nodes of the bind pose, with their places.
+        let mut bind_pose: Vec<(i64, Matrix4)> = Vec::new();
         for (at, node) in self.nodes.iter().enumerate() {
-            let kind = if node.mesh.is_some() { "Mesh" } else { "Null" };
+            let kind = match (&node.mesh, node.bone) {
+                (Some(_), _) => "Mesh",
+                (None, true) => "LimbNode",
+                (None, false) => "Null",
+            };
             let place = node.translation.map(f64::from);
             let turn = euler_degrees(node.rotation);
             objects.push(
@@ -465,11 +553,95 @@ impl Scene {
             count("Model");
             let parent = node.parent.and_then(|parent| node_ids.get(parent).copied());
             links.push(link(node_ids[at], parent.unwrap_or(0)));
+            if node.bone && node.mesh.is_none() {
+                let attribute = id();
+                objects.push(
+                    Record::new(
+                        "NodeAttribute",
+                        vec![
+                            attribute.into(),
+                            object_name(&node.name, "NodeAttribute").into(),
+                            "LimbNode".into(),
+                        ],
+                    )
+                    .with(Record::new("Properties70", Vec::new()))
+                    .with(one("TypeFlags", "Skeleton")),
+                );
+                count("NodeAttribute");
+                links.push(link(attribute, node_ids[at]));
+            }
             if let Some(mesh) = &node.mesh {
                 let geometry = id();
                 objects.push(geometry_record(geometry, &node.name, mesh));
                 count("Geometry");
                 links.push(link(geometry, node_ids[at]));
+                if !mesh.skin.is_empty() {
+                    // The skin: one cluster for each bone, holding the
+                    // vertices it moves and their weights, and where the
+                    // bone and the mesh stood when the mesh was bound.
+                    let skin = id();
+                    objects.push(
+                        Record::new(
+                            "Deformer",
+                            vec![
+                                skin.into(),
+                                object_name(&node.name, "Deformer").into(),
+                                "Skin".into(),
+                            ],
+                        )
+                        .with(one("Version", 101))
+                        .with(one("Link_DeformAcuracy", 50.0)),
+                    );
+                    count("Deformer");
+                    links.push(link(skin, geometry));
+                    bind_pose.push((node_ids[at], worlds[at]));
+                    for (bone, weights) in &mesh.skin {
+                        let cluster = id();
+                        let bone_world = worlds[*bone];
+                        let to_bone = multiply(&rigid_inverse(&bone_world), &worlds[at]);
+                        objects.push(
+                            Record::new(
+                                "Deformer",
+                                vec![
+                                    cluster.into(),
+                                    object_name(&self.nodes[*bone].name, "SubDeformer").into(),
+                                    "Cluster".into(),
+                                ],
+                            )
+                            .with(one("Version", 100))
+                            .with(Record::new("UserData", vec!["".into(), "".into()]))
+                            .with(Record::new(
+                                "Indexes",
+                                vec![Value::I32s(
+                                    weights.iter().map(|(vertex, _)| *vertex as i32).collect(),
+                                )],
+                            ))
+                            .with(Record::new(
+                                "Weights",
+                                vec![Value::F64s(
+                                    weights
+                                        .iter()
+                                        .map(|(_, weight)| f64::from(*weight))
+                                        .collect(),
+                                )],
+                            ))
+                            .with(Record::new(
+                                "Transform",
+                                vec![Value::F64s(columns(&to_bone))],
+                            ))
+                            .with(Record::new(
+                                "TransformLink",
+                                vec![Value::F64s(columns(&bone_world))],
+                            )),
+                        );
+                        count("Deformer");
+                        links.push(link(cluster, skin));
+                        links.push(link(node_ids[*bone], cluster));
+                        if !bind_pose.iter().any(|(id, _)| *id == node_ids[*bone]) {
+                            bind_pose.push((node_ids[*bone], bone_world));
+                        }
+                    }
+                }
                 if let Some(&material) = material_ids.get(mesh.material) {
                     links.push(link(material, node_ids[at]));
                     used_materials[mesh.material] = true;
@@ -572,6 +744,27 @@ impl Scene {
             }
         }
 
+        if !bind_pose.is_empty() {
+            objects.push(
+                Record::new(
+                    "Pose",
+                    vec![
+                        id().into(),
+                        object_name("BindPose", "Pose").into(),
+                        "BindPose".into(),
+                    ],
+                )
+                .with(one("Type", "BindPose"))
+                .with(one("Version", 100))
+                .with(one("NbPoseNodes", bind_pose.len() as i32))
+                .with_all(bind_pose.iter().map(|(node, world)| {
+                    Record::new("PoseNode", Vec::new())
+                        .with(one("Node", *node))
+                        .with(Record::new("Matrix", vec![Value::F64s(columns(world))]))
+                })),
+            );
+            count("Pose");
+        }
         let total: i32 = counts.values().sum::<i32>() + 1;
         let mut definitions = Record::new("Definitions", Vec::new())
             .with(one("Version", 100))
@@ -754,6 +947,41 @@ fn file_safe(name: &str) -> String {
         .collect()
 }
 
+/// A skinned mesh's weights as the FBX skin has them: for each bone (a node
+/// of the model) the vertices it moves and how much. Empty for a mesh no
+/// bone moves. `nodes` is the model's node count: a joint past it is
+/// skipped.
+fn skin_of(mesh: &asset_odyssey::model::MeshIr, nodes: usize) -> Vec<(usize, Vec<(u32, f32)>)> {
+    let Some(skin) = &mesh.skin else {
+        return Vec::new();
+    };
+    let mut by_bone: BTreeMap<usize, Vec<(u32, f32)>> = BTreeMap::new();
+    for (vertex, (joints, weights)) in skin
+        .vertex_joints
+        .iter()
+        .zip(&skin.vertex_weights)
+        .enumerate()
+    {
+        for (&slot, &weight) in joints.iter().zip(weights) {
+            if weight <= 0.0 {
+                continue;
+            }
+            let Some(&bone) = skin
+                .joints
+                .get(usize::from(slot))
+                .filter(|&&bone| bone < nodes)
+            else {
+                continue;
+            };
+            by_bone
+                .entry(bone)
+                .or_default()
+                .push((vertex as u32, weight));
+        }
+    }
+    by_bone.into_iter().collect()
+}
+
 /// `name` without an image or model file's ending (`.jpg`, `.tga`, `.png`,
 /// `.dds`, `.glm` or `.md3`), as Jedi Academy names its textures and
 /// models by their paths.
@@ -867,6 +1095,7 @@ fn model_files(
             rotation: node.rotation,
             mesh: None,
             custom: Vec::new(),
+            bone: false,
         });
     }
     for mesh in &model.meshes {
@@ -915,6 +1144,7 @@ fn model_files(
             uv2: mesh.uv2.clone(),
             triangles: mesh.indices.as_chunks::<3>().0.to_vec(),
             material,
+            skin: skin_of(mesh, model.nodes.len()),
         };
         // A node keeps its first mesh. Another mesh of the same node hangs
         // under it as a node of its own.
@@ -932,8 +1162,24 @@ fn model_files(
                 rotation: [0.0, 0.0, 0.0, 1.0],
                 mesh: Some(built),
                 custom: mesh_custom(mesh),
+                bone: false,
             });
         }
+    }
+    // The nodes that move a skinned mesh are bones, and so is each node
+    // above one, up to the model's own node.
+    let mut bones = vec![false; scene.nodes.len()];
+    for node in &scene.nodes {
+        for &(bone, _) in node.mesh.iter().flat_map(|mesh| &mesh.skin) {
+            let mut at = Some(bone);
+            while let Some(index) = at.filter(|&index| index != 0 && !bones[index]) {
+                bones[index] = true;
+                at = scene.nodes[index].parent;
+            }
+        }
+    }
+    for (node, bone) in scene.nodes.iter_mut().zip(bones) {
+        node.bone = bone && node.mesh.is_none();
     }
     // A node with no mesh, named as the games name their hooks, is a hook.
     for node in &mut scene.nodes {
@@ -965,6 +1211,7 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
         rotation: [0.0, 0.0, 0.0, 1.0],
         mesh: None,
         custom: Vec::new(),
+        bone: false,
     });
     let maps = crate::map_images(&source)?;
     let mut material_of: BTreeMap<String, usize> = BTreeMap::new();
@@ -977,7 +1224,8 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
                     .find(|material| material.drawn.as_deref() == Some(key.as_str()));
                 let stem = file_safe(key.strip_prefix(crate::TEXTURE_PREFIX).unwrap_or(&key));
                 let mut slots = Vec::new();
-                if let Some(texture) = imported.textures.get(&key) {
+                let plain = format!("{}{}", crate::TEXTURE_PREFIX, crate::PLAIN_TEXTURE);
+                if let Some(texture) = imported.textures.get(&key).filter(|_| key != plain) {
                     let file = format!("{stem}.png");
                     files.push((file.clone(), texture_png(texture, false)?));
                     slots.push((Slot::Color, file));
@@ -1036,6 +1284,7 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
             uv2: Vec::new(),
             triangles: mesh.indices.as_chunks::<3>().0.to_vec(),
             material,
+            skin: Vec::new(),
         };
         scene.nodes.push(Node {
             name: format!("{}_mesh{number}", project.name),
@@ -1044,6 +1293,7 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
             rotation: [0.0, 0.0, 0.0, 1.0],
             mesh: Some(built),
             custom: mesh_custom(mesh),
+            bone: false,
         });
     }
     for (name, point) in &project.hooks {
@@ -1054,6 +1304,7 @@ pub fn project_files(project: &ModelProject) -> Result<Vec<(String, Vec<u8>)>, S
             rotation: [0.0, 0.0, 0.0, 1.0],
             mesh: None,
             custom: vec![(ROLE.to_string(), Custom::Text(HOOK_ROLE.to_string()))],
+            bone: false,
         });
     }
     files.insert(0, (project_file(&project.name), scene.fbx()));

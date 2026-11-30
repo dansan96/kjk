@@ -417,8 +417,37 @@ exporting a model for kjk, or the hooks and settings are lost.
 
 The file is binary FBX 7.4, in meters with Z up, as the KOTOR games are.
 Blender shows the model at its true size and the right way up. Blender
-5.3 reads it with both of its FBX importers. A model's skeleton comes as
-empty objects for now, not as an armature with skin weights. A game's
+5.3 reads it with both of its FBX importers.
+
+A KOTOR body, such as K1's Sith trooper `n_sithsoldier`, is written with
+its skeleton and its skin. The nodes that move its meshes, and every node
+above them, are bones, and Blender makes them one armature. Each mesh is
+bound to the armature with its weights, as the game binds it, so turning
+a bone in Blender moves the vertices it moves in the game. That is how a
+new body is rigged by hand on KOTOR's own skeleton:
+
+1. Export the KOTOR body as FBX and import it into Blender.
+2. Import the new body, turn and scale it to stand where the KOTOR body
+   stands, and delete the KOTOR body's meshes.
+3. Bind the new body to the armature, for example with Blender's
+   automatic weights (Parent > With Automatic Weights), and fix the
+   weights where they need it.
+4. Export with Custom Properties ticked, and open the file in the viewer.
+
+When the viewer reads an FBX file with an armature, it keeps the bones
+under their names, with their parents and places, and each mesh keeps its
+weights for them: at most four bones for each vertex, their weights made
+to add up to one. Bones named `..._end`, which Blender's FBX export adds
+at the end of each chain, are left out. A scale on the armature, which
+Blender's export adds for its centimeters, is taken out of the bones'
+places, so they stay in meters. A model read from FBX keeps its skin in
+the viewer. Writing it into the game as a skinned KOTOR body comes with
+the auto-rig, later.
+
+A mesh whose texture is missing, because its material names none or the
+file is not found, is drawn in plain light grey, so the model still
+shows. The panel lists a missing file. An export writes such a mesh with
+no texture. A game's
 model in the FBX is the creator's own copy for their work: it must not be
 shared. That holds for Jedi Academy's models too. In a script, `edit
 export fbx [FOLDER]` writes the file.

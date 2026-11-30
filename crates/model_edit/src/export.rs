@@ -222,7 +222,13 @@ pub fn files(
     // Each texture key the meshes use, in the order they use them, with
     // its name.
     let mut names: Vec<(String, String)> = Vec::new();
-    for key in (imported.model.meshes.iter()).filter_map(|mesh| mesh.texture.clone()) {
+    // The plain stand-in of a mesh without a texture is no texture of the
+    // model: such a mesh is written with none.
+    let plain = format!("{}{}", crate::TEXTURE_PREFIX, crate::PLAIN_TEXTURE);
+    for key in (imported.model.meshes.iter())
+        .filter_map(|mesh| mesh.texture.clone())
+        .filter(|key| *key != plain)
+    {
         if !names.iter().any(|(known, _)| *known == key) {
             let name = match names.len() {
                 0 => settings.texture.clone(),

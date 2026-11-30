@@ -14052,6 +14052,153 @@ fn model_fbx_written() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// `model_edit::fbx::game_files` and `model_edit::import`, a skinned KOTOR
+/// model through FBX and back (`docs/LEVEL-EDIT.md`, "Exporting to FBX"),
+/// made by hand with no installs. It is the ground of rigging a model by
+/// hand in Blender on KOTOR's skeleton.
+///
+/// The model has a bone `bone_a` 1 m above its node, and under it a bone
+/// `bone_b` 0.5 m further along Y, turned a quarter about Z. Its mesh has
+/// four vertices: the first moved by `bone_a` alone, the second by
+/// `bone_b` alone, the third by both half and half, and the fourth by
+/// `bone_a` a quarter and `bone_b` three quarters. Read back, the two bones
+/// are there with their parents (the model's node, then `bone_a`) and their
+/// places (1 m up, and 1 m up and 0.5 m along Y), and each vertex is moved
+/// by the same bones with the same weights, within 0.0001.
+#[test]
+fn model_fbx_skin_written() {
+    use asset_odyssey::model::{IDENTITY, MeshIr, ModelIr, NodeIr, SkinIr};
+
+    let quarter = std::f32::consts::FRAC_1_SQRT_2;
+    let node =
+        |name: &str, parent: Option<usize>, translation: [f32; 3], rotation: [f32; 4]| NodeIr {
+            name: name.to_string(),
+            parent,
+            translation,
+            rotation,
+            world: IDENTITY,
+            animated: false,
+        };
+    let positions = vec![
+        [0.0, 0.0, 1.0],
+        [0.0, 0.5, 1.0],
+        [0.1, 0.25, 1.0],
+        [0.2, 0.4, 1.0],
+    ];
+    let model = ModelIr {
+        name: "c_test".to_string(),
+        supermodel: None,
+        nodes: vec![
+            node("c_test", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0]),
+            node("bone_a", Some(0), [0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]),
+            node(
+                "bone_b",
+                Some(1),
+                [0.0, 0.5, 0.0],
+                [0.0, 0.0, quarter, quarter],
+            ),
+        ],
+        meshes: vec![MeshIr {
+            node: 0,
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uv1: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            positions: positions.clone(),
+            uv2: Vec::new(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: None,
+            lightmap: None,
+            transparency_hint: 0,
+            skinned: true,
+            shadow: true,
+            self_illum: [0.0; 3],
+            alpha: 1.0,
+            ambient: [1.0; 3],
+            diffuse: [1.0; 3],
+            uv_scroll: None,
+            skin: Some(SkinIr {
+                joints: vec![1, 2],
+                inverse_binds: vec![IDENTITY; 2],
+                rest_inverse_binds: vec![IDENTITY; 2],
+                vertex_joints: vec![[0, 0, 0, 0], [1, 0, 0, 0], [0, 1, 0, 0], [0, 1, 0, 0]],
+                vertex_weights: vec![
+                    [1.0, 0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.5, 0.5, 0.0, 0.0],
+                    [0.25, 0.75, 0.0, 0.0],
+                ],
+            }),
+            dangly: None,
+            referenced: false,
+        }],
+        lights: Vec::new(),
+        emitters: Vec::new(),
+        animations: Vec::new(),
+        animation_scale: 1.0,
+        affected_by_fog: true,
+        refusals: Vec::new(),
+        folded: Vec::new(),
+    };
+    let files = model_edit::fbx::game_files(&model, &std::collections::BTreeMap::new()).unwrap();
+    let root = std::env::temp_dir().join(format!("kjk-model-fbx-skin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    model_edit::export::write(&root, &files).unwrap();
+    let read = model_edit::import(&root.join("c_test.fbx")).unwrap();
+
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    let nodes = &read.model.nodes;
+    let index = |name: &str| nodes.iter().position(|node| node.name == name).unwrap();
+    let (a, b) = (index("bone_a"), index("bone_b"));
+    assert_eq!(nodes[a].parent, Some(0));
+    assert_eq!(nodes[b].parent, Some(a));
+    let place = |at: usize| [0, 1, 2].map(|row| nodes[at].world[row][3]);
+    assert!(
+        place(a)
+            .iter()
+            .zip([0.0, 0.0, 1.0])
+            .all(|(x, y)| near(*x, y)),
+        "{:?}",
+        place(a)
+    );
+    assert!(
+        place(b)
+            .iter()
+            .zip([0.0, 0.5, 1.0])
+            .all(|(x, y)| near(*x, y)),
+        "{:?}",
+        place(b)
+    );
+
+    let mesh = &read.model.meshes[0];
+    let skin = mesh.skin.as_ref().expect("the mesh is skinned");
+    // Each vertex's weight for a bone, by the bone's node.
+    let weight = |vertex: usize, bone: usize| -> f32 {
+        (0..4)
+            .filter(|&k| skin.joints[usize::from(skin.vertex_joints[vertex][k])] == bone)
+            .map(|k| skin.vertex_weights[vertex][k])
+            .sum()
+    };
+    for (point, (weight_a, weight_b)) in
+        positions
+            .iter()
+            .zip([(1.0, 0.0), (0.0, 1.0), (0.5, 0.5), (0.25, 0.75)])
+    {
+        let vertex = (mesh.positions.iter())
+            .position(|at| (0..3).all(|axis| near(at[axis], point[axis])))
+            .expect("each vertex comes back");
+        assert!(
+            near(weight(vertex, a), weight_a),
+            "{point:?}: {}",
+            weight(vertex, a)
+        );
+        assert!(
+            near(weight(vertex, b), weight_b),
+            "{point:?}: {}",
+            weight(vertex, b)
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// `model_edit::fbx::game_files`, a KOTOR model written as FBX, read back
 /// with `model_edit::import` (`docs/LEVEL-EDIT.md`, "Exporting to FBX"). The
 /// model is made by hand, with no installs: a root node, a node `body`

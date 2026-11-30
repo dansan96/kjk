@@ -29,6 +29,9 @@ use asset_odyssey::texture::{Encoding, TextureFacts, TextureIr};
 /// What a texture key of an imported model starts with, so it never names
 /// a game's texture.
 pub const TEXTURE_PREFIX: &str = "import:";
+/// The name of the plain light grey texture a mesh without one is drawn
+/// with, after `TEXTURE_PREFIX`.
+pub const PLAIN_TEXTURE: &str = "plain";
 
 /// A model read from a file of another program.
 pub struct Imported {
@@ -145,6 +148,62 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         });
     }
 
+    // The skeleton: each bone of the file, and each node a skin binds,
+    // after the model's own node. A bone Blender adds at the end of a chain
+    // (named `_end`) moves nothing and is left out.
+    let mut skeleton: Vec<(u32, NodeIr)> = Vec::new();
+    let mut worlds: Vec<ufbx::Matrix> = vec![identity_matrix()];
+    let binds: std::collections::HashSet<u32> = (scene.skin_clusters.iter())
+        .filter_map(|cluster| cluster.bone_node.as_ref().map(|bone| bone.element.typed_id))
+        .collect();
+    for node in scene.nodes.iter() {
+        let name: &str = node.element.name.as_ref();
+        let is_bone = node.bone.is_some() || binds.contains(&node.element.typed_id);
+        if !is_bone || node.is_root || name.to_ascii_lowercase().ends_with("_end") {
+            continue;
+        }
+        // The nearest node above it in the skeleton, else the model's node.
+        let mut parent = 0;
+        let mut above = node.parent.as_ref();
+        while let Some(up) = above {
+            if let Some(at) = skeleton
+                .iter()
+                .position(|(id, _)| *id == up.element.typed_id)
+            {
+                parent = at + 1;
+                break;
+            }
+            above = up.parent.as_ref();
+        }
+        // Without its scale: Blender's FBX export scales an armature 100
+        // times (its centimeters), which would shrink every bone's place in
+        // its parent. The places stay in meters, as the model's are.
+        let world = without_scale(&node.node_to_world);
+        let local = ufbx::matrix_to_transform(&ufbx::matrix_mul(
+            &ufbx::matrix_invert(&worlds[parent]),
+            &world,
+        ));
+        let (t, q) = (local.translation, local.rotation);
+        skeleton.push((
+            node.element.typed_id,
+            NodeIr {
+                name: name.to_string(),
+                parent: Some(parent),
+                translation: [t.x as f32, t.y as f32, t.z as f32],
+                rotation: [q.x as f32, q.y as f32, q.z as f32, q.w as f32],
+                world: rows(&world),
+                animated: true,
+            },
+        ));
+        worlds.push(world);
+    }
+    let bone_of = |id: u32| {
+        skeleton
+            .iter()
+            .position(|(bone, _)| *bone == id)
+            .map(|at| at + 1)
+    };
+
     let mut meshes = Vec::new();
     let mut hooks = Vec::new();
     for node in scene.nodes.iter() {
@@ -172,7 +231,34 @@ pub fn import(path: &Path) -> Result<Imported, String> {
                 .and_then(|material| drawn_by_material.get(&material.element.typed_id))
                 .cloned()
                 .flatten();
-            let mut built = part_mesh(mesh, part, &to_world, &normals_to_world, texture);
+            // The skin's clusters as the mesh's joints: each cluster's bone
+            // node, and its bind (the bone's place, inverted, as the
+            // vertices are in the model's space).
+            let skin = mesh.skin_deformers.first().map(|skin| {
+                let joints: Vec<Option<usize>> = (skin.clusters.iter())
+                    .map(|cluster| {
+                        cluster
+                            .bone_node
+                            .as_ref()
+                            .and_then(|bone| bone_of(bone.element.typed_id))
+                    })
+                    .collect();
+                (skin.as_ref(), joints)
+            });
+            let mut built = part_mesh(
+                mesh,
+                part,
+                (&to_world, &normals_to_world),
+                texture,
+                skin.as_ref()
+                    .map(|(skin, joints)| (*skin, joints.as_slice())),
+            );
+            if let Some(found) = &mut built.skin {
+                found.inverse_binds = (found.joints.iter())
+                    .map(|&joint| rows(&ufbx::matrix_invert(&worlds[joint])))
+                    .collect();
+                found.rest_inverse_binds = found.inverse_binds.clone();
+            }
             // A KOTOR mesh's own settings, where kjk's FBX export wrote
             // them (`fbx::mesh_custom`).
             if let Some(color) = text(fbx::SELF_ILLUM) {
@@ -201,6 +287,31 @@ pub fn import(path: &Path) -> Result<Imported, String> {
     if meshes.is_empty() {
         return Err(format!("{shown}: no mesh with faces"));
     }
+    // A mesh with no texture, because its material names none or its file
+    // was not found, is drawn with a plain light grey one. The game draws no
+    // mesh whose texture did not load (`kjk_game::material::mesh_drawn`), so
+    // without it the model would not show at all. `missing` still names a
+    // file that was not found.
+    if meshes.iter().any(|mesh| mesh.texture.is_none()) {
+        let key = format!("{TEXTURE_PREFIX}{PLAIN_TEXTURE}");
+        textures.insert(
+            key.clone(),
+            TextureIr {
+                width: 1,
+                height: 1,
+                encoding: Encoding::Rgba8,
+                mips: vec![vec![200, 200, 200, 255]],
+                cube: false,
+                frames: 1,
+                facts: TextureFacts::default(),
+                faces: Vec::new(),
+                frame_mips: Vec::new(),
+            },
+        );
+        for mesh in meshes.iter_mut().filter(|mesh| mesh.texture.is_none()) {
+            mesh.texture = Some(key.clone());
+        }
+    }
 
     let stem = path.file_stem().map_or_else(
         || "imported".to_string(),
@@ -212,14 +323,16 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         model: ModelIr {
             name: stem.clone(),
             supermodel: None,
-            nodes: vec![NodeIr {
+            nodes: std::iter::once(NodeIr {
                 name: stem,
                 parent: None,
                 translation: [0.0; 3],
                 rotation: [0.0, 0.0, 0.0, 1.0],
                 world: IDENTITY,
                 animated: false,
-            }],
+            })
+            .chain(skeleton.into_iter().map(|(_, node)| node))
+            .collect(),
             meshes,
             lights: Vec::new(),
             emitters: Vec::new(),
@@ -249,10 +362,30 @@ pub fn import(path: &Path) -> Result<Imported, String> {
 fn part_mesh(
     mesh: &ufbx::Mesh,
     part: &ufbx::MeshPart,
-    to_world: &ufbx::Matrix,
-    normals_to_world: &ufbx::Matrix,
+    (to_world, normals_to_world): (&ufbx::Matrix, &ufbx::Matrix),
     texture: Option<String>,
+    skin: Option<(&ufbx::SkinDeformer, &[Option<usize>])>,
 ) -> MeshIr {
+    // The mesh's joints: the model nodes its skin's clusters bind, each
+    // once, and each cluster's place among them.
+    let mut joints: Vec<usize> = Vec::new();
+    let slot_of: Vec<Option<u16>> = skin.map_or_else(Vec::new, |(_, clusters)| {
+        (clusters.iter())
+            .map(|joint| {
+                let joint = (*joint)?;
+                let slot = joints
+                    .iter()
+                    .position(|known| *known == joint)
+                    .unwrap_or_else(|| {
+                        joints.push(joint);
+                        joints.len() - 1
+                    });
+                u16::try_from(slot).ok()
+            })
+            .collect()
+    });
+    let mut vertex_joints: Vec<[u16; 4]> = Vec::new();
+    let mut vertex_weights: Vec<[f32; 4]> = Vec::new();
     let mut built = MeshIr {
         node: 0,
         positions: Vec::new(),
@@ -315,12 +448,109 @@ fn part_mesh(
                     .push([place.x as f32, place.y as f32, place.z as f32]);
                 built.normals.push(normal.map(|part| part as f32));
                 built.uv1.push(uv);
+                if let Some((skin, _)) = skin {
+                    // The four bones that move the vertex most, their
+                    // weights made to add up to one.
+                    let vertex = mesh.vertex_position.indices[at] as usize;
+                    let mut found: Vec<(u16, f32)> = (skin.vertices.get(vertex).into_iter())
+                        .flat_map(|vertex| {
+                            let begin = vertex.weight_begin as usize;
+                            (begin..begin + vertex.num_weights as usize)
+                                .filter_map(|at| skin.weights.get(at))
+                        })
+                        .filter_map(|weight| {
+                            let slot = (*slot_of.get(weight.cluster_index as usize)?)?;
+                            Some((slot, weight.weight as f32))
+                        })
+                        .collect();
+                    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    found.truncate(4);
+                    let total: f32 = found.iter().map(|(_, weight)| weight).sum();
+                    let (mut slots, mut weights) = ([0u16; 4], [0f32; 4]);
+                    for (k, (slot, weight)) in found.into_iter().enumerate() {
+                        slots[k] = slot;
+                        weights[k] = if total > 0.0 { weight / total } else { 0.0 };
+                    }
+                    vertex_joints.push(slots);
+                    vertex_weights.push(weights);
+                }
                 (built.positions.len() - 1) as u32
             });
             built.indices.push(vertex);
         }
     }
+    if skin.is_some() && !joints.is_empty() {
+        built.skinned = true;
+        built.skin = Some(asset_odyssey::model::SkinIr {
+            joints,
+            // Filled in by `import`, which knows the bones' places.
+            inverse_binds: Vec::new(),
+            rest_inverse_binds: Vec::new(),
+            vertex_joints,
+            vertex_weights,
+        });
+    }
     built
+}
+
+/// `m` with each of its first three columns made one long: its turn and
+/// place, without its scale.
+fn without_scale(m: &ufbx::Matrix) -> ufbx::Matrix {
+    let unit = |x: f64, y: f64, z: f64| {
+        let length = (x * x + y * y + z * z).sqrt();
+        if length > 0.0 {
+            (x / length, y / length, z / length)
+        } else {
+            (x, y, z)
+        }
+    };
+    let (m00, m10, m20) = unit(m.m00, m.m10, m.m20);
+    let (m01, m11, m21) = unit(m.m01, m.m11, m.m21);
+    let (m02, m12, m22) = unit(m.m02, m.m12, m.m22);
+    ufbx::Matrix {
+        m00,
+        m10,
+        m20,
+        m01,
+        m11,
+        m21,
+        m02,
+        m12,
+        m22,
+        m03: m.m03,
+        m13: m.m13,
+        m23: m.m23,
+    }
+}
+
+/// `IDENTITY` as ufbx keeps a matrix.
+fn identity_matrix() -> ufbx::Matrix {
+    ufbx::Matrix {
+        m00: 1.0,
+        m10: 0.0,
+        m20: 0.0,
+        m01: 0.0,
+        m11: 1.0,
+        m21: 0.0,
+        m02: 0.0,
+        m12: 0.0,
+        m22: 1.0,
+        m03: 0.0,
+        m13: 0.0,
+        m23: 0.0,
+    }
+}
+
+/// A ufbx matrix as the games keep one: rows first, the place in the last
+/// column.
+fn rows(m: &ufbx::Matrix) -> asset_odyssey::model::Matrix {
+    let r = |value: f64| value as f32;
+    [
+        [r(m.m00), r(m.m01), r(m.m02), r(m.m03)],
+        [r(m.m10), r(m.m11), r(m.m12), r(m.m13)],
+        [r(m.m20), r(m.m21), r(m.m22), r(m.m23)],
+        [0.0, 0.0, 0.0, 1.0],
+    ]
 }
 
 /// A texture's file name, without its folders.

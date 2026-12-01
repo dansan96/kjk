@@ -413,7 +413,7 @@ each with its `name` and `length`.
 fits (`fits`), each with its `joint`, its `turn` (a quaternion, x y z w),
 its `offset` (meters) and its `scale`. `rig` says whether a rig is
 running (`running`), and the
-Rig section's `game` and `body`. `shown` is the box of everything shown.
+Rig tab's `game` and `body`. `shown` is the box of everything shown.
 `orbit` is the camera: the point it turns around (`target`), its angle
 around that point from the X axis (`yaw`) and its height angle (`pitch`),
 both in degrees, and its distance in meters. `catalog` counts the models
@@ -473,7 +473,10 @@ its source names) and `export also NAME...` (more names the model is exported
 under) set the export. `export also variants` fills in the games' models
 of the same name with other digits at its end, and says which. It needs
 the games' model lists, which take about 20 seconds to read after the
-viewer opens. `export also none` clears the names. Then `export mod
+viewer opens. `export also none` clears the names. `export suggest
+model|texture|supermodel|also` shows the names suggested under that
+field, as typing in it does, for a `shot`. `textures` in `live.json`
+gives how many textures of each game the suggestions know. Then `export mod
 [FOLDER]` or `export level PROJECT` starts the export on a thread of its
 own (`docs/LEVEL-EDIT.md`, "Exporting a model"). `exporting` in
 `live.json` is true until it ends. Then `message` says how many files it
@@ -503,8 +506,15 @@ check` takes a model project's model through Blender with no window and
 back, and compares it with itself. It runs in the background: when
 `exporting` is false, `message` says whether the model came back
 unchanged, with the triangles matched and the largest differences. `project create NAME` keeps the model from a file as a model
-project (`docs/LEVEL-EDIT.md`, "Model projects"), and from then on each
-adjustment is saved in it at once. A model's `project` in `live.json`
+project (`docs/LEVEL-EDIT.md`, "Model projects"). Later changes
+(adjustment, hooks, joint fits, export settings) are held until `save`,
+and `unsaved` in `live.json` says whether some are. `save NAME` with
+another name keeps the model as a new project of that name, and the
+viewer then shows it. `open project NAME` shows a project in the place of
+every model shown, and is refused while there are unsaved changes. A
+`rig` and taking Blender's file write the project themselves. `close`
+and `picker` from the agent link do not ask, and unsaved changes are
+lost. A model's `project` in `live.json`
 gives the project's `name` and `folder`, or is null. `compare project
 NAME` and `--models project NAME` show a project. Each frames the camera
 again, as a change of models does.
@@ -534,9 +544,75 @@ walking and running, the raise for `aimed`, a shot and its kick for
 and `clip at SECONDS` stop, start and stand that motion too, and the
 `clip` entry of `live.json` gives its time and `length`.
 
+`active MODEL` makes a model the active one, by its number in the list
+(1 for the first) or by its name. The active model moves to the front of
+the list, so it is model 1 from then on, and the others keep their order
+after it. The panel's tabs, the gizmo, `mesh`, `rig`, `save` and the
+adjustment commands all work on the active model. The adjustment
+commands need it to be a model from a file. `active` is refused while the
+active model has changes not saved. `tab model`, `tab transform`, `tab
+mesh`, `tab rig` and `tab export` show that tab of the panel, for a
+`shot`.
+
 `bones on` draws the bones of each body shown, and `bones off` hides
 them. The first model's bones are yellow, a compared model's cyan, and
 they follow the pose.
+
+`wireframe on` draws the first model's triangles as lines over it, and
+`wireframe off` hides them. The wireframe is drawn only while the model
+stands at rest, with no pose and no clip.
+
+The `mesh` commands edit the first model's mesh. The first model must be
+one from a file or a model project. `mesh edit on` turns editing on. It
+lets go of a pose and a clip, and turns the wireframe on. `mesh edit off`
+turns editing off and lets go of the selection. Every other `mesh`
+command, except `mesh soft`, is refused while editing is off. While editing is
+on, `hold` and `clip` are refused, except `hold off`, `clip off` and
+`clip pause`. `rig` and taking Blender's file are refused while the mesh
+has edits not saved. The
+commands are named `mesh`, not `edit`, because the kjk console puts
+`edit` in front of every command it sends to the editor.
+
+- `mesh select all` selects every vertex, `mesh select none` selects
+  none, and `mesh select invert` selects every vertex that was not
+  selected instead of those that were.
+- `mesh select linked` grows the selection by one step. It adds every
+  vertex that shares a triangle's edge with a selected vertex. Vertices
+  at the same place count as one, so a seam in the texture does not stop
+  it. Each call grows the selection one step more.
+- `mesh select at X Y` adds what a click at that place in the window
+  picks, in the window's logical pixels. On a triangle, that is the
+  triangle nearest the camera. A place near one of its corners picks that
+  vertex alone, and any other place in it picks its three corners. Off
+  every triangle, it picks the vertex within 8 pixels, if there is one.
+- `mesh select near X Y Z RADIUS` adds every vertex within `RADIUS`
+  meters of the point (`X`, `Y`, `Z`), in the scene's meters with Z up.
+- `mesh select box X0 Y0 X1 Y1` adds every vertex whose place in the
+  window is inside that box, in the window's logical pixels, through the
+  model as the camera sees it.
+- `mesh move X Y Z` moves the selection by that many meters.
+  `mesh turn x|y|z DEGREES` turns it about its middle around that axis.
+  `mesh scale FACTOR` scales it about its middle, from 0.01 to 100.
+- `mesh soft RADIUS` sets the soft selection, from 0 to 1 meter. A
+  vertex that is not selected but lies within that distance of a
+  selected one moves part of the way with each move, turn or scale: all
+  of the way next to the selection, and none at the radius. 0 turns the
+  soft selection off.
+- `mesh delete` deletes every triangle whose three corners are all
+  selected, and lets go of the selection.
+
+Each `mesh select` answers with how many vertices are selected. `undo`
+takes back a move, turn, scale or delete. The `mesh` entry of
+`live.json` gives `wireframe`, `editing`, `selected` (the number of
+vertices selected), `soft` (the soft selection's radius), `middle` (the
+selection's middle in the scene, or null) and `edited` (whether the mesh
+has edits not saved). An edit counts as a change not saved. `save` then
+writes the edited model as the project's new source. The old source is
+kept in the project's history, and the project's adjustment, hooks and
+joint fits stay as they are. A rigged model keeps its skeleton and its
+weights. A model from a file is made a model project first, as `save
+NAME` does for any change. A model with every triangle deleted is not
+saved.
 
 `clip NAME` plays the KOTOR clip of that name in a loop, on every body
 shown that has it (its own clips and its supermodels'). It lets go of a
@@ -573,8 +649,8 @@ gizmo then moves it instead of the model. `joint off` lets go of it.
 DEGREES` turns it, and `joint NAME scale FACTOR` scales it (0.1 to 10),
 each about where it stands, with every joint under it carried along.
 `joint NAME reset` takes the joint's fit away, and `joint reset` takes
-every fit away. `undo` takes the last change back. The fits are saved in
-the project's `model.toml` at once. The next `rig` binds the model to
+every fit away. `undo` takes the last change back. The fits are kept in
+the project's `model.toml` once it is saved. The next `rig` binds the model to
 the fitted joints, carries it back onto the KOTOR skeleton, says how many
 joints were fitted by hand, and clears the fits. Only a model project's
 joints can be fitted, and not while a body is posed.

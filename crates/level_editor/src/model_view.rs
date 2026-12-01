@@ -73,7 +73,7 @@ const NAME_SHOWN: usize = 28;
 const MUZZLE_DEPTH: f32 = 0.02;
 /// A hook's marker's size, as a part of the shown box's largest side.
 const MARKER_SIZE: f32 = 0.06;
-/// The largest scale the Adjust section gives a model.
+/// The largest scale the Transform tab gives a model.
 const MOST_SCALE: f32 = 1000.0;
 /// How many installed models the Compare field suggests at most.
 const SUGGESTIONS: usize = 12;
@@ -90,6 +90,17 @@ const UNDO_MOST: usize = 100;
 /// The farthest the cursor may move between the left button going down and
 /// coming up, in pixels, for a click rather than a drag (`pick_clicks`).
 const CLICK_MOST: f32 = 4.0;
+/// Why a pose or a clip is refused while the mesh is edited.
+const EDITING_AT_REST: &str =
+    "The mesh is edited at rest. Choose Object in the top bar to pose the model or play a clip.";
+/// How near a click must be to a vertex to select it (logical pixels).
+const VERTEX_NEAR: f32 = 8.0;
+/// How near a click on a triangle must be to one of its corners to select
+/// that corner alone: the corner's share of the click's place, from 0 at
+/// the far edge to 1 at the corner.
+const CORNER_SHARE: f32 = 0.75;
+/// The most selected vertices drawn as dots.
+const DOTS_MOST: usize = 20_000;
 /// How far Next frame moves a KOTOR clip (seconds): a frame at 30 frames a
 /// second, as the games' clips are keyed.
 const CLIP_FRAME_S: f32 = 1.0 / 30.0;
@@ -666,8 +677,9 @@ enum CompareFrom {
     Project,
 }
 
-/// What the catalog's thread sends: one game's models.
-type CatalogRead = std::sync::mpsc::Receiver<(Game, Vec<Listed>)>;
+/// What the catalog's thread sends: one game's models and its textures'
+/// names.
+type CatalogRead = std::sync::mpsc::Receiver<(Game, Vec<Listed>, Vec<String>)>;
 
 /// Every installed game's models, read on a thread of their own, for the
 /// names the Compare field suggests.
@@ -675,6 +687,8 @@ type CatalogRead = std::sync::mpsc::Receiver<(Game, Vec<Listed>)>;
 struct Catalog {
     read: Option<std::sync::Mutex<CatalogRead>>,
     models: Vec<(Game, Vec<Listed>)>,
+    /// Each KOTOR game's textures, by name: its TPC and TGA files.
+    textures: Vec<(Game, Vec<String>)>,
 }
 
 impl Catalog {
@@ -690,29 +704,113 @@ impl Catalog {
                         .and_then(|index| {
                             vfs::resolver::Resolver::base(game, &index, TextureQuality::High).ok()
                         });
-                    if let Some(base) = base
-                        && send.send((game, model_list::kotor_shared(&base))).is_err()
-                    {
-                        return;
+                    if let Some(base) = base {
+                        let mut textures = base.names(fmt_odyssey::ResType::TPC);
+                        textures.extend(base.names(fmt_odyssey::ResType::TGA));
+                        textures.sort();
+                        textures.dedup();
+                        if send
+                            .send((game, model_list::kotor_shared(&base), textures))
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
                 if let Ok(stack) = kjk_game::viewer_ja::stack(&discovery) {
                     let files = kjk_game::viewer_ja::Files::new(&stack);
                     // The viewer may have closed; nothing then waits for it.
-                    let _ = send.send((Game::JediAcademy, model_list::ja(files.names())));
+                    let _ =
+                        send.send((Game::JediAcademy, model_list::ja(files.names()), Vec::new()));
                 }
             });
         Catalog {
             read: started.ok().map(|_| std::sync::Mutex::new(read)),
             models: Vec::new(),
+            textures: Vec::new(),
         }
     }
 
     fn take(&mut self) {
         let Some(read) = &self.read else { return };
         if let Ok(read) = read.lock() {
-            self.models.extend(read.try_iter());
+            for (game, models, textures) in read.try_iter() {
+                self.models.push((game, models));
+                self.textures.push((game, textures));
+            }
         }
+    }
+
+    /// Up to `most` names of KOTOR 1's and KOTOR 2's models, or of their
+    /// textures, that hold `search`, each with what to show beside it: the
+    /// games that have it and, for a model, its kind and who wears it. A
+    /// name that starts with `search` comes first. With `supermodels`, a
+    /// model whose name starts with `s_`, as the games' supermodels do,
+    /// comes before the others.
+    fn kotor_names(
+        &self,
+        search: &str,
+        textures: bool,
+        supermodels: bool,
+        most: usize,
+    ) -> Vec<(String, String)> {
+        let search = search.to_ascii_lowercase();
+        let short = |game: Game| match game {
+            Game::Kotor1 => "K1",
+            Game::Kotor2 => "TSL",
+            Game::JediAcademy => "JA",
+        };
+        // Each name found: its games, and its kind and wearers.
+        let mut found: BTreeMap<String, (Vec<&str>, String)> = BTreeMap::new();
+        if textures {
+            for (game, names) in &self.textures {
+                for name in names.iter().filter(|name| name.contains(&search)) {
+                    found.entry(name.clone()).or_default().0.push(short(*game));
+                }
+            }
+        } else {
+            for (game, models) in self
+                .models
+                .iter()
+                .filter(|(game, _)| *game != Game::JediAcademy)
+            {
+                for model in models {
+                    let by_label = model.label.to_ascii_lowercase().contains(&search);
+                    if !model.name.contains(&search) && !by_label {
+                        continue;
+                    }
+                    let entry = found.entry(model.name.clone()).or_default();
+                    entry.0.push(short(*game));
+                    if entry.1.is_empty() {
+                        let labels: Vec<&str> = model.label.split_whitespace().take(1).collect();
+                        entry.1 = match labels.is_empty() {
+                            true => model.kind.single().to_string(),
+                            false => format!("{}, {}", model.kind.single(), labels.join(", ")),
+                        };
+                    }
+                }
+            }
+        }
+        let mut names: Vec<(String, (Vec<&str>, String))> = found.into_iter().collect();
+        names.sort_by_key(|(name, _)| {
+            (
+                supermodels && !name.starts_with("s_"),
+                !name.starts_with(&search),
+                !name.contains(&search),
+                name.len(),
+                name.clone(),
+            )
+        });
+        (names.into_iter().take(most))
+            .map(|(name, (games, about))| {
+                let games = games.join(", ");
+                let shown = match about.is_empty() {
+                    true => games,
+                    false => format!("{about}, {games}"),
+                };
+                (name, shown)
+            })
+            .collect()
     }
 
     /// Up to `most` models of `game` whose names hold `search`.
@@ -747,6 +845,16 @@ impl Catalog {
 /// The viewer's state.
 #[derive(Resource)]
 pub struct ModelView {
+    /// The Properties tab shown in the panel.
+    tab: Tab,
+    /// Whether the window that adds a model is open.
+    adding: bool,
+    /// The Export field last typed in or clicked, whose names are
+    /// suggested under it (`export_suggestions`).
+    export_suggest: Option<ExportField>,
+    /// The last names suggested, for the field, the text and the number of
+    /// games the catalog had read, so they are not looked up every frame.
+    suggested: Option<(SuggestKey, Vec<(String, String)>)>,
     /// The model opened, then the model it is compared with, if any.
     parts: Vec<Part>,
     layout: Layout,
@@ -758,7 +866,7 @@ pub struct ModelView {
     /// models or of layout, and the grid to build again for it.
     pending: Option<LoadedScene>,
     grid_stale: bool,
-    /// The Adjust section's fields: the scale and the point for the origin
+    /// The Transform tab's fields: the scale and the point for the origin
     /// as typed.
     scale_typed: f32,
     origin_typed: [f32; 3],
@@ -790,6 +898,17 @@ pub struct ModelView {
     headless: bool,
     /// Back to the picker, asked for this frame.
     to_picker: bool,
+    /// The first model's project has changes not saved yet (`save`).
+    unsaved: bool,
+    /// The project name the top bar's field was last filled with, so it is
+    /// filled again when another project is shown.
+    name_for: Option<String>,
+    /// Leaving asked for while changes are not saved: the question shown
+    /// (`unsaved_dialog`) until the user answers.
+    leaving: Option<Leaving>,
+    /// A model project the user asked to delete, until they confirm or
+    /// cancel: its name and folder.
+    deleting: Option<(String, std::path::PathBuf)>,
     /// The character that holds the first model in its right hand, read
     /// the first time it is asked for (`held_pose`).
     holder: Option<Holder>,
@@ -809,6 +928,28 @@ pub struct ModelView {
     guns: BTreeMap<&'static str, Part>,
     /// Whether the bones of each body shown are drawn (`bones on`).
     show_bones: bool,
+    /// Whether the first model's triangles are drawn as a wireframe over it
+    /// (`wireframe on`).
+    show_wireframe: bool,
+    /// The wireframe is to be built again (`wire_lines`).
+    wire_stale: bool,
+    /// Whether the first model's mesh is being edited (`mesh edit on`):
+    /// clicks select its vertices, and the gizmo moves them.
+    editing: bool,
+    /// The vertices selected for editing, each a mesh of the first model and
+    /// a vertex of it.
+    selection: std::collections::BTreeSet<(usize, u32)>,
+    /// How far around the selection the edits reach, fading out (meters).
+    /// 0 for none.
+    soft_radius: f32,
+    /// A drag of the gizmo on the selection: its move, turn and scale as the
+    /// drag has it now. Applied when the drag ends (`end_mesh_drag`).
+    mesh_drag: Option<JointFit>,
+    /// The first model's mesh was edited since it was last saved.
+    mesh_edited: bool,
+    /// Where a left drag in the view began, for a box selection, in the
+    /// window's logical pixels.
+    box_from: Option<Vec2>,
     /// The KOTOR clip each body shown plays, by name (`clip NAME`), while
     /// one does.
     clip: Option<String>,
@@ -895,12 +1036,79 @@ pub struct ModelView {
 /// A body's motion: its frames, each node in its parent's space.
 type Frames = Vec<Vec<(Vec3, Quat)>>;
 
+/// Where the viewer goes once the question about changes not saved is
+/// answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaving {
+    ToPicker,
+    Quit,
+}
+
+/// What the Export suggestions were found for: the field, the text typed,
+/// and how many games' lists the catalog held.
+type SuggestKey = (ExportField, String, usize);
+
+/// A field of the Export part that suggests names as it is typed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExportField {
+    Model,
+    Texture,
+    Supermodel,
+    Also,
+}
+
+/// A tab of the panel's Properties, each for one kind of work on the first
+/// model.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tab {
+    /// The model's size, counts, file and textures.
+    Model,
+    /// Its scale, turn, origin and hooks.
+    Transform,
+    /// Editing its vertices and triangles.
+    Mesh,
+    /// Binding it to a KOTOR skeleton.
+    Rig,
+    /// Writing it as FBX or as a mod.
+    Export,
+}
+
+impl Tab {
+    const ALL: [Tab; 5] = [Tab::Model, Tab::Transform, Tab::Mesh, Tab::Rig, Tab::Export];
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Model => "Model",
+            Tab::Transform => "Transform",
+            Tab::Mesh => "Mesh",
+            Tab::Rig => "Rig",
+            Tab::Export => "Export",
+        }
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Tab::Model => "model",
+            Tab::Transform => "transform",
+            Tab::Mesh => "mesh",
+            Tab::Rig => "rig",
+            Tab::Export => "export",
+        }
+    }
+}
+
+/// A mesh's vertices, normals and triangles, kept for `undo`.
+type MeshCopy = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>);
+
 /// What a change left behind, for `undo`: the model's adjustment before it,
 /// or the project's joint fits before it.
 #[derive(Debug, Clone)]
 enum Undo {
     Adjust(Adjust),
     Fits(Vec<JointFit>),
+    /// The first model's meshes before an edit: each mesh's vertices,
+    /// normals and triangles.
+    Mesh(Vec<MeshCopy>),
 }
 
 /// The gizmo's tools, as the level editor's.
@@ -1018,6 +1226,10 @@ pub fn open(
         link: None,
         headless: false,
         to_picker: false,
+        unsaved: false,
+        name_for: None,
+        leaving: None,
+        deleting: None,
         holder: None,
         hold: None,
         held: None,
@@ -1025,6 +1237,14 @@ pub fn open(
         posers: BTreeMap::new(),
         guns: BTreeMap::new(),
         show_bones: false,
+        show_wireframe: false,
+        wire_stale: true,
+        editing: false,
+        selection: std::collections::BTreeSet::new(),
+        soft_radius: 0.0,
+        mesh_drag: None,
+        mesh_edited: false,
+        box_from: None,
         clip: None,
         clip_playing: false,
         motion: Vec::new(),
@@ -1058,6 +1278,10 @@ pub fn open(
         rig_game: Game::Kotor1,
         rig_head_typed: String::new(),
         rig_head_new: false,
+        tab: Tab::Model,
+        adding: false,
+        export_suggest: None,
+        suggested: None,
     };
     if let Some(at) = view.adjustable() {
         view.scale_typed = view.parts[at].adjust.scale;
@@ -1356,6 +1580,7 @@ impl ModelView {
         }
         let scene = self.compose();
         self.bones = bones_of(&scene);
+        self.wire_stale = true;
         self.motion = self.motion_targets(&scene);
         self.shown = Facts::of(&scene);
         self.orbit = self.framing();
@@ -1558,10 +1783,12 @@ impl ModelView {
             .collect()
     }
 
-    /// The model shown from a file, the one the Adjust section fits: the
-    /// first of them, by its place in `parts`.
+    /// The model the Transform tab and the gizmo fit: the first model, the
+    /// active one, while it is from a file. None for a game's model.
     fn adjustable(&self) -> Option<usize> {
-        (self.parts.iter()).position(|part| matches!(part.from, From::File { .. }))
+        (self.parts.first())
+            .filter(|part| matches!(part.from, From::File { .. }))
+            .map(|_| 0)
     }
 
     /// The model from a file adjusted by `change`, which takes the model and
@@ -1572,7 +1799,7 @@ impl ModelView {
     ) -> Result<(), String> {
         let at = self
             .adjustable()
-            .ok_or("only a model from a file can be adjusted, and none is shown")?;
+            .ok_or("Only a model from a file can be adjusted. Make one the active model first (active NUMBER).")?;
         let other = (self.parts.iter().enumerate())
             .find(|(index, _)| *index != at)
             .map(|(_, part)| part);
@@ -1602,10 +1829,11 @@ impl ModelView {
         }
         let part = &mut self.parts[at];
         part.set_adjust(adjust);
-        let saved = match &mut part.project {
+        let saved: Result<(), String> = match &mut part.project {
             Some(project) => {
                 project.adjust = adjust.to_saved();
-                project.save()
+                self.unsaved = true;
+                Ok(())
             }
             None => Ok(()),
         };
@@ -1622,7 +1850,7 @@ impl ModelView {
     /// last change of its scale, turn or origin. The camera stays where it
     /// is.
     fn undo(&mut self) -> Result<(), String> {
-        let at = (self.adjustable()).ok_or("only a model from a file can be adjusted")?;
+        let at = (self.adjustable()).ok_or("Only a model from a file can be adjusted. Make one the active model first (active NUMBER).")?;
         let was = self.undo.pop().ok_or("Nothing to undo.")?;
         self.drag = None;
         self.joint_drag = None;
@@ -1631,7 +1859,12 @@ impl ModelView {
             Undo::Fits(was) => {
                 let project = (self.parts[at].project.as_mut()).ok_or("no model project")?;
                 project.fits = was;
-                project.save()
+                self.unsaved = true;
+                Ok(())
+            }
+            Undo::Mesh(was) => {
+                self.restore_meshes(was);
+                Ok(())
             }
         }
     }
@@ -1687,9 +1920,9 @@ impl ModelView {
         if project.fits == was {
             return Ok(());
         }
-        let saved = project.save();
+        self.unsaved = true;
         self.remember(Undo::Fits(was));
-        saved.map_err(|why| format!("Failed to save project: {why}"))
+        Ok(())
     }
 
     /// The gizmo's drag of the picked joint ended: its fit saved.
@@ -1723,11 +1956,10 @@ impl ModelView {
                 .and_then(|part| part.project.as_mut())
                 .ok_or("Only a model project's joints can be fitted. Create a project first.")?;
             let was = std::mem::take(&mut project.fits);
-            let saved = project.save();
             if !was.is_empty() {
+                self.unsaved = true;
                 self.remember(Undo::Fits(was));
             }
-            saved?;
             return Ok(Some(
                 "Every joint stands where the skeleton has it again.".into(),
             ));
@@ -1833,8 +2065,104 @@ impl ModelView {
         project.save()?;
         let folder = project.folder.display().to_string();
         part.project = Some(project);
+        self.unsaved = false;
+        self.name_for = Some(name.to_string());
+        self.project_typed = name.to_string();
         self.load_export();
         Ok(format!("Model project {name} created in {folder}."))
+    }
+
+    /// The `open project NAME` command: the model project `name` shown in
+    /// the place of every model shown. Refused while the first model's
+    /// project has changes not saved.
+    fn open_project(&mut self, name: &str) -> Result<(), String> {
+        if self.has_changes() {
+            return Err(
+                "Save or undo the changes first: the project has changes not saved.".into(),
+            );
+        }
+        let part = Part::from_project(name)?;
+        self.parts = vec![part];
+        self.undo.clear();
+        self.name_for = None;
+        self.load_export();
+        self.message = None;
+        self.recompose();
+        Ok(())
+    }
+
+    /// A model project deleted: its folder removed, after the user
+    /// confirmed it (`delete_dialog`). Refused for a project shown.
+    fn delete_project(&mut self, name: &str, folder: &std::path::Path) -> Result<String, String> {
+        let shown = (self.parts.iter()).any(|part| {
+            part.project
+                .as_ref()
+                .is_some_and(|project| project.name == name)
+        });
+        if shown {
+            return Err(format!(
+                "{name} is shown. Remove it from the view before deleting it."
+            ));
+        }
+        std::fs::remove_dir_all(folder)
+            .map_err(|error| format!("Failed to delete {name}: {error}"))?;
+        Ok(format!("Deleted the model project {name}."))
+    }
+
+    /// The `save` command: the first model's project written as it is now,
+    /// or with `name` other than its own, kept as a new project of that
+    /// name (`ModelProject::save_as`), which the viewer then shows. The
+    /// project it was copied from stays as it was last saved. For a model
+    /// no project keeps, a new project of that name (`create_project`).
+    fn save_project(&mut self, name: Option<&str>) -> Result<String, String> {
+        let part = self.parts.first().ok_or("no model is shown")?;
+        let Some(project) = part.project.clone() else {
+            let name = name
+                .map(str::to_string)
+                .unwrap_or_else(|| self.project_typed.trim().to_string());
+            let said = self.create_project(&name)?;
+            if self.mesh_edited {
+                // Until the edits are written, the project has changes.
+                self.unsaved = true;
+                let edits = self.write_edits()?;
+                self.unsaved = false;
+                return Ok(format!("{said} {edits}"));
+            }
+            return Ok(said);
+        };
+        let name = name.unwrap_or(&project.name).trim().to_string();
+        if name == project.name {
+            project.save()?;
+            let edits = match self.mesh_edited {
+                true => format!(" {}", self.write_edits()?),
+                false => String::new(),
+            };
+            self.unsaved = false;
+            return Ok(format!("Saved the model project {name}.{edits}"));
+        }
+        let root = model_edit::project::root(|var| std::env::var(var).ok())
+            .ok_or("no folder for model projects: set KJK_MODEL_PROJECTS or KJK_HOME")?;
+        let copied = project.save_as(&root, &name)?;
+        let edited = self.mesh_edited;
+        let folder = copied.folder.display().to_string();
+        self.parts[0].project = Some(copied);
+        self.parts[0].name = self.parts[0].project.as_ref().map_or_else(
+            || self.parts[0].name.clone(),
+            |project| project.source_path().display().to_string(),
+        );
+        self.name_for = Some(name.clone());
+        self.project_typed = name.clone();
+        self.load_export();
+        let edits = match edited {
+            true => format!(" {}", self.write_edits()?),
+            false => String::new(),
+        };
+        self.unsaved = false;
+        Ok(format!(
+            "Saved as the new model project {name} in {folder}. The project {} stays as it was \
+             last saved.{edits}",
+            project.name
+        ))
     }
 
     /// The Export section's fields from the project's export settings, and
@@ -1860,8 +2188,12 @@ impl ModelView {
     fn saved_for_export(&mut self) -> Result<(ModelProject, ExportSettings), String> {
         let settings = self.export_typed.clone();
         let project = self.project_mut()?;
+        let changed = project.export != settings;
         project.export = settings.clone();
-        project.save()?;
+        if changed {
+            self.unsaved = true;
+        }
+        let project = self.project_mut()?;
         Ok((project.clone(), settings))
     }
 
@@ -1941,6 +2273,12 @@ impl ModelView {
             ["own"] => true,
             _ => return Err(usage.into()),
         };
+        if self.mesh_edited {
+            return Err(
+                "Save or undo the mesh edits first. The rig reads the project's saved source."
+                    .into(),
+            );
+        }
         let part = self.parts.first().ok_or("no model is shown")?;
         let project = (part.project.clone())
             .ok_or("Only a model project can be rigged. Create a project first.")?;
@@ -2120,7 +2458,7 @@ impl ModelView {
     /// (`watch_blender`).
     fn open_in_blender(&mut self, folder: Option<String>) -> Result<(), String> {
         let blender = self.blender().ok_or(
-            "Blender was not found. Type the path of its program in the FBX section, or send \
+            "Blender was not found. Type the path of its program in the Export tab, or send \
              `blender path PATH`.",
         )?;
         let (folder, files, path) = self.fbx_job(folder)?;
@@ -2162,6 +2500,12 @@ impl ModelView {
     /// model is replaced in the viewer by the file, to be kept as a new
     /// project. What to say when it is done.
     fn import_blender(&mut self) -> Result<String, String> {
+        if self.mesh_edited {
+            return Err(
+                "Save or undo the mesh edits first. Blender's file takes the place of the model."
+                    .into(),
+            );
+        }
         let watch = self
             .watch
             .as_mut()
@@ -2192,6 +2536,9 @@ impl ModelView {
         let history = project.take_new_source(&file, &imported.texture_files, hooks)?;
         self.parts[0] = Part::from_project(&project.name)?;
         self.undo.clear();
+        self.selection.clear();
+        // Taking Blender's file wrote the project.
+        self.unsaved = false;
         self.recompose_in_place();
         let after = (self.parts[0].facts.size(), self.parts[0].facts.triangles);
         let size = |size: Vec3| format!("{:.3} × {:.3} × {:.3} m", size.x, size.y, size.z);
@@ -2353,6 +2700,20 @@ impl ModelView {
             },
             ["export", "shine", on @ ("on" | "off")] => {
                 self.export_typed.shine = *on == "on";
+                Ok(None)
+            }
+            ["export", "suggest", field] => {
+                self.export_suggest = Some(match *field {
+                    "model" => ExportField::Model,
+                    "texture" => ExportField::Texture,
+                    "supermodel" => ExportField::Supermodel,
+                    "also" => ExportField::Also,
+                    other => {
+                        return Some(Err(format!(
+                            "export suggest: {other} is not model, texture, supermodel or also"
+                        )));
+                    }
+                });
                 Ok(None)
             }
             ["export", "supermodel", "source"] => {
@@ -2579,15 +2940,11 @@ impl ModelView {
         self.markers_stale = true;
         let part = &mut self.parts[at];
         let hooks = part.saved_hooks();
-        match &mut part.project {
-            Some(project) => {
-                project.hooks = hooks;
-                project
-                    .save()
-                    .map_err(|why| format!("Failed to save project: {why}"))
-            }
-            None => Ok(()),
+        if let Some(project) = &mut part.project {
+            project.hooks = hooks;
+            self.unsaved = true;
         }
+        Ok(())
     }
 
     /// Each hook of the model from a file: its name and where it is shown,
@@ -2776,6 +3133,9 @@ impl ModelView {
     /// `clip off` stops, `clip pause` and `clip play` stop and start the
     /// clip where it is, and `clip at SECONDS` stands it at that time.
     fn clip_command(&mut self, words: &[&str]) -> Result<(), String> {
+        if self.editing && !matches!(words, ["off"] | ["pause"]) {
+            return Err(EDITING_AT_REST.into());
+        }
         match words {
             ["off"] => {
                 if self.clip.take().is_some() {
@@ -2828,6 +3188,693 @@ impl ModelView {
             }
         }
         Ok(())
+    }
+
+    /// The first model's model, while it is one from a file that can be
+    /// edited: shown at rest (no pose, no clip, not in a hand).
+    fn editable_model(&self) -> Option<&asset_odyssey::model::ModelIr> {
+        let part = self.parts.first()?;
+        let rest = self.hold.is_none() && self.clip.is_none() && self.held.is_none();
+        (rest && matches!(part.from, From::File { .. }))
+            .then(|| part.scene.models.first().map(|placed| &placed.ir))
+            .flatten()
+    }
+
+    /// Where each mesh of the first model is in the scene: the part's
+    /// frame, its placement (its adjustment), and the mesh's node.
+    fn mesh_places(&self) -> Vec<Mat4> {
+        let Some(part) = self.parts.first() else {
+            return Vec::new();
+        };
+        let Some(placed) = part.scene.models.first() else {
+            return Vec::new();
+        };
+        let place = self.part_frame(0) * kjk_game::scene::placement(placed);
+        (placed.ir.meshes.iter())
+            .map(|mesh| {
+                let node = placed
+                    .ir
+                    .nodes
+                    .get(mesh.node)
+                    .map_or(Mat4::IDENTITY, |node| to_mat4(&node.world));
+                place * node
+            })
+            .collect()
+    }
+
+    /// The first model's vertices in the scene, mesh by mesh.
+    fn scene_vertices(&self) -> Vec<Vec<Vec3>> {
+        let Some(model) = self.editable_model() else {
+            return Vec::new();
+        };
+        let places = self.mesh_places();
+        (model.meshes.iter().zip(&places))
+            .map(|(mesh, place)| {
+                (mesh.positions.iter())
+                    .map(|point| place.transform_point3(Vec3::from_array(*point)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// A copy of the first model's meshes, for `undo`.
+    fn copy_meshes(&self) -> Vec<MeshCopy> {
+        (self.parts.first())
+            .and_then(|part| part.scene.models.first())
+            .map_or_else(Vec::new, |placed| {
+                (placed.ir.meshes.iter())
+                    .map(|mesh| {
+                        (
+                            mesh.positions.clone(),
+                            mesh.normals.clone(),
+                            mesh.indices.clone(),
+                        )
+                    })
+                    .collect()
+            })
+    }
+
+    /// Whether the first model has changes not saved: to its project, or
+    /// to its mesh (`mesh_edited`), which a failed save may leave behind.
+    fn has_changes(&self) -> bool {
+        self.unsaved || self.mesh_edited
+    }
+
+    /// The first model's meshes set back to `was`.
+    fn restore_meshes(&mut self, was: Vec<MeshCopy>) {
+        if let Some(placed) = self
+            .parts
+            .first_mut()
+            .and_then(|part| part.scene.models.first_mut())
+        {
+            for (mesh, (positions, normals, indices)) in placed.ir.meshes.iter_mut().zip(was) {
+                mesh.positions = positions;
+                mesh.normals = normals;
+                mesh.indices = indices;
+            }
+        }
+        self.selection.retain(|&(mesh, vertex)| {
+            (self.parts.first())
+                .and_then(|part| part.scene.models.first())
+                .and_then(|placed| placed.ir.meshes.get(mesh))
+                .is_some_and(|found| (vertex as usize) < found.positions.len())
+        });
+        self.mesh_edited = true;
+        self.unsaved = true;
+        self.recompose_in_place();
+    }
+
+    /// The middle of the selection in the scene.
+    fn selection_middle(&self) -> Option<Vec3> {
+        let points = self.scene_vertices();
+        let mut sum = Vec3::ZERO;
+        let mut count = 0.0;
+        for &(mesh, vertex) in &self.selection {
+            if let Some(point) = points.get(mesh).and_then(|mesh| mesh.get(vertex as usize)) {
+                sum += *point;
+                count += 1.0;
+            }
+        }
+        (count > 0.0).then(|| sum / count)
+    }
+
+    /// The selection grown by one step: every vertex that shares a
+    /// triangle's edge with a selected vertex, and every vertex at the same
+    /// place as one of those (across a seam in the texture). Each call grows
+    /// it one step more.
+    fn select_linked(&mut self) {
+        let Some(model) = self.editable_model() else {
+            return;
+        };
+        let mut grown = self.selection.clone();
+        for (at, mesh) in model.meshes.iter().enumerate() {
+            let count = mesh.positions.len();
+            // Vertices at one place, as one.
+            let mut first: std::collections::HashMap<[u32; 3], u32> =
+                std::collections::HashMap::new();
+            let mut one_of = Vec::with_capacity(count);
+            for (vertex, point) in mesh.positions.iter().enumerate() {
+                one_of.push(
+                    *first
+                        .entry(point.map(f32::to_bits))
+                        .or_insert(vertex as u32),
+                );
+            }
+            let mut neighbours: Vec<Vec<u32>> = vec![Vec::new(); count];
+            for corners in mesh.indices.as_chunks::<3>().0 {
+                let [a, b, c] =
+                    corners.map(|corner| one_of.get(corner as usize).copied().unwrap_or(corner));
+                for (from, to) in [(a, b), (b, c), (c, a)] {
+                    if (from as usize) < count && (to as usize) < count {
+                        neighbours[from as usize].push(to);
+                        neighbours[to as usize].push(from);
+                    }
+                }
+            }
+            let mut seen = vec![false; count];
+            let chosen: Vec<u32> = (self.selection.iter())
+                .filter(|(mesh, _)| *mesh == at)
+                .filter_map(|&(_, vertex)| one_of.get(vertex as usize).copied())
+                .collect();
+            for vertex in chosen {
+                seen[vertex as usize] = true;
+                for next in &neighbours[vertex as usize] {
+                    seen[*next as usize] = true;
+                }
+            }
+            for (vertex, root) in one_of.iter().enumerate() {
+                if seen[*root as usize] {
+                    grown.insert((at, vertex as u32));
+                }
+            }
+        }
+        self.selection = grown;
+    }
+
+    /// The selection moved, turned and scaled about its middle as `fit`
+    /// says, in the scene's space. A vertex within `soft_radius` of the
+    /// selection moves part of the way, all the way close to it and none at
+    /// the radius. Kept for `undo`.
+    fn transform_selection(&mut self, fit: &JointFit) -> Result<(), String> {
+        let middle = self.selection_middle().ok_or("No vertex is selected.")?;
+        let change = fit_about(fit, middle);
+        let points = self.scene_vertices();
+        let places = self.mesh_places();
+        let chosen: Vec<Vec3> = (self.selection.iter())
+            .filter_map(|&(mesh, vertex)| points.get(mesh)?.get(vertex as usize).copied())
+            .collect();
+        let radius = self.soft_radius;
+        // The selected points, in cells as large as the radius, to find the
+        // nearest quickly.
+        let cell = |point: Vec3| (point / radius.max(1e-4)).floor().as_ivec3();
+        let mut cells: std::collections::HashMap<IVec3, Vec<Vec3>> =
+            std::collections::HashMap::new();
+        if radius > 0.0 {
+            for point in &chosen {
+                cells.entry(cell(*point)).or_default().push(*point);
+            }
+        }
+        let nearest = |point: Vec3| -> f32 {
+            let at = cell(point);
+            let mut best = f32::MAX;
+            for x in -1..=1 {
+                for y in -1..=1 {
+                    for z in -1..=1 {
+                        if let Some(found) = cells.get(&(at + IVec3::new(x, y, z))) {
+                            for other in found {
+                                best = best.min(other.distance(point));
+                            }
+                        }
+                    }
+                }
+            }
+            best
+        };
+        let before = self.copy_meshes();
+        let selection = self.selection.clone();
+        let placed = (self.parts.first_mut())
+            .and_then(|part| part.scene.models.first_mut())
+            .ok_or("no model is shown")?;
+        for (at, mesh) in placed.ir.meshes.iter_mut().enumerate() {
+            let place = places.get(at).copied().unwrap_or(Mat4::IDENTITY);
+            let back = place.inverse();
+            let whole = back * change * place;
+            let turn = Mat3::from_mat4(whole);
+            for (vertex, position) in mesh.positions.iter_mut().enumerate() {
+                let share = if selection.contains(&(at, vertex as u32)) {
+                    1.0
+                } else if radius > 0.0 {
+                    let scene = place.transform_point3(Vec3::from_array(*position));
+                    let distance = nearest(scene);
+                    if distance >= radius {
+                        continue;
+                    }
+                    let near = 1.0 - (distance / radius).powi(2);
+                    near * near
+                } else {
+                    continue;
+                };
+                let from = Vec3::from_array(*position);
+                let to = whole.transform_point3(from);
+                *position = from.lerp(to, share).to_array();
+                if share >= 1.0
+                    && let Some(normal) = mesh.normals.get_mut(vertex)
+                {
+                    *normal = (turn * Vec3::from_array(*normal))
+                        .normalize_or(Vec3::Z)
+                        .to_array();
+                }
+            }
+        }
+        self.remember(Undo::Mesh(before));
+        self.mesh_edited = true;
+        self.unsaved = true;
+        self.recompose_in_place();
+        Ok(())
+    }
+
+    /// The gizmo's drag of the selection ended: the selection moved as the
+    /// drag left it.
+    fn end_mesh_drag(&mut self) {
+        if let Some(fit) = self.mesh_drag.take()
+            && let Err(why) = self.transform_selection(&fit)
+        {
+            self.message = Some(why);
+        }
+    }
+
+    /// Every triangle whose three corners are selected taken away. Kept for
+    /// `undo`. What to say.
+    fn delete_selected(&mut self) -> Result<String, String> {
+        if self.selection.is_empty() {
+            return Err("No vertex is selected.".into());
+        }
+        let before = self.copy_meshes();
+        let selection = self.selection.clone();
+        let placed = (self.parts.first_mut())
+            .and_then(|part| part.scene.models.first_mut())
+            .ok_or("no model is shown")?;
+        let mut gone = 0;
+        for (at, mesh) in placed.ir.meshes.iter_mut().enumerate() {
+            let kept: Vec<u32> = (mesh.indices.as_chunks::<3>().0.iter())
+                .filter(|corners| {
+                    !corners
+                        .iter()
+                        .all(|corner| selection.contains(&(at, *corner)))
+                })
+                .flatten()
+                .copied()
+                .collect();
+            gone += (mesh.indices.len() - kept.len()) / 3;
+            mesh.indices = kept;
+        }
+        if gone == 0 {
+            return Err("No triangle has all three corners selected.".into());
+        }
+        self.remember(Undo::Mesh(before));
+        self.selection.clear();
+        self.mesh_edited = true;
+        self.unsaved = true;
+        self.recompose_in_place();
+        Ok(format!("Deleted {gone} triangles."))
+    }
+
+    /// The vertices whose places in the window (logical pixels) are inside
+    /// the box from `a` to `b`, seen through the camera of the last frame.
+    fn vertices_in_box(&self, a: Vec2, b: Vec2) -> Vec<(usize, u32)> {
+        let Some((camera, eye)) = &self.camera else {
+            return Vec::new();
+        };
+        let (low, high) = (a.min(b), a.max(b));
+        let corner = viewport_corner(camera);
+        let mut found = Vec::new();
+        for (at, points) in self.scene_vertices().iter().enumerate() {
+            for (vertex, point) in points.iter().enumerate() {
+                if let Ok(spot) = camera.world_to_viewport(eye, game_to_bevy() * *point) {
+                    let spot = spot + corner;
+                    if spot.cmpge(low).all() && spot.cmple(high).all() {
+                        found.push((at, vertex as u32));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// What a click at `at` in the window (logical pixels) selects. On a
+    /// triangle, the one nearest the camera: its corner, where the click is
+    /// near one (`CORNER_SHARE`), or else all three of its corners. Off
+    /// every triangle, the vertex nearest to the click within
+    /// `VERTEX_NEAR`, if any.
+    fn picked_at(&self, at: Vec2) -> Vec<(usize, u32)> {
+        let Some((camera, eye)) = self.camera.as_ref() else {
+            return Vec::new();
+        };
+        let Some(model) = self.editable_model() else {
+            return Vec::new();
+        };
+        let corner = viewport_corner(camera);
+        let from = eye.translation();
+        let mut best: Option<(f32, usize, [u32; 3], [f32; 3])> = None;
+        for (mesh_at, points) in self.scene_vertices().iter().enumerate() {
+            let spots: Vec<Option<(Vec2, f32)>> = (points.iter())
+                .map(|point| {
+                    let seen = game_to_bevy() * *point;
+                    let spot = camera.world_to_viewport(eye, seen).ok()?;
+                    Some((spot + corner, from.distance(seen)))
+                })
+                .collect();
+            let Some(mesh) = model.meshes.get(mesh_at) else {
+                continue;
+            };
+            for corners in mesh.indices.as_chunks::<3>().0 {
+                let Some([(a, da), (b, db), (c, dc)]) = (corners.iter())
+                    .map(|corner| spots.get(*corner as usize).copied().flatten())
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(|found| <[(Vec2, f32); 3]>::try_from(found).ok())
+                else {
+                    continue;
+                };
+                // Where the click lies in the triangle, as shares of its
+                // corners. All three are 0 or more inside it.
+                let area = (b - a).perp_dot(c - a);
+                if area.abs() < 1e-6 {
+                    continue;
+                }
+                let wb = (at - a).perp_dot(c - a) / area;
+                let wc = (b - a).perp_dot(at - a) / area;
+                let wa = 1.0 - wb - wc;
+                if wa < 0.0 || wb < 0.0 || wc < 0.0 {
+                    continue;
+                }
+                let depth = wa * da + wb * db + wc * dc;
+                if best.is_none_or(|(known, ..)| depth < known) {
+                    best = Some((depth, mesh_at, *corners, [wa, wb, wc]));
+                }
+            }
+        }
+        if let Some((_, mesh, corners, shares)) = best {
+            let (most, share) = (shares.iter().enumerate())
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or((0, 0.0), |(at, share)| (at, *share));
+            return match share >= CORNER_SHARE {
+                true => vec![(mesh, corners[most])],
+                false => corners.iter().map(|corner| (mesh, *corner)).collect(),
+            };
+        }
+        self.vertex_at(at).into_iter().collect()
+    }
+
+    /// The selection after a click that picked `picked` (`picked_at`).
+    /// Without Shift, the picked vertices alone, or none where nothing was
+    /// picked. With Shift, the picked vertices added, or taken away where
+    /// all of them were selected already.
+    fn click_select(&mut self, picked: Vec<(usize, u32)>, shift: bool) {
+        if !shift {
+            self.selection = picked.into_iter().collect();
+        } else if picked.iter().all(|found| self.selection.contains(found)) {
+            for found in &picked {
+                self.selection.remove(found);
+            }
+        } else {
+            self.selection.extend(picked);
+        }
+    }
+
+    /// The vertex nearest to `at` in the window (logical pixels), within
+    /// `VERTEX_NEAR`, the one nearest to the camera where several are.
+    fn vertex_at(&self, at: Vec2) -> Option<(usize, u32)> {
+        let (camera, eye) = self.camera.as_ref()?;
+        let corner = viewport_corner(camera);
+        let from = eye.translation();
+        let mut best: Option<((usize, u32), f32, f32)> = None;
+        for (mesh, points) in self.scene_vertices().iter().enumerate() {
+            for (vertex, point) in points.iter().enumerate() {
+                let seen = game_to_bevy() * *point;
+                let Ok(spot) = camera.world_to_viewport(eye, seen) else {
+                    continue;
+                };
+                let off = (spot + corner).distance(at);
+                if off > VERTEX_NEAR {
+                    continue;
+                }
+                let depth = from.distance(seen);
+                let better = best.is_none_or(|(_, best_off, best_depth)| {
+                    depth < best_depth - 0.01 || (depth < best_depth + 0.01 && off < best_off)
+                });
+                if better {
+                    best = Some(((mesh, vertex as u32), off, depth));
+                }
+            }
+        }
+        best.map(|(found, ..)| found)
+    }
+
+    /// The `mesh` command, for editing the first model's mesh: `mesh edit
+    /// on|off`, `mesh select all|none|linked|invert`, `mesh select at X Y`
+    /// (what a click there picks, added), `mesh select near X Y
+    /// Z RADIUS` (the scene's space, meters), `mesh select box X0 Y0 X1 Y1`
+    /// (the window's logical pixels), `mesh move X Y Z`, `mesh turn x|y|z
+    /// DEGREES`, `mesh scale FACTOR`, `mesh delete` and `mesh soft RADIUS`.
+    /// What to say, if anything.
+    fn mesh_command(&mut self, words: &[&str]) -> Result<Option<String>, String> {
+        let number = |word: &str| {
+            (word.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+                .ok_or(format!("{word} is not a number"))
+        };
+        match words {
+            ["edit", "on"] => return self.set_editing(true).map(|()| None),
+            ["edit", "off"] => return self.set_editing(false).map(|()| None),
+            ["soft", radius] => {
+                self.soft_radius = number(radius)?.clamp(0.0, 1.0);
+                return Ok(None);
+            }
+            _ => {}
+        }
+        if !self.editing {
+            return Err("Turn on mesh editing first (mesh edit on).".into());
+        }
+        let count = |view: &ModelView| {
+            (view.editable_model()).map_or(Vec::new(), |model| {
+                model
+                    .meshes
+                    .iter()
+                    .map(|mesh| mesh.positions.len())
+                    .collect()
+            })
+        };
+        match words {
+            ["select", "all"] => {
+                self.selection = (count(self).iter().enumerate())
+                    .flat_map(|(mesh, &vertices)| {
+                        (0..vertices as u32).map(move |vertex| (mesh, vertex))
+                    })
+                    .collect();
+            }
+            ["select", "none"] => self.selection.clear(),
+            ["select", "linked"] => self.select_linked(),
+            ["select", "invert"] => {
+                let all: std::collections::BTreeSet<(usize, u32)> =
+                    (count(self).iter().enumerate())
+                        .flat_map(|(mesh, &vertices)| {
+                            (0..vertices as u32).map(move |vertex| (mesh, vertex))
+                        })
+                        .collect();
+                self.selection = all.difference(&self.selection).copied().collect();
+            }
+            ["select", "near", x, y, z, radius] => {
+                let at = Vec3::new(number(x)?, number(y)?, number(z)?);
+                let radius = number(radius)?;
+                for (mesh, points) in self.scene_vertices().iter().enumerate() {
+                    for (vertex, point) in points.iter().enumerate() {
+                        if point.distance(at) <= radius {
+                            self.selection.insert((mesh, vertex as u32));
+                        }
+                    }
+                }
+            }
+            ["select", "at", x, y] => {
+                let picked = self.picked_at(Vec2::new(number(x)?, number(y)?));
+                self.selection.extend(picked);
+            }
+            ["select", "box", x0, y0, x1, y1] => {
+                let found = self.vertices_in_box(
+                    Vec2::new(number(x0)?, number(y0)?),
+                    Vec2::new(number(x1)?, number(y1)?),
+                );
+                self.selection.extend(found);
+            }
+            ["move", x, y, z] => {
+                let fit = JointFit {
+                    offset: [number(x)?, number(y)?, number(z)?],
+                    ..JointFit::new("")
+                };
+                self.transform_selection(&fit)?;
+            }
+            ["turn", axis, degrees] => {
+                let axis = match *axis {
+                    "x" => Vec3::X,
+                    "y" => Vec3::Y,
+                    "z" => Vec3::Z,
+                    other => return Err(format!("mesh turn: {other} is not x, y or z")),
+                };
+                let fit = JointFit {
+                    turn: Quat::from_axis_angle(axis, number(degrees)?.to_radians()).to_array(),
+                    ..JointFit::new("")
+                };
+                self.transform_selection(&fit)?;
+            }
+            ["scale", factor] => {
+                let fit = JointFit {
+                    scale: number(factor)?.clamp(0.01, 100.0),
+                    ..JointFit::new("")
+                };
+                self.transform_selection(&fit)?;
+            }
+            ["delete"] => return self.delete_selected().map(Some),
+            _ => {
+                return Err(
+                    "mesh: give edit on|off, select all|none|linked|invert|at|near|box, move, turn, \
+                     scale, delete or soft"
+                        .into(),
+                );
+            }
+        }
+        Ok(Some(format!(
+            "{} vertices are selected.",
+            self.selection.len()
+        )))
+    }
+
+    /// Mesh editing turned on or off. Turning it on lets go of a pose and a
+    /// clip, as the mesh is edited at rest, and shows the wireframe.
+    fn set_editing(&mut self, on: bool) -> Result<(), String> {
+        if on {
+            let part = self.parts.first().ok_or("no model is shown")?;
+            if !matches!(part.from, From::File { .. }) {
+                return Err("Only a model from a file can be edited.".into());
+            }
+            let posed = self.hold.take().is_some() | self.clip.take().is_some();
+            // The gizmo works on the selection, not on a joint picked before.
+            self.joint = None;
+            self.joint_drag = None;
+            self.show_wireframe = true;
+            self.wire_stale = true;
+            if posed {
+                self.recompose_in_place();
+            }
+        } else {
+            self.selection.clear();
+            self.mesh_drag = None;
+        }
+        self.editing = on;
+        Ok(())
+    }
+
+    /// The first model's edited meshes written as its project's new source,
+    /// the old one kept in the project's history, with the adjustment,
+    /// hooks and joint fits kept (`ModelProject::replace_source`). The
+    /// edited model is written in its own space with kjk's FBX writer, with
+    /// the source's materials, maps, skeleton and weights. What to say.
+    fn write_edits(&mut self) -> Result<String, String> {
+        use model_edit::fbx::{Rig, RigMesh};
+        let part = self.parts.first().ok_or("no model is shown")?;
+        let project = part.project.clone().ok_or("no model project")?;
+        let model = &part.scene.models.first().ok_or("no model is shown")?.ir;
+        let source = model_edit::import(&project.source_path())?;
+        if source.model.meshes.len() != model.meshes.len() {
+            return Err("The project's source changed since it was shown. Open it again.".into());
+        }
+        // A skinned model keeps its skeleton: every node but the root and
+        // the nodes the meshes hang on, each a bone. A model with no skin
+        // has no skeleton, and its project's hooks are written instead.
+        let skinned = model.meshes.iter().any(|mesh| mesh.skin.is_some());
+        let mesh_nodes: std::collections::BTreeSet<usize> =
+            model.meshes.iter().map(|mesh| mesh.node).collect();
+        let has_children = |at: usize| model.nodes.iter().any(|node| node.parent == Some(at));
+        let mut bone_of: Vec<Option<usize>> = vec![None; model.nodes.len()];
+        let mut nodes = Vec::new();
+        for (at, node) in model.nodes.iter().enumerate().skip(1) {
+            if !skinned || (mesh_nodes.contains(&at) && !has_children(at)) {
+                continue;
+            }
+            let parent = node
+                .parent
+                .and_then(|parent| bone_of.get(parent).copied().flatten());
+            bone_of[at] = Some(nodes.len());
+            nodes.push((node.name.clone(), parent, node.translation, node.rotation));
+        }
+        let meshes = (model.meshes.iter())
+            .map(|mesh| {
+                let world = model
+                    .nodes
+                    .get(mesh.node)
+                    .map_or(Mat4::IDENTITY, |node| to_mat4(&node.world));
+                let mut skin: Vec<(usize, Vec<(u32, f32)>)> = Vec::new();
+                if let Some(found) = &mesh.skin {
+                    for (vertex, (joints, weights)) in found
+                        .vertex_joints
+                        .iter()
+                        .zip(&found.vertex_weights)
+                        .enumerate()
+                    {
+                        for slot in 0..4 {
+                            if weights[slot] <= 0.0 {
+                                continue;
+                            }
+                            let Some(node) = found.joints.get(usize::from(joints[slot])) else {
+                                continue;
+                            };
+                            let Some(bone) = bone_of.get(*node).copied().flatten() else {
+                                continue;
+                            };
+                            match skin.iter_mut().find(|(known, _)| *known == bone) {
+                                Some((_, moved)) => moved.push((vertex as u32, weights[slot])),
+                                None => skin.push((bone, vec![(vertex as u32, weights[slot])])),
+                            }
+                        }
+                    }
+                }
+                RigMesh {
+                    positions: (mesh.positions.iter())
+                        .map(|point| world.transform_point3(Vec3::from_array(*point)).to_array())
+                        .collect(),
+                    normals: (mesh.normals.iter())
+                        .map(|normal| {
+                            world
+                                .transform_vector3(Vec3::from_array(*normal))
+                                .normalize_or(Vec3::Z)
+                                .to_array()
+                        })
+                        .collect(),
+                    skin,
+                    triangles: Some(mesh.indices.as_chunks::<3>().0.to_vec()),
+                    added: Vec::new(),
+                }
+            })
+            .collect();
+        let rig = Rig {
+            nodes,
+            supermodel: source.supermodel.clone(),
+            animation_root: source.animation_root.clone(),
+            meshes,
+        };
+        // The edited model is written in its own space: the adjustment stays
+        // in the project, and would otherwise be applied twice.
+        let mut unadjusted = project.clone();
+        unadjusted.adjust = Default::default();
+        let files = model_edit::fbx::project_files_with(&unadjusted, Some(&rig))?;
+        let folder = project.folder.join("edit-out");
+        std::fs::create_dir_all(&folder)
+            .map_err(|error| format!("{}: {error}", folder.display()))?;
+        let mut written = Vec::new();
+        for (name, bytes) in &files {
+            let path = folder.join(name);
+            std::fs::write(&path, bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+            written.push(path);
+        }
+        let (fbx, textures) = written.split_first().ok_or("nothing was written")?;
+        // The written model must read back before it takes the old one's
+        // place: a model with every face deleted does not.
+        model_edit::import(fbx).map_err(|why| format!("The edited mesh cannot be saved. {why}"))?;
+        let mut project = project;
+        let history = project.replace_source(fbx, textures)?;
+        // The files were copied into the project's source folder.
+        let _ = std::fs::remove_dir_all(&folder);
+        let name = project.name.clone();
+        let mut part = Part::from_project(&name)?;
+        part.hung_on = self.parts[0].hung_on;
+        self.parts[0] = part;
+        self.mesh_edited = false;
+        // The model was read again from the new source: the copies of its
+        // meshes from before may not match it.
+        self.undo.retain(|was| !matches!(was, Undo::Mesh(_)));
+        self.selection.clear();
+        self.recompose_in_place();
+        Ok(format!(
+            "The edited mesh is the project's source now. The old source is kept in {history}."
+        ))
     }
 
     /// The `bones` command: `bones on` draws the bones of each body shown,
@@ -2887,6 +3934,9 @@ impl ModelView {
     /// held. Without it the grip is kept, or guessed from the model's
     /// length (`guessed_grip`).
     fn hold_command(&mut self, words: &[&str]) -> Result<(), String> {
+        if self.editing && words != ["off"] {
+            return Err(EDITING_AT_REST.into());
+        }
         let (stance, grip) = match words {
             ["off"] => {
                 if self.hold.take().is_some() {
@@ -2975,6 +4025,50 @@ impl ModelView {
         Ok(())
     }
 
+    /// The model at `at` made the first, the one the panel's tabs, the
+    /// gizmo, the mesh editing, the rig and Save work on. The others keep
+    /// their order after it, and a model hung on a body stays hung on it.
+    /// Refused while the first model has changes not saved, as they belong
+    /// to it.
+    fn make_active(&mut self, at: usize) -> Result<(), String> {
+        if at >= self.parts.len() {
+            return Err(format!("No model is number {}.", at + 1));
+        }
+        if at == 0 {
+            return Ok(());
+        }
+        if self.has_changes() {
+            let name = self.parts[0].shown();
+            return Err(format!(
+                "Save or undo the changes to {name} first. The changes belong to it."
+            ));
+        }
+        let part = self.parts.remove(at);
+        self.parts.insert(0, part);
+        for part in &mut self.parts {
+            part.hung_on = part.hung_on.map(|body| match body {
+                body if body == at => 0,
+                body if body < at => body + 1,
+                body => body,
+            });
+        }
+        let _ = self.set_editing(false);
+        self.undo.clear();
+        self.drag = None;
+        self.joint = None;
+        self.joint_drag = None;
+        self.picking = None;
+        self.name_for = None;
+        self.project_typed.clear();
+        if let Some(at) = self.adjustable() {
+            self.scale_typed = self.parts[at].adjust.scale;
+        }
+        self.load_export();
+        self.message = None;
+        self.recompose();
+        Ok(())
+    }
+
     /// The compared model named `name` taken away: the last of that name,
     /// by its short name or its whole name.
     fn uncompare(&mut self, name: &str) -> Result<(), String> {
@@ -3022,6 +4116,8 @@ pub fn install(app: &mut App, mut view: ModelView, headless: bool) {
                 hook_markers,
                 pick_clicks,
                 joint_clicks,
+                edit_clicks,
+                wire_lines,
                 clip_clock,
                 play_motion,
                 follow_bones,
@@ -3034,7 +4130,10 @@ pub fn install(app: &mut App, mut view: ModelView, headless: bool) {
                 .chain(),
         )
         .add_systems(EguiPrimaryContextPass, window)
-        .add_systems(Update, (publish, link, back_to_picker, export_done, watch_blender))
+        .add_systems(
+            Update,
+            (publish, link, back_to_picker, export_done, watch_blender, close_requests),
+        )
         .add_systems(Last, take_shot);
 }
 
@@ -3292,9 +4391,11 @@ fn orbit(
     if view.pointer_on_panel || view.gizmo_busy {
         return;
     }
+    let editing = view.editing;
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
     let orbit = &mut view.orbit;
     let delta = motion.delta;
-    if buttons.pressed(MouseButton::Left) {
+    if buttons.pressed(MouseButton::Left) && (!editing || alt) {
         orbit.yaw -= delta.x * TURN_PER_PIXEL;
         orbit.pitch = (orbit.pitch + delta.y * TURN_PER_PIXEL).clamp(-STEEPEST, STEEPEST);
     } else if buttons.any_pressed([MouseButton::Right, MouseButton::Middle]) {
@@ -3340,7 +4441,7 @@ fn gizmo_in_view(
     // place it would stand at without its own fit, in the scene, and its
     // fit as the gizmo starts from.
     let picked = (view.joint.clone())
-        .filter(|_| view.show_bones && view.posed.is_empty() && at == 0)
+        .filter(|_| view.show_bones && view.posed.is_empty() && at == 0 && !view.editing)
         .and_then(|joint| {
             let bones = view.first_bones()?;
             let others: Vec<JointFit> = (view.shown_fits().into_iter())
@@ -3355,6 +4456,25 @@ fn gizmo_in_view(
                 .unwrap_or_else(|| view.fit_of(&joint));
             Some((base, fit))
         });
+    // The selection of the mesh being edited: its middle in the scene, and
+    // the move, turn and scale the gizmo starts from.
+    let picked = picked.or_else(|| {
+        if !view.editing || at != 0 || view.selection.is_empty() {
+            return None;
+        }
+        let middle = view.selection_middle()?;
+        let fit = view.mesh_drag.clone().unwrap_or_else(|| JointFit::new(""));
+        Some((
+            view.part_frame(0).inverse() * Mat4::from_translation(middle),
+            fit,
+        ))
+    });
+    // While the mesh is edited, the gizmo works on the selection only: with
+    // nothing selected, it is not shown, and the model does not move.
+    if view.editing && picked.is_none() {
+        view.drag = None;
+        return;
+    }
     let modes = tool.modes();
     // The gizmo keeps the handles of the modes it had before
     // (transform-gizmo 0.11): a change of modes makes a new one.
@@ -3437,6 +4557,31 @@ fn gizmo_in_view(
         ..Default::default()
     });
     let moved = result.and_then(|(_, moved)| moved.first().copied());
+    if view.editing
+        && let Some((_, fit)) = &picked
+    {
+        match moved {
+            Some(moved) => {
+                let [x, y, z] = [moved.rotation.v.x, moved.rotation.v.y, moved.rotation.v.z];
+                let turn = Quat::from_xyzw(x as f32, y as f32, z as f32, moved.rotation.s as f32);
+                view.mesh_drag = Some(JointFit {
+                    turn: turn.normalize().to_array(),
+                    offset: [
+                        moved.translation.x,
+                        moved.translation.y,
+                        moved.translation.z,
+                    ]
+                    .map(|value| value as f32),
+                    scale: (moved.scale.x as f32).clamp(0.01, 100.0),
+                    ..fit.clone()
+                });
+            }
+            None if view.mesh_drag.is_some() && !down => view.end_mesh_drag(),
+            None => {}
+        }
+        view.gizmo_busy = view.gizmo.is_focused() || view.mesh_drag.is_some();
+        return;
+    }
     if let Some((_, fit)) = picked {
         match moved {
             Some(moved) => {
@@ -3558,6 +4703,9 @@ fn export_done(mut view: ResMut<ModelView>) {
             Ok(part) => {
                 view.parts[0] = part;
                 view.undo.clear();
+                // The rig wrote the project, with the changes it was made
+                // from.
+                view.unsaved = false;
                 // A new head is shown hung on the rigged body, in the place
                 // of the head project shown before.
                 let mut said = said;
@@ -3750,6 +4898,222 @@ fn follow_bones(
     }
 }
 
+/// While the mesh is edited: a click selects what `picked_at` finds under
+/// the pointer, a triangle's three corners or one vertex (Shift adds them,
+/// or takes them away), and a drag with the left button
+/// selects every vertex inside the box it draws (Shift adds them). A click
+/// on no vertex lets go of the selection. Alt with the left button turns
+/// the camera instead. The keys: A selects all, Alt+A none, L the linked
+/// pieces, I inverts, and Delete or X deletes the faces selected. The
+/// selection and the box are drawn by `selection_drawn`.
+fn edit_clicks(
+    mut view: ResMut<ModelView>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+) {
+    let view = &mut *view;
+    if !view.editing {
+        view.box_from = None;
+        return;
+    }
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    if !view.keys_on_panel {
+        let words: Option<&[&str]> = if keys.just_pressed(KeyCode::KeyA) {
+            Some(if alt {
+                &["select", "none"]
+            } else {
+                &["select", "all"]
+            })
+        } else if keys.just_pressed(KeyCode::KeyL) {
+            Some(&["select", "linked"])
+        } else if keys.just_pressed(KeyCode::KeyI) {
+            Some(&["select", "invert"])
+        } else if keys.any_just_pressed([KeyCode::Delete, KeyCode::KeyX]) {
+            Some(&["delete"])
+        } else {
+            None
+        };
+        if let Some(words) = words {
+            match view.mesh_command(words) {
+                Ok(Some(said)) => view.message = Some(said),
+                Ok(None) => {}
+                Err(why) => view.message = Some(why),
+            }
+        }
+    }
+    let cursor = windows.single().ok().and_then(Window::cursor_position);
+    if buttons.just_pressed(MouseButton::Left) {
+        view.box_from = cursor.filter(|_| !view.pointer_on_panel && !view.gizmo_busy && !alt);
+    }
+    // A press that grabbed the gizmo is a drag of the selection, not a box.
+    if view.gizmo_busy || view.mesh_drag.is_some() {
+        view.box_from = None;
+    }
+    if !buttons.just_released(MouseButton::Left) {
+        return;
+    }
+    let (Some(from), Some(to)) = (view.box_from.take(), cursor) else {
+        return;
+    };
+    if from.distance(to) <= CLICK_MOST {
+        let picked = view.picked_at(to);
+        view.click_select(picked, shift);
+    } else {
+        if !shift {
+            view.selection.clear();
+        }
+        let found = view.vertices_in_box(from, to);
+        view.selection.extend(found);
+    }
+    view.message = Some(format!("{} vertices are selected.", view.selection.len()));
+}
+
+/// The move, turn and scale of `fit` about `middle`, in the scene's space.
+fn fit_about(fit: &JointFit, middle: Vec3) -> Mat4 {
+    Mat4::from_translation(middle + Vec3::from_array(fit.offset))
+        * Mat4::from_quat(Quat::from_array(fit.turn).normalize())
+        * Mat4::from_scale(Vec3::splat(fit.scale.max(0.001)))
+        * Mat4::from_translation(-middle)
+}
+
+/// The vertices selected for editing, as dots over the model, and the box a
+/// drag draws. At most `DOTS_MOST` dots are drawn.
+fn selection_drawn(
+    ctx: &egui::Context,
+    view: &ModelView,
+    cameras: &Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
+    view_rect: egui::Rect,
+) {
+    if !view.editing {
+        return;
+    }
+    let Ok((camera, eye)) = cameras.single() else {
+        return;
+    };
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("selection"),
+        ))
+        .with_clip_rect(view_rect);
+    let corner = viewport_corner(camera);
+    let points = view.scene_vertices();
+    let color = egui::Color32::from_rgb(255, 160, 40);
+    // While the gizmo is dragged, the dots show where the selection goes.
+    let change = match (&view.mesh_drag, view.selection_middle()) {
+        (Some(fit), Some(middle)) => fit_about(fit, middle),
+        _ => Mat4::IDENTITY,
+    };
+    for &(mesh, vertex) in view.selection.iter().take(DOTS_MOST) {
+        let Some(point) = points.get(mesh).and_then(|mesh| mesh.get(vertex as usize)) else {
+            continue;
+        };
+        let point = change.transform_point3(*point);
+        if let Ok(spot) = camera.world_to_viewport(eye, game_to_bevy() * point) {
+            let spot = spot + corner;
+            painter.circle_filled(egui::pos2(spot.x, spot.y), 2.5, color);
+        }
+    }
+    if let (Some(from), Some(now)) = (view.box_from, ctx.input(|input| input.pointer.latest_pos()))
+    {
+        let from = egui::pos2(from.x, from.y);
+        if from.distance(now) > CLICK_MOST {
+            painter.rect_stroke(
+                egui::Rect::from_two_pos(from, now),
+                0.0,
+                egui::Stroke::new(1.0, color),
+                egui::StrokeKind::Middle,
+            );
+        }
+    }
+}
+
+/// The lines of the wireframe.
+#[derive(Component)]
+struct WireLine;
+
+/// The first model's triangles drawn as lines over it, while the wireframe
+/// is on and the model stands at rest: each edge once, lifted 0.6 mm off
+/// the surface along the vertices' normals so it shows over it.
+fn wire_lines(
+    mut view: ResMut<ModelView>,
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    old: Query<Entity, With<WireLine>>,
+) {
+    if !std::mem::take(&mut view.wire_stale) {
+        return;
+    }
+    for line in &old {
+        commands.entity(line).despawn();
+    }
+    let rest = view.hold.is_none() && view.clip.is_none() && view.held.is_none();
+    if !view.show_wireframe || !rest {
+        return;
+    }
+    let Some(placed) = view
+        .parts
+        .first()
+        .and_then(|part| part.scene.models.first())
+    else {
+        return;
+    };
+    let place = view.part_frame(0) * kjk_game::scene::placement(placed);
+    let mut points: Vec<[f32; 3]> = Vec::new();
+    for mesh in &placed.ir.meshes {
+        let world = place
+            * placed
+                .ir
+                .nodes
+                .get(mesh.node)
+                .map_or(Mat4::IDENTITY, |node| to_mat4(&node.world));
+        let at = |vertex: u32| {
+            let point = Vec3::from_array(mesh.positions[vertex as usize]);
+            let normal = mesh
+                .normals
+                .get(vertex as usize)
+                .map_or(Vec3::ZERO, |normal| Vec3::from_array(*normal));
+            world.transform_point3(point)
+                + world.transform_vector3(normal).normalize_or_zero() * 0.0006
+        };
+        let mut seen: std::collections::HashSet<(u32, u32)> = std::collections::HashSet::new();
+        for corners in mesh.indices.as_chunks::<3>().0 {
+            for (a, b) in [
+                (corners[0], corners[1]),
+                (corners[1], corners[2]),
+                (corners[2], corners[0]),
+            ] {
+                if (a as usize) >= mesh.positions.len() || (b as usize) >= mesh.positions.len() {
+                    continue;
+                }
+                if seen.insert((a.min(b), a.max(b))) {
+                    points.push(at(a).to_array());
+                    points.push(at(b).to_array());
+                }
+            }
+        }
+    }
+    if points.is_empty() {
+        return;
+    }
+    let mesh = Mesh::new(PrimitiveTopology::LineList, default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, points);
+    commands.spawn((
+        Mesh3d(meshes.add(mesh)),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb_u8(120, 170, 210),
+            unlit: true,
+            ..default()
+        })),
+        Transform::from_rotation(game_to_bevy()),
+        Name::new("model view wireframe"),
+        WireLine,
+    ));
+}
+
 /// While the bones are shown: a click (the left button pressed and let go
 /// within `CLICK_MOST` pixels) within `JOINT_NEAR` pixels of a joint of
 /// the first model's bones picks that joint for the gizmo, and a click
@@ -3762,7 +5126,7 @@ fn joint_clicks(
     cameras: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
 ) {
     let view = &mut *view;
-    if !view.show_bones || view.picking.is_some() || !view.posed.is_empty() {
+    if !view.show_bones || view.picking.is_some() || !view.posed.is_empty() || view.editing {
         view.joint_pressed = None;
         return;
     }
@@ -3875,7 +5239,7 @@ fn commands(
 /// it beside the first or over it. `picker` starts the picker again and
 /// closes the viewer, and `close` closes it. `hold` puts the model in a
 /// character's hand (`ModelView::hold_command`), and `pick` sets the origin
-/// or a hook at a point of the model (`ModelView::pick_command`). The Adjust section's
+/// or a hook at a point of the model (`ModelView::pick_command`). The Transform tab's
 /// commands are `ModelView::adjust_command`'s.
 fn command(
     view: &mut ModelView,
@@ -3909,6 +5273,15 @@ fn command(
         }
         ["hold", rest @ ..] => view.hold_command(rest)?,
         ["bones", rest @ ..] => view.bones_command(rest)?,
+        ["wireframe", "on"] => {
+            view.show_wireframe = true;
+            view.wire_stale = true;
+        }
+        ["wireframe", "off"] => {
+            view.show_wireframe = false;
+            view.wire_stale = true;
+        }
+        ["mesh", rest @ ..] => return view.mesh_command(rest),
         ["clip", rest @ ..] => view.clip_command(rest)?,
         ["hang", rest @ ..] => view.hang_command(rest)?,
         ["unhang", model] => view.hang_command(&[model])?,
@@ -3917,6 +5290,20 @@ fn command(
         ["pick", rest @ ..] => return view.pick_command(rest),
         ["blender", rest @ ..] => return view.blender_command(rest),
         ["picker"] => view.to_picker = true,
+        ["save"] => return view.save_project(None).map(Some),
+        ["active", model] => {
+            let at = view.find_part(model)?;
+            view.make_active(at)?;
+        }
+        ["tab", name] => {
+            view.tab = (Tab::ALL.into_iter())
+                .find(|tab| tab.word() == *name)
+                .ok_or(format!(
+                    "tab: {name} is not model, transform, mesh, rig or export"
+                ))?;
+        }
+        ["open", "project", name] => view.open_project(name)?,
+        ["save", name] => return view.save_project(Some(name)).map(Some),
         ["close"] => {
             exit.write(AppExit::Success);
         }
@@ -3936,7 +5323,7 @@ fn command(
 
 /// The viewer's top bar: Back to picker, the first model's name, the Agent
 /// link box and Close.
-fn viewer_bar(root: &mut egui::Ui, view: &mut ModelView, quit: &mut bool) {
+fn viewer_bar(root: &mut egui::Ui, view: &mut ModelView, quit: &mut bool, asked: &mut Vec<String>) {
     egui::Panel::top("bar")
         .exact_size(theme::BAR)
         .frame(theme::bar_frame())
@@ -3947,13 +5334,124 @@ fn viewer_bar(root: &mut egui::Ui, view: &mut ModelView, quit: &mut bool) {
                     .on_hover_text("Close the viewer and open the picker.")
                     .clicked()
                 {
-                    view.to_picker = true;
+                    if view.has_changes() {
+                        view.leaving = Some(Leaving::ToPicker);
+                    } else {
+                        view.to_picker = true;
+                    }
                 }
                 ui.add_space(12.0);
-                if let Some(part) = view.parts.first() {
-                    ui.label(egui::RichText::new(part.shown()).strong())
-                        .on_hover_text(&part.name);
-                    ui.label(egui::RichText::new(part.origin_label()).color(theme::TEXT_DIM));
+                // A model from a file: its project's name, typed here, and
+                // Create project or Save. A name other than the project's
+                // saves a copy under it.
+                let file = (view.parts.first())
+                    .filter(|part| matches!(part.from, From::File { .. }))
+                    .map(|part| {
+                        (
+                            part.short().to_string(),
+                            part.name.clone(),
+                            part.project.as_ref().map(|project| project.name.clone()),
+                        )
+                    });
+                match file {
+                    Some((short, path, project)) => {
+                        let wanted = project
+                            .clone()
+                            .unwrap_or_else(|| suggested_project_name(&short));
+                        if view.name_for.as_deref() != Some(wanted.as_str())
+                            && (project.is_some() || view.project_typed.trim().is_empty())
+                        {
+                            view.project_typed = wanted.clone();
+                            view.name_for = Some(wanted);
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut view.project_typed)
+                                .hint_text("Project name")
+                                .desired_width(320.0),
+                        )
+                        .on_hover_text(format!(
+                            "The name of the model project this model is kept as. From {path}."
+                        ));
+                        let typed = view.project_typed.trim().to_string();
+                        let same = project.as_deref() == Some(typed.as_str());
+                        let problem = model_edit::project::name_problem(&typed);
+                        let taken = !same && project_taken(&typed);
+                        let (label, tip) = match (&project, same) {
+                            (None, _) => (
+                                "Create project",
+                                "Keep this model and its adjustment as a model project of this \
+                                 name.",
+                            ),
+                            (Some(_), true) => ("Save", "Save the changes into this project."),
+                            (Some(_), false) => (
+                                "Save as new",
+                                "Keep this model, with its changes, as a new project of this name. \
+                                 The project it came from stays as it was last saved.",
+                            ),
+                        };
+                        let button = ui
+                            .add_enabled(problem.is_none() && !taken, theme::primary_button(label))
+                            .on_hover_text(tip);
+                        let button = match (&problem, taken) {
+                            (Some(problem), _) => button.on_disabled_hover_text(format!(
+                                "This name cannot be used: {problem}."
+                            )),
+                            (None, true) => button.on_disabled_hover_text(
+                                "A model project of this name exists already.",
+                            ),
+                            (None, false) => button,
+                        };
+                        if button.clicked() {
+                            let result = view.save_project(Some(&typed));
+                            view.message = Some(result.unwrap_or_else(|why| why));
+                        }
+                        let state = match (&project, view.has_changes()) {
+                            (None, _) => "File, not kept yet",
+                            (Some(_), true) => "Unsaved changes",
+                            (Some(_), false) => "Saved",
+                        };
+                        ui.label(egui::RichText::new(state).color(theme::TEXT_DIM));
+                    }
+                    None => {
+                        if let Some(part) = view.parts.first() {
+                            ui.label(egui::RichText::new(part.shown()).strong())
+                                .on_hover_text(&part.name);
+                            ui.label(
+                                egui::RichText::new(part.origin_label()).color(theme::TEXT_DIM),
+                            );
+                        }
+                    }
+                }
+                // The mode: the model as a whole, or its mesh's vertices.
+                ui.add_space(12.0);
+                ui.separator();
+                let editable =
+                    (view.parts.first()).is_some_and(|part| matches!(part.from, From::File { .. }));
+                for (on, label, tip) in [
+                    (
+                        false,
+                        "Object",
+                        "Work on the model as a whole: its scale, turn, origin and hooks.",
+                    ),
+                    (
+                        true,
+                        "Edit mesh",
+                        "Select the model's vertices and move, turn, scale or delete them.",
+                    ),
+                ] {
+                    let button = ui
+                        .add_enabled(
+                            editable || !on,
+                            egui::Button::new(label).selected(view.editing == on),
+                        )
+                        .on_hover_text(tip)
+                        .on_disabled_hover_text("Only a model from a file can be edited.");
+                    if button.clicked() && view.editing != on {
+                        asked.push(format!("mesh edit {}", if on { "on" } else { "off" }));
+                        if on {
+                            view.tab = Tab::Mesh;
+                        }
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -3983,6 +5481,31 @@ fn viewer_bar(root: &mut egui::Ui, view: &mut ModelView, quit: &mut bool) {
                         } else {
                             None
                         };
+                    }
+                    ui.separator();
+                    if !view.bones.is_empty()
+                        && ui
+                            .add(egui::Button::new("Bones").selected(view.show_bones))
+                            .on_hover_text(
+                                "Draw the bones of each body shown: a dot at each joint and a \
+                                 line to the joint it hangs from. The first model's bones are \
+                                 yellow, and a compared model's bones are cyan.",
+                            )
+                            .clicked()
+                    {
+                        asked.push(format!(
+                            "bones {}",
+                            if view.show_bones { "off" } else { "on" }
+                        ));
+                    }
+                    if editable
+                        && ui
+                            .add(egui::Button::new("Wireframe").selected(view.show_wireframe))
+                            .on_hover_text("Draw the first model's triangles as lines over it.")
+                            .clicked()
+                    {
+                        let word = if view.show_wireframe { "off" } else { "on" };
+                        asked.push(format!("wireframe {word}"));
                     }
                 });
             });
@@ -4091,181 +5614,201 @@ fn window(
     let mut remove = false;
     let mut remove_one: Option<usize> = None;
     let mut layout = view.layout;
-    // The Adjust section's commands asked for this frame (`adjust_command`).
+    // The panel's commands asked for this frame (`adjust_command`).
     let mut asked: Vec<String> = Vec::new();
     let mut quit = ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Q));
-    viewer_bar(&mut root, view, &mut quit);
+    viewer_bar(&mut root, view, &mut quit, &mut asked);
     egui::Panel::right("model")
         .resizable(true)
-        .default_size(360.0)
-        .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(12))
+        .default_size(380.0)
+        .frame(egui::Frame::new().fill(theme::PANEL))
         .show(&mut root, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                facts_table(ui, view);
-                ui.add_space(4.0);
-                textures(ui, view);
-                let pose = if view.first_is_body() {
-                    "Pose"
-                } else {
-                    "In hand"
-                };
-                theme::group(ui, pose, |ui| hold_section(ui, view, &mut asked));
-                theme::group(ui, "FBX", |ui| fbx_section(ui, view, &mut asked));
-                if view.adjustable().is_some() {
-                    theme::group(ui, "Adjust", |ui| adjust_section(ui, view, &mut asked));
-                }
-                if view
-                    .parts
-                    .first()
-                    .is_some_and(|part| matches!(part.from, From::File { .. }))
-                {
-                    theme::group(ui, "Rig", |ui| rig_section(ui, view, &mut asked));
-                }
-                theme::group(ui, "Compare", |ui| {
+            egui::Panel::top("outliner")
+                .resizable(true)
+                .default_size(230.0)
+                .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(10))
+                .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for game in [Game::Kotor1, Game::Kotor2, Game::JediAcademy] {
-                            ui.selectable_value(
-                                &mut view.compare_from,
-                                CompareFrom::Game(game),
-                                game_label(game),
-                            );
-                        }
-                        ui.selectable_value(&mut view.compare_from, CompareFrom::File, "File");
-                        ui.selectable_value(
-                            &mut view.compare_from,
-                            CompareFrom::Project,
-                            "Project",
-                        );
-                    });
-                    let key = match view.compare_from {
-                        CompareFrom::Game(game) => game.key(),
-                        CompareFrom::File => FILE_KEY,
-                        CompareFrom::Project => PROJECT_KEY,
-                    };
-                    ui.horizontal(|ui| {
-                        let hint = match view.compare_from {
-                            CompareFrom::Game(_) => "Model name",
-                            CompareFrom::File => "Path of an FBX file",
-                            CompareFrom::Project => "Model project name",
-                        };
-                        ui.add(
-                            egui::TextEdit::singleline(&mut view.compare_name)
-                                .hint_text(hint)
-                                .desired_width(220.0),
-                        );
-                        if view.compare_from == CompareFrom::File
-                            && ui
-                                .button("Browse")
-                                .on_hover_text("Choose an FBX file.")
-                                .clicked()
-                            && let Some(path) = choose_fbx()
-                        {
-                            picked = Some((key, path));
-                        }
-                        let ready = !view.compare_name.trim().is_empty();
-                        if ui
-                            .add_enabled(ready, egui::Button::new("Add"))
-                            .on_hover_text("Show this model with the models shown.")
-                            .clicked()
-                        {
-                            picked = Some((key, view.compare_name.trim().to_string()));
-                        }
-                    });
-                    // The installed models whose names hold what was typed.
-                    let typed = view.compare_name.trim().to_ascii_lowercase();
-                    // The model projects whose names hold what was typed, or
-                    // the latest while nothing is typed.
-                    if view.compare_from == CompareFrom::Project {
-                        let projects = model_edit::project::root(|var| std::env::var(var).ok())
-                            .map_or_else(Vec::new, |root| model_edit::project::list(&root));
-                        let shown: Vec<&ModelProject> = (projects.iter())
-                            .filter(|project| project.name.contains(&typed))
-                            .take(SUGGESTIONS)
-                            .collect();
-                        if shown.is_empty() {
-                            ui.label(egui::RichText::new("No model project matches.").weak());
-                        }
-                        if !shown.iter().any(|project| project.name == typed) {
-                            ui.horizontal_wrapped(|ui| {
-                                for project in shown {
-                                    if ui.small_button(&project.name).clicked() {
-                                        picked = Some((key, project.name.clone()));
-                                    }
-                                }
-                            });
-                        }
-                    }
-                    if let CompareFrom::Game(game) = view.compare_from
-                        && !typed.is_empty()
-                    {
-                        let matches = view.catalog.matching(game, &typed, SUGGESTIONS);
-                        let exact = matches.iter().any(|model| model.name == typed);
-                        if !exact {
-                            for model in matches {
-                                let label = format!("{}   {}", model.name, model.kind.single());
-                                if ui.small_button(label).clicked() {
-                                    picked = Some((key, model.name.clone()));
-                                }
-                            }
-                        }
-                    }
-                    if view.parts.len() > 1 {
-                        for (at, part) in view.parts.iter().enumerate().skip(1) {
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .small_button("Remove")
-                                    .on_hover_text("Stop showing this model.")
-                                    .clicked()
-                                {
-                                    remove_one = Some(at);
-                                }
-                                ui.label(part.shown()).on_hover_text(&part.name);
-                                ui.label(egui::RichText::new(part.origin_label()).weak());
-                            });
-                        }
-                        hang_controls(ui, view, &mut asked);
-                        ui.horizontal(|ui| {
-                            ui.radio_value(&mut layout, Layout::SideBySide, "Side by side");
-                            ui.radio_value(&mut layout, Layout::Overlay, "Overlay");
+                        ui.label(egui::RichText::new("Outliner").strong().color(theme::TEXT));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let full = view.parts.len() >= MOST_MODELS;
                             if ui
-                                .button("Remove all")
-                                .on_hover_text("Stop showing every model but the first.")
+                                .add_enabled(!full, egui::Button::new("Add a model…"))
+                                .on_hover_text(format!(
+                                    "Show another model with these: a game's model, an FBX file \
+                                     or a model project. {} of at most {MOST_MODELS} models are \
+                                     shown.",
+                                    view.parts.len()
+                                ))
                                 .clicked()
                             {
-                                remove = true;
+                                view.adding = !view.adding;
                             }
                         });
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} of at most {MOST_MODELS} models are shown.",
-                                view.parts.len()
-                            ))
-                            .weak(),
-                        );
-                    }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("outliner")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            outliner_rows(ui, view, &mut remove_one, &mut asked);
+                            if view.parts.len() > 1 {
+                                ui.horizontal(|ui| {
+                                    ui.radio_value(&mut layout, Layout::SideBySide, "Side by side");
+                                    ui.radio_value(&mut layout, Layout::Overlay, "Overlay");
+                                    if ui
+                                        .button("Remove all")
+                                        .on_hover_text("Stop showing every model but the first.")
+                                        .clicked()
+                                    {
+                                        remove = true;
+                                    }
+                                });
+                            }
+                        });
                 });
-                if let Some(message) = &view.message {
-                    ui.colored_label(ui.visuals().warn_fg_color, message);
-                }
-                ui.add_space(8.0);
-                let fine = view.shown.size().max_element() < FINE_GRID_BELOW;
-                ui.label(
-                    egui::RichText::new(if fine {
-                        "Grid lines are 1 m and 10 cm apart."
-                    } else {
-                        "Grid lines are 1 m apart."
-                    })
-                    .weak(),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "Drag to orbit. Right-drag to pan. Scroll to zoom. Press F to frame \
-                         the models.",
-                    )
-                    .weak(),
-                );
+            if let Some(message) = view.message.clone() {
+                egui::Panel::bottom("message")
+                    .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button("×")
+                                .on_hover_text("Hide this message.")
+                                .clicked()
+                            {
+                                view.message = None;
+                            }
+                            ui.colored_label(ui.visuals().warn_fg_color, message);
+                        });
+                    });
+            }
+            egui::Frame::new().inner_margin(10).show(ui, |ui| {
+                properties(ui, view, &mut asked);
             });
         });
+    // The window that adds a model, from Add a model… in the Outliner.
+    let mut adding = view.adding;
+    egui::Window::new("Add a model")
+        .open(&mut adding)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(420.0)
+        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-400.0, 60.0))
+        .show(&ctx, |ui| {
+            ui.horizontal(|ui| {
+                for game in [Game::Kotor1, Game::Kotor2, Game::JediAcademy] {
+                    ui.selectable_value(
+                        &mut view.compare_from,
+                        CompareFrom::Game(game),
+                        game_label(game),
+                    );
+                }
+                ui.selectable_value(&mut view.compare_from, CompareFrom::File, "File");
+                ui.selectable_value(&mut view.compare_from, CompareFrom::Project, "Project");
+            });
+            let key = match view.compare_from {
+                CompareFrom::Game(game) => game.key(),
+                CompareFrom::File => FILE_KEY,
+                CompareFrom::Project => PROJECT_KEY,
+            };
+            ui.horizontal(|ui| {
+                let hint = match view.compare_from {
+                    CompareFrom::Game(_) => "Model name",
+                    CompareFrom::File => "Path of an FBX file",
+                    CompareFrom::Project => "Model project name",
+                };
+                ui.add(
+                    egui::TextEdit::singleline(&mut view.compare_name)
+                        .hint_text(hint)
+                        .desired_width(220.0),
+                );
+                if view.compare_from == CompareFrom::File
+                    && ui
+                        .button("Browse")
+                        .on_hover_text("Choose an FBX file.")
+                        .clicked()
+                    && let Some(path) = choose_fbx()
+                {
+                    picked = Some((key, path));
+                }
+                let ready = !view.compare_name.trim().is_empty();
+                if ui
+                    .add_enabled(ready, egui::Button::new("Add"))
+                    .on_hover_text("Show this model with the models shown.")
+                    .clicked()
+                {
+                    picked = Some((key, view.compare_name.trim().to_string()));
+                }
+            });
+            // The installed models whose names hold what was typed.
+            let typed = view.compare_name.trim().to_ascii_lowercase();
+            // The model projects whose names hold what was typed, or
+            // the latest while nothing is typed.
+            if view.compare_from == CompareFrom::Project {
+                let projects = model_edit::project::root(|var| std::env::var(var).ok())
+                    .map_or_else(Vec::new, |root| model_edit::project::list(&root));
+                let shown: Vec<&ModelProject> = (projects.iter())
+                    .filter(|project| project.name.contains(&typed))
+                    .take(SUGGESTIONS)
+                    .collect();
+                if shown.is_empty() {
+                    ui.label(egui::RichText::new("No model project matches.").weak());
+                }
+                if !shown.iter().any(|project| project.name == typed) {
+                    ui.horizontal_wrapped(|ui| {
+                        for project in shown {
+                            let button = ui.small_button(&project.name);
+                            if button.clicked() {
+                                picked = Some((key, project.name.clone()));
+                            }
+                            button.context_menu(|ui| {
+                                if ui.button("Add").clicked() {
+                                    picked = Some((key, project.name.clone()));
+                                    ui.close();
+                                }
+                                if ui.button("Open").clicked() {
+                                    asked.push(format!("open project {}", project.name));
+                                    ui.close();
+                                }
+                                if ui.button("Delete…").clicked() {
+                                    view.deleting =
+                                        Some((project.name.clone(), project.folder.clone()));
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            if let CompareFrom::Game(game) = view.compare_from
+                && !typed.is_empty()
+            {
+                let matches = view.catalog.matching(game, &typed, SUGGESTIONS);
+                let exact = matches.iter().any(|model| model.name == typed);
+                if !exact {
+                    for model in matches {
+                        let label = format!("{}   {}", model.name, model.kind.single());
+                        if ui.small_button(label).clicked() {
+                            picked = Some((key, model.name.clone()));
+                        }
+                    }
+                }
+            }
+        });
+    view.adding = adding && picked.is_none();
+    // The timeline under the view: the pose, the clip, and its time.
+    egui::Panel::bottom("timeline")
+        .exact_size(theme::BAR)
+        .frame(theme::bar_frame())
+        .show(&mut root, |ui| {
+            ui.horizontal_centered(|ui| hold_section(ui, view, &mut asked));
+        });
+    // The tools along the view's left edge.
+    egui::Panel::left("tools")
+        .exact_size(84.0)
+        .resizable(false)
+        .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(6))
+        .show(&mut root, |ui| tool_strip(ui, view, &mut asked));
     let free = root.available_rect_before_wrap();
     let pixels = ctx.pixels_per_point();
     let (low, high) = (free.min, free.max);
@@ -4275,8 +5818,10 @@ fn window(
         (high.x * pixels).round().max(0.0) as u32,
         (high.y * pixels).round().max(0.0) as u32,
     ));
+    view_hints(&ctx, view, free);
     hook_labels(&ctx, view, &cameras, free);
     bone_lines(&ctx, view, &cameras, free);
+    selection_drawn(&ctx, view, &cameras, free);
     // The pointer is on the panel, or on a bar, wherever it is outside the
     // part of the window the 3D view shows: a scroll there scrolls the
     // panel, and does not zoom the camera.
@@ -4305,10 +5850,22 @@ fn window(
         let done = match words.as_slice() {
             ["hold", rest @ ..] => Some(view.hold_command(rest)),
             ["bones", rest @ ..] => Some(view.bones_command(rest)),
+            ["wireframe", on] => {
+                view.show_wireframe = *on == "on";
+                view.wire_stale = true;
+                Some(Ok(()))
+            }
+            ["mesh", rest @ ..] => Some(view.mesh_command(rest).map(|said| {
+                if let Some(said) = said {
+                    view.message = Some(said);
+                }
+            })),
             ["clip", rest @ ..] => Some(view.clip_command(rest)),
             ["hang", rest @ ..] => Some(view.hang_command(rest)),
             ["unhang", model] => Some(view.hang_command(&[model])),
             ["rig", rest @ ..] => Some(view.rig_command(rest)),
+            ["open", "project", name] => Some(view.open_project(name)),
+            ["active", model] => Some(view.find_part(model).and_then(|at| view.make_active(at))),
             ["joint", rest @ ..] => Some(view.joint_command(rest).map(|said| {
                 if let Some(said) = said {
                     view.message = Some(said);
@@ -4318,11 +5875,124 @@ fn window(
             ["blender", rest @ ..] => Some(view.blender_command(rest).map(|_| ())),
             _ => view.adjust_command(&words),
         };
+        // A command that fails stops the ones asked after it, which may
+        // need it (Create project and rig), and its reason stays shown.
         if let Some(Err(why)) = done {
             view.message = Some(why);
+            break;
         }
     }
+    if quit && view.has_changes() {
+        view.leaving = Some(Leaving::Quit);
+        quit = false;
+    }
+    if unsaved_dialog(&ctx, view) {
+        quit = true;
+    }
+    delete_dialog(&ctx, view);
     if quit {
+        exit.write(AppExit::Success);
+    }
+}
+
+/// The question before a model project is deleted: its name and folder,
+/// and that this cannot be undone.
+fn delete_dialog(ctx: &egui::Context, view: &mut ModelView) {
+    let Some((name, folder)) = view.deleting.clone() else {
+        return;
+    };
+    let mut answer = None;
+    egui::Modal::new(egui::Id::new("delete model project")).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.heading(format!("Delete {name}?"));
+        ui.label(format!(
+            "The project's folder {} and everything in it are removed. This cannot be undone.",
+            folder.display()
+        ));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.add(theme::primary_button("Delete")).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    match answer {
+        Some(true) => {
+            view.deleting = None;
+            let said = view.delete_project(&name, &folder);
+            view.message = Some(said.unwrap_or_else(|why| why));
+        }
+        Some(false) => view.deleting = None,
+        None => {}
+    }
+}
+
+/// The question when the viewer is left with changes not saved: Save,
+/// Don't save, or Cancel. True when the viewer is to quit now.
+fn unsaved_dialog(ctx: &egui::Context, view: &mut ModelView) -> bool {
+    let Some(leaving) = view.leaving else {
+        return false;
+    };
+    let name = (view.parts.first())
+        .and_then(|part| part.project.as_ref())
+        .map_or_else(String::new, |project| project.name.clone());
+    let mut answer: Option<Option<bool>> = None;
+    egui::Modal::new(egui::Id::new("unsaved changes")).show(ctx, |ui| {
+        ui.set_width(400.0);
+        ui.heading(format!("Save the changes to {name}?"));
+        ui.label("The changes are lost if they are not saved.");
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.add(theme::primary_button("Save")).clicked() {
+                answer = Some(Some(true));
+            }
+            if ui.button("Don't save").clicked() {
+                answer = Some(Some(false));
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(None);
+            }
+        });
+    });
+    let Some(answer) = answer else {
+        return false;
+    };
+    view.leaving = None;
+    match answer {
+        None => return false,
+        Some(true) => {
+            if let Err(why) = view.save_project(None) {
+                view.message = Some(why);
+                return false;
+            }
+        }
+        Some(false) => view.unsaved = false,
+    }
+    match leaving {
+        Leaving::ToPicker => {
+            view.to_picker = true;
+            false
+        }
+        Leaving::Quit => true,
+    }
+}
+
+/// The window's close button: as Quit, asking first while changes are not
+/// saved.
+fn close_requests(
+    mut requests: MessageReader<bevy::window::WindowCloseRequested>,
+    mut view: ResMut<ModelView>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if requests.read().count() == 0 {
+        return;
+    }
+    if view.has_changes() {
+        view.leaving = Some(Leaving::Quit);
+    } else {
         exit.write(AppExit::Success);
     }
 }
@@ -4673,12 +6343,21 @@ fn fbx_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
     }
 }
 
-/// The In hand section: the first model held in a character's right hand,
+/// The timeline's In hand buttons: the first model held in a character's right hand,
 /// posed as the game poses a character holding a gun. Each control asks
 /// for the `hold` command an agent would send, into `asked`.
 fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
     let body = view.first_is_body();
     let shown = view.hold.map(|(_, stance)| stance);
+    let said = if body {
+        "Each body shown holds K1's blaster rifle or blaster pistol, posed by the game's own \
+         code. A weight that is wrong shows as a stretched or folded part."
+    } else {
+        "Carth holds the model at its origin, as the game holds a weapon. A compared model is \
+         not shown while he holds it."
+    };
+    ui.label(egui::RichText::new(if body { "Pose" } else { "In hand" }).color(theme::TEXT_DIM))
+        .on_hover_text(said);
     ui.horizontal(|ui| {
         for (stance, label, tip) in [
             (None, "Off", "Show the model alone."),
@@ -4738,71 +6417,351 @@ fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>
                 }
             }
         });
-        let said = if body {
-            "Each body shown holds K1's blaster rifle or blaster pistol, posed by the game's \
-             own code. A weight that is wrong shows as a stretched or folded part."
-        } else {
-            "Carth holds the model at its origin, as the game holds a weapon. A compared \
-             model is not shown while he holds it."
-        };
-        ui.label(egui::RichText::new(said).weak());
     }
     if !view.first_clips().is_empty() {
+        ui.separator();
         clip_controls(ui, view, asked);
     } else if view.hold.is_some() && !view.motion.is_empty() {
+        ui.separator();
         motion_controls(ui, view, asked);
-    }
-    if !view.bones.is_empty() {
-        let mut on = view.show_bones;
-        if ui
-            .checkbox(&mut on, "Bones")
-            .on_hover_text(
-                "Draw the bones of each body shown: a dot at each joint and a line to the \
-                 joint it hangs from. The first model's bones are yellow, a compared model's \
-                 cyan.",
-            )
-            .changed()
-        {
-            asked.push(format!("bones {}", if on { "on" } else { "off" }));
-        }
     }
 }
 
-/// Each model that is no body with a headhook, with a choice of the bodies
-/// shown to hang it on, as the game hangs a head. Each change asks for the
-/// `hang` or `unhang` command an agent would send, into `asked`.
-fn hang_controls(ui: &mut egui::Ui, view: &ModelView, asked: &mut Vec<String>) {
+/// The panel's Properties: a row of tabs, and the tab shown under it. A tab
+/// that does not fit the first model is left out (Transform, Mesh and Rig
+/// need a model from a file).
+fn properties(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
+    let from_file = (view.parts.first()).is_some_and(|part| matches!(part.from, From::File { .. }));
+    let shown: Vec<Tab> = (Tab::ALL.into_iter())
+        .filter(|tab| from_file || matches!(tab, Tab::Model | Tab::Export))
+        .collect();
+    if !shown.contains(&view.tab) {
+        view.tab = Tab::Model;
+    }
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), 30.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            for tab in shown {
+                if theme::tab(ui, view.tab == tab, tab.label()).clicked() {
+                    view.tab = tab;
+                }
+            }
+        },
+    );
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .id_salt("properties")
+        .auto_shrink([false, false])
+        .show(ui, |ui| match view.tab {
+            Tab::Model => {
+                facts_table(ui, view);
+                ui.add_space(4.0);
+                textures(ui, view);
+            }
+            Tab::Transform => adjust_section(ui, view, asked),
+            Tab::Mesh => mesh_section(ui, view, asked),
+            Tab::Rig => rig_section(ui, view, asked),
+            Tab::Export => {
+                theme::section(ui, "FBX");
+                fbx_section(ui, view, asked);
+                export_part(ui, view, asked);
+            }
+        });
+}
+
+/// The Outliner's rows: each model shown, and a model hung on a body
+/// indented under that body. The first model, the one the tabs work on, is
+/// marked. A click on another model makes it the first (`active`). A
+/// right-click offers Make active, Hang on, Unhang, Open project and
+/// Remove.
+fn outliner_rows(
+    ui: &mut egui::Ui,
+    view: &ModelView,
+    remove_one: &mut Option<usize>,
+    asked: &mut Vec<String>,
+) {
+    fn add(view: &ModelView, at: usize, depth: usize, order: &mut Vec<(usize, usize)>) {
+        order.push((at, depth));
+        for child in 0..view.parts.len() {
+            if child != at && view.hung_body(child) == Some(at) && depth < 4 {
+                add(view, child, depth + 1, order);
+            }
+        }
+    }
+    let mut order = Vec::new();
+    for at in 0..view.parts.len() {
+        if view.hung_body(at).is_none() {
+            add(view, at, 0, &mut order);
+        }
+    }
     let bodies: Vec<usize> = (0..view.parts.len())
         .filter(|&at| view.headhook_of(at).is_some())
         .collect();
-    if bodies.is_empty() {
-        return;
-    }
-    for (at, part) in view.parts.iter().enumerate() {
-        if view.headhook_of(at).is_some() {
-            continue;
+    ui.spacing_mut().item_spacing.y = 2.0;
+    for (at, depth) in order {
+        let part = &view.parts[at];
+        let detail = match (at, view.hung_body(at), &part.from) {
+            (0, ..) => "active".to_string(),
+            (_, Some(_), _) => "hung".to_string(),
+            (_, None, From::Game(game)) => game_label(*game).to_string(),
+            (_, None, From::File { .. }) if part.project.is_some() => "project".to_string(),
+            (_, None, From::File { .. }) => "file".to_string(),
+        };
+        let row = ui
+            .horizontal(|ui| {
+                ui.add_space(depth as f32 * 16.0);
+                theme::row(ui, at == 0, &part.shown(), &detail)
+            })
+            .inner
+            .on_hover_text(format!(
+                "{}\n{}. Click to make it the model the tabs work on. Right-click for more.",
+                part.name,
+                part.origin_label()
+            ));
+        if row.clicked() && at != 0 {
+            asked.push(format!("active {}", at + 1));
         }
-        ui.horizontal(|ui| {
-            ui.label(format!("Hang {} on", part.shown()))
-                .on_hover_text("Hang this model at a body's headhook, as the game hangs a head.");
-            let hung = view.hung_body(at);
-            let shown = hung.map_or_else(|| "None".to_string(), |body| view.parts[body].shown());
-            egui::ComboBox::from_id_salt(("hang", at))
-                .selected_text(shown)
-                .show_ui(ui, |ui| {
-                    if ui.selectable_label(hung.is_none(), "None").clicked() && hung.is_some() {
-                        asked.push(format!("unhang {}", at + 1));
-                    }
-                    for &body in &bodies {
-                        let chosen = hung == Some(body);
-                        let label = format!("{} ({})", view.parts[body].shown(), body + 1);
-                        if ui.selectable_label(chosen, label).clicked() && !chosen {
+        row.context_menu(|ui| {
+            if ui
+                .add_enabled(at != 0, egui::Button::new("Make active"))
+                .clicked()
+            {
+                asked.push(format!("active {}", at + 1));
+                ui.close();
+            }
+            let others: Vec<usize> = bodies.iter().copied().filter(|&body| body != at).collect();
+            if view.headhook_of(at).is_none() && !others.is_empty() {
+                ui.menu_button("Hang on", |ui| {
+                    for body in others {
+                        let chosen = view.hung_body(at) == Some(body);
+                        if ui
+                            .selectable_label(chosen, view.parts[body].shown())
+                            .clicked()
+                        {
                             asked.push(format!("hang {} on {}", at + 1, body + 1));
+                            ui.close();
                         }
                     }
                 });
+            }
+            let heads: Vec<usize> = (0..view.parts.len())
+                .filter(|&head| head != at && view.headhook_of(head).is_none())
+                .collect();
+            if view.headhook_of(at).is_some() && !heads.is_empty() {
+                ui.menu_button("Hang here", |ui| {
+                    for head in heads {
+                        let chosen = view.hung_body(head) == Some(at);
+                        if ui
+                            .selectable_label(chosen, view.parts[head].shown())
+                            .clicked()
+                        {
+                            asked.push(match chosen {
+                                true => format!("unhang {}", head + 1),
+                                false => format!("hang {} on {}", head + 1, at + 1),
+                            });
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            if view.hung_body(at).is_some() && ui.button("Unhang").clicked() {
+                asked.push(format!("unhang {}", at + 1));
+                ui.close();
+            }
+            if let Some(project) = &part.project
+                && ui.button("Open project").clicked()
+            {
+                asked.push(format!("open project {}", project.name));
+                ui.close();
+            }
+            if ui
+                .add_enabled(at != 0, egui::Button::new("Remove"))
+                .clicked()
+            {
+                *remove_one = Some(at);
+                ui.close();
+            }
         });
     }
+    if view.parts.len() > 1 {
+        ui.label(
+            egui::RichText::new("Right-click a body or a head to hang one on the other.").weak(),
+        );
+    }
+}
+
+/// The tools along the view's left edge: Select, Move, Rotate and Scale for
+/// the gizmo, Snap, and Undo. While the mesh is edited they work on the
+/// selected vertices. They need a model from a file.
+fn tool_strip(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
+    let enabled = view.adjustable().is_some();
+    let what = if view.editing {
+        "the selected vertices"
+    } else {
+        "the model"
+    };
+    let size = egui::vec2(ui.available_width(), 30.0);
+    for (tool, label, tip) in [
+        (None, "Select", "No gizmo. (Q)".to_string()),
+        (
+            Some(GizmoTool::Move),
+            "Move",
+            format!("Drag {what} to move it. (W)"),
+        ),
+        (
+            Some(GizmoTool::Rotate),
+            "Rotate",
+            format!("Turn {what} about its middle or origin. (E)"),
+        ),
+        (
+            Some(GizmoTool::Scale),
+            "Scale",
+            format!("Scale {what} about its middle or origin. (R)"),
+        ),
+    ] {
+        let button = egui::Button::new(label).selected(view.gizmo_tool == tool);
+        if ui
+            .add_enabled_ui(enabled, |ui| ui.add_sized(size, button))
+            .inner
+            .on_hover_text(tip)
+            .clicked()
+        {
+            asked.push(format!("gizmo {}", GizmoTool::word(tool)));
+        }
+    }
+    ui.separator();
+    let snap = egui::Button::new("Snap").selected(view.snapping);
+    if ui
+        .add_enabled_ui(enabled, |ui| ui.add_sized(size, snap))
+        .inner
+        .on_hover_text("Move in steps of 1 cm, turn in steps of 15°, and scale in steps of 10%.")
+        .clicked()
+    {
+        let word = if view.snapping { "off" } else { "on" };
+        asked.push(format!("gizmo snap {word}"));
+    }
+    let undo = egui::Button::new("Undo");
+    if ui
+        .add_enabled_ui(enabled && !view.undo.is_empty(), |ui| {
+            ui.add_sized(size, undo)
+        })
+        .inner
+        .on_hover_text("Take back the last change. (Ctrl+Z)")
+        .clicked()
+    {
+        asked.push("undo".to_string());
+    }
+}
+
+/// The view's hints in its top left corner: the grid's spacing, and how the
+/// mouse moves the camera.
+fn view_hints(ctx: &egui::Context, view: &ModelView, free: egui::Rect) {
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::new("view hints"),
+        ))
+        .with_clip_rect(free);
+    let fine = view.shown.size().max_element() < FINE_GRID_BELOW;
+    let grid = if fine {
+        "Grid lines are 1 m and 10 cm apart."
+    } else {
+        "Grid lines are 1 m apart."
+    };
+    let mouse = if view.editing {
+        "Click or drag to select. Alt+drag to orbit. Right-drag to pan. Scroll to zoom. F frames \
+         the models."
+    } else {
+        "Drag to orbit. Right-drag to pan. Scroll to zoom. F frames the models."
+    };
+    for (line, text) in [grid, mouse].into_iter().enumerate() {
+        painter.text(
+            free.min + egui::vec2(12.0, 10.0 + line as f32 * 18.0),
+            egui::Align2::LEFT_TOP,
+            text,
+            egui::FontId::proportional(13.0),
+            theme::TEXT_DIM,
+        );
+    }
+}
+
+/// The Mesh section: the wireframe, and editing the first model's mesh.
+/// Each control asks for the command an agent would send, into `asked`.
+fn mesh_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
+    if !view.editing {
+        ui.label(
+            egui::RichText::new(
+                "Choose Edit mesh in the top bar to select the model's vertices and move, turn, \
+                 scale or delete them.",
+            )
+            .weak(),
+        );
+        if ui.add(theme::primary_button("Edit mesh")).clicked() {
+            asked.push("mesh edit on".to_string());
+        }
+        return;
+    }
+    ui.horizontal(|ui| {
+        for (label, words, tip) in [
+            ("All", "select all", "Select every vertex. (A)"),
+            ("None", "select none", "Select no vertex. (Alt+A)"),
+            (
+                "Linked",
+                "select linked",
+                "Grow the selection by the vertices joined to it by an edge. (L)",
+            ),
+            (
+                "Invert",
+                "select invert",
+                "Select what is not selected, and not what is. (I)",
+            ),
+        ] {
+            if ui.button(label).on_hover_text(tip).clicked() {
+                asked.push(format!("mesh {words}"));
+            }
+        }
+        if ui
+            .add_enabled(
+                !view.selection.is_empty(),
+                egui::Button::new("Delete faces"),
+            )
+            .on_hover_text("Delete every triangle whose three corners are selected. (Delete or X)")
+            .clicked()
+        {
+            asked.push("mesh delete".to_string());
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Soft selection");
+        let mut radius = view.soft_radius;
+        if ui
+            .add(
+                egui::Slider::new(&mut radius, 0.0..=0.3)
+                    .suffix(" m")
+                    .max_decimals(3),
+            )
+            .on_hover_text(
+                "How far around the selection an edit reaches, fading out. 0 moves only the \
+                 selection.",
+            )
+            .changed()
+        {
+            asked.push(format!("mesh soft {radius:.3}"));
+        }
+    });
+    ui.label(format!("{} vertices are selected.", view.selection.len()));
+    ui.label(
+        egui::RichText::new(
+            "Click a triangle to select its three corners, or click near a corner to select that \
+             vertex alone. Shift+click adds to the selection, or takes away what is selected \
+             already. Drag to select every vertex in a box, through the model. Alt+drag turns the camera. Move, turn or \
+             scale the selection with the gizmo (W, E, R). Ctrl+Z takes a change back. The edits \
+             are kept as the project's new source when Save in the top bar is pressed.",
+        )
+        .weak(),
+    );
 }
 
 /// The Pose section's clip controls: the first body's KOTOR clips to choose
@@ -4859,6 +6818,7 @@ fn motion_controls(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<Stri
         }
     });
     if let Some(length) = view.motion_length().filter(|length| *length > 0.0) {
+        ui.spacing_mut().slider_width = (ui.available_width() - 110.0).max(120.0);
         let mut at = view.clip_time;
         let slider = egui::Slider::new(&mut at, 0.0..=length)
             .suffix(" s")
@@ -4991,6 +6951,14 @@ fn worn_heads(ui: &mut egui::Ui, view: &mut ModelView) {
     }
 }
 
+/// Whether a model project named `name` exists already.
+fn project_taken(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && model_edit::project::root(|var| std::env::var(var).ok())
+            .is_some_and(|root| root.join(name).join("model.toml").is_file())
+}
+
 /// A model project's name made from a file's name: lowercase, with every
 /// character a project name may not hold made a hyphen, at most 64
 /// characters, and without its file ending.
@@ -5025,22 +6993,18 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
     {
         // The rigged model becomes a project's source, so a model that is
         // not kept in a project yet is kept in one first.
-        if view.project_typed.trim().is_empty()
-            && let Some(part) = view.parts.first()
-        {
-            view.project_typed = suggested_project_name(part.short());
-        }
-        ui.horizontal(|ui| {
-            ui.label("Project");
-            ui.add(
-                egui::TextEdit::singleline(&mut view.project_typed)
-                    .hint_text("Project name")
-                    .desired_width(200.0),
+        if project_taken(&view.project_typed) {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "A model project named {} already exists. Choose another name, or open that                      project from the picker to rig it again.",
+                    view.project_typed.trim()
+                ),
             );
-        });
+        }
         ui.label(
             egui::RichText::new(
-                "The rigged model is kept as a model project, so the model is first kept in a                  project of this name.",
+                "The rigged model is kept as a model project, so the model is first kept in the project named in the top bar.",
             )
             .weak(),
         );
@@ -5054,7 +7018,9 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
                 .desired_width(160.0),
         );
         let has_project = view.parts.first().is_some_and(|part| part.project.is_some());
-        let name_ok = has_project || model_edit::project::name_problem(&view.project_typed).is_none();
+        let name_ok = has_project
+            || (model_edit::project::name_problem(&view.project_typed).is_none()
+                && !project_taken(&view.project_typed));
         let ready = !view.rig_typed.trim().is_empty() && view.exporting.is_none() && name_ok;
         let label = if has_project { "Rig" } else { "Create project and rig" };
         if ui
@@ -5178,59 +7144,10 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
     );
 }
 
-/// The Adjust section: the model from a file scaled, turned, and given its
+/// The Transform tab: the model from a file scaled, turned, and given its
 /// origin. Each control asks for the command an agent would send, into
 /// `asked`.
 fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
-    ui.horizontal(|ui| {
-        ui.label("Gizmo");
-        for (tool, label, tip) in [
-            (None, "Off", "No gizmo on the model. (Q)"),
-            (
-                Some(GizmoTool::Move),
-                "Move",
-                "Drag the model to move it against its origin. (W)",
-            ),
-            (
-                Some(GizmoTool::Rotate),
-                "Rotate",
-                "Turn the model about its origin. (E)",
-            ),
-            (
-                Some(GizmoTool::Scale),
-                "Scale",
-                "Scale the model about its origin. (R)",
-            ),
-        ] {
-            if ui
-                .selectable_label(view.gizmo_tool == tool, label)
-                .on_hover_text(tip)
-                .clicked()
-            {
-                asked.push(format!("gizmo {}", GizmoTool::word(tool)));
-            }
-        }
-        let mut snapping = view.snapping;
-        if ui
-            .checkbox(&mut snapping, "Snap")
-            .on_hover_text(
-                "Move in steps of 1 cm, turn in steps of 15°, and scale in steps of 10%.",
-            )
-            .changed()
-        {
-            asked.push(format!(
-                "gizmo snap {}",
-                if snapping { "on" } else { "off" }
-            ));
-        }
-        if ui
-            .add_enabled(!view.undo.is_empty(), egui::Button::new("Undo"))
-            .on_hover_text("Take back the last change of the scale, turn or origin. (Ctrl+Z)")
-            .clicked()
-        {
-            asked.push("undo".to_string());
-        }
-    });
     if let Some(picked) = &view.picking {
         let what = match picked {
             Picked::Origin => "the origin".to_string(),
@@ -5248,35 +7165,12 @@ fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<Strin
         .and_then(|at| view.parts[at].project.as_ref())
         .map(|project| (project.name.clone(), project.folder.display().to_string()));
     match project {
-        Some((name, folder)) => {
-            ui.label(format!("Model project {name}"))
-                .on_hover_text(folder);
-            ui.label(egui::RichText::new("Every change is saved in the project at once.").weak());
-        }
+        Some(_) => {}
         None => {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut view.project_typed)
-                        .hint_text("Project name")
-                        .desired_width(160.0),
-                );
-                let problem = model_edit::project::name_problem(&view.project_typed);
-                if ui
-                    .add_enabled(problem.is_none(), theme::primary_button("Create project"))
-                    .on_hover_text(
-                        "Keep this model and its adjustment as a model project of its own.",
-                    )
-                    .on_disabled_hover_text(
-                        "Enter a name: lowercase letters, digits, hyphens and underscores.",
-                    )
-                    .clicked()
-                {
-                    asked.push(format!("project create {}", view.project_typed));
-                }
-            });
             ui.label(
                 egui::RichText::new(
-                    "Changes are lost when the viewer closes, until a project is created.",
+                    "This model is not kept yet. Name its project in the top bar and press Create \
+                     project. Changes are lost when the viewer closes, until a project is created.",
                 )
                 .weak(),
             );
@@ -5396,7 +7290,6 @@ fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<Strin
         .weak(),
     );
     hooks_part(ui, view, asked);
-    export_part(ui, view, asked);
 }
 
 /// The Export section: the model's and the texture's names, the textures'
@@ -5409,46 +7302,83 @@ fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
     }
     ui.add_space(6.0);
     theme::section(ui, "Export");
-    egui::Grid::new("export names")
-        .num_columns(2)
-        .show(ui, |ui| {
-            ui.label("Model name");
-            ui.add(egui::TextEdit::singleline(&mut view.export_typed.model).desired_width(150.0));
-            ui.end_row();
-            ui.label("Texture name");
-            ui.add(egui::TextEdit::singleline(&mut view.export_typed.texture).desired_width(150.0));
-            ui.end_row();
-            ui.label("Supermodel").on_hover_text(
-                "For a body: the model its animations come from, such as s_female02 for K1's                  Sith trooper. Empty for the one the source names.",
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut view.export_typed.supermodel)
-                    .hint_text("As the source names it")
-                    .desired_width(150.0),
-            );
-            ui.end_row();
-            ui.label("Texture size");
-            egui::ComboBox::from_id_salt("export size")
-                .selected_text(match view.export_typed.size {
-                    None => "As is".to_string(),
-                    Some(pixels) => format!("{pixels} px"),
-                })
-                .show_ui(ui, |ui| {
-                    for size in [None, Some(2048), Some(1024)] {
-                        let label =
-                            size.map_or_else(|| "As is".to_string(), |px| format!("{px} px"));
-                        ui.selectable_value(&mut view.export_typed.size, size, label);
-                    }
-                });
-            ui.end_row();
-        });
+    // A field's label, as wide as the others, so the fields line up.
+    let label = |ui: &mut egui::Ui, text: &str| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(100.0, theme::CONTROL),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(100.0);
+                ui.label(text)
+            },
+        )
+        .inner
+    };
+    let mut typed_in = None;
     ui.horizontal(|ui| {
-        ui.label("Also as");
+        label(ui, "Model name").on_hover_text(
+            "The name the model is written under. A name of the games' own models replaces that \
+             model everywhere the games use it.",
+        );
+        let field =
+            ui.add(egui::TextEdit::singleline(&mut view.export_typed.model).desired_width(170.0));
+        if field.gained_focus() || field.changed() {
+            typed_in = Some(ExportField::Model);
+        }
+    });
+    export_suggestions(ui, view, ExportField::Model, asked);
+    ui.horizontal(|ui| {
+        label(ui, "Texture name").on_hover_text(
+            "The name the texture is written under. A name of the games' own textures replaces \
+             that texture everywhere the games use it.",
+        );
+        let field =
+            ui.add(egui::TextEdit::singleline(&mut view.export_typed.texture).desired_width(170.0));
+        if field.gained_focus() || field.changed() {
+            typed_in = Some(ExportField::Texture);
+        }
+    });
+    export_suggestions(ui, view, ExportField::Texture, asked);
+    ui.horizontal(|ui| {
+        label(ui, "Supermodel").on_hover_text(
+            "For a body: the model its animations come from, such as s_female02 for K1's Sith \
+             trooper. Empty for the one the source names.",
+        );
+        let field = ui.add(
+            egui::TextEdit::singleline(&mut view.export_typed.supermodel)
+                .hint_text("As the source names it")
+                .desired_width(170.0),
+        );
+        if field.gained_focus() || field.changed() {
+            typed_in = Some(ExportField::Supermodel);
+        }
+    });
+    export_suggestions(ui, view, ExportField::Supermodel, asked);
+    ui.horizontal(|ui| {
+        label(ui, "Texture size");
+        egui::ComboBox::from_id_salt("export size")
+            .selected_text(match view.export_typed.size {
+                None => "As is".to_string(),
+                Some(pixels) => format!("{pixels} px"),
+            })
+            .show_ui(ui, |ui| {
+                for size in [None, Some(2048), Some(1024)] {
+                    let shown = size.map_or_else(|| "As is".to_string(), |px| format!("{px} px"));
+                    ui.selectable_value(&mut view.export_typed.size, size, shown);
+                }
+            });
+    });
+    ui.horizontal(|ui| {
+        label(ui, "Also as")
+            .on_hover_text("Each name gets a copy of the model, drawn with the same textures.");
         let typed = ui.add(
             egui::TextEdit::singleline(&mut view.also_typed)
                 .hint_text("More model names")
-                .desired_width(150.0),
+                .desired_width(170.0),
         );
+        if typed.gained_focus() || typed.changed() {
+            typed_in = Some(ExportField::Also);
+        }
         if typed.lost_focus() {
             let names = view
                 .also_typed
@@ -5471,9 +7401,11 @@ fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
         {
             asked.push("export also variants".to_string());
         }
-    })
-    .response
-    .on_hover_text("Each name gets a copy of the model, drawn with the same textures.");
+    });
+    export_suggestions(ui, view, ExportField::Also, asked);
+    if typed_in.is_some() {
+        view.export_suggest = typed_in;
+    }
     ui.checkbox(&mut view.export_typed.shine, "KOTOR shine")
         .on_hover_text(
             "Make the metallic map into the texture's alpha, with a TXI, so metal shines in the \
@@ -5579,7 +7511,106 @@ fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
     }
 }
 
-/// The Hooks part of the Adjust section: each hook with its point as shown
+/// The names suggested under the Export field `field`, as a list of rows, while it is the one
+/// last typed in: KOTOR 1's and KOTOR 2's models, or their textures for the
+/// Texture name field, whose names hold what is typed (for Also as, its
+/// last name). Each button shows the name, then its kind, who wears it and
+/// the games that have it. A click puts the name in the field. None while
+/// the field holds a name found whole.
+fn export_suggestions(
+    ui: &mut egui::Ui,
+    view: &mut ModelView,
+    field: ExportField,
+    asked: &mut Vec<String>,
+) {
+    if view.export_suggest != Some(field) {
+        return;
+    }
+    let typed = match field {
+        ExportField::Model => view.export_typed.model.clone(),
+        ExportField::Texture => view.export_typed.texture.clone(),
+        ExportField::Supermodel => view.export_typed.supermodel.clone(),
+        // After a space, a new name is begun, and nothing is typed of it.
+        ExportField::Also if view.also_typed.ends_with(char::is_whitespace) => String::new(),
+        ExportField::Also => (view.also_typed.split_whitespace().last())
+            .unwrap_or("")
+            .to_string(),
+    };
+    let typed = typed.trim().to_ascii_lowercase();
+    if typed.is_empty() {
+        return;
+    }
+    let textures = field == ExportField::Texture;
+    let key = (
+        field,
+        typed.clone(),
+        view.catalog.models.len() + view.catalog.textures.len(),
+    );
+    let found = match &view.suggested {
+        Some((known, found)) if *known == key => found.clone(),
+        _ => {
+            let found = (view.catalog).kotor_names(
+                &typed,
+                textures,
+                field == ExportField::Supermodel,
+                SUGGESTIONS,
+            );
+            view.suggested = Some((key, found.clone()));
+            found
+        }
+    };
+    if found.iter().any(|(name, _)| *name == typed) {
+        return;
+    }
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.add_space(100.0);
+        ui.vertical(|ui| {
+            ui.set_max_width(360.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (name, about) in &found {
+                if theme::suggestion(ui, name, about)
+                    .on_hover_text(about)
+                    .clicked()
+                {
+                    chosen = Some(name.clone());
+                }
+            }
+            if found.is_empty() {
+                let read = view
+                    .catalog
+                    .models
+                    .iter()
+                    .any(|(game, _)| *game != Game::JediAcademy);
+                let said = match (read, textures) {
+                    (false, _) => "The games' names are still being read.",
+                    (true, true) => "No texture of KOTOR 1 or KOTOR 2 matches.",
+                    (true, false) => "No model of KOTOR 1 or KOTOR 2 matches.",
+                };
+                ui.label(egui::RichText::new(said).weak());
+            }
+        });
+    });
+    let Some(name) = chosen else {
+        return;
+    };
+    match field {
+        ExportField::Model => view.export_typed.model = name,
+        ExportField::Texture => view.export_typed.texture = name,
+        ExportField::Supermodel => view.export_typed.supermodel = name,
+        ExportField::Also => {
+            let mut names: Vec<&str> = view.also_typed.split_whitespace().collect();
+            names.pop();
+            names.push(&name);
+            let names = names.join(" ");
+            asked.push(format!("export also {names}"));
+            view.also_typed = names;
+        }
+    }
+    view.export_suggest = None;
+}
+
+/// The Hooks part of the Transform tab: each hook with its point as shown
 /// and Remove, and a hook set by name, at the muzzle or at a typed point.
 fn hooks_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
     ui.add_space(4.0);
@@ -5929,6 +7960,15 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "picking": view.picking.as_ref().map(Picked::words),
             "gizmo": { "tool": GizmoTool::word(view.gizmo_tool), "snap": view.snapping },
             "undo": view.undo.len(),
+            "unsaved": view.unsaved,
+            "mesh": {
+                "wireframe": view.show_wireframe,
+                "editing": view.editing,
+                "selected": view.selection.len(),
+                "soft": view.soft_radius,
+                "edited": view.mesh_edited,
+                "middle": view.selection_middle().map(|middle| middle.to_array()),
+            },
             "exporting": view.exporting.is_some(),
             "clip": {
                 "name": view.clip,
@@ -5990,6 +8030,9 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "message": view.message,
             "catalog": view.catalog.models.iter()
                 .map(|(game, models)| (game.key().to_string(), models.len().into()))
+                .collect::<serde_json::Map<String, serde_json::Value>>(),
+            "textures": view.catalog.textures.iter()
+                .map(|(game, names)| (game.key().to_string(), names.len().into()))
                 .collect::<serde_json::Map<String, serde_json::Value>>(),
             "orbit": {
                 "target": orbit.target.to_array(),

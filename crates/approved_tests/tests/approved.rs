@@ -14531,7 +14531,9 @@ fn model_import_fbx() {
 /// characters is refused. Its folder is listed among the model projects. A second project of
 /// the same name, a name with a capital or a dot, and an empty name are
 /// refused. A `model.toml` whose source points out of its folder is
-/// refused.
+/// refused. A source replaced by an edited copy of the model
+/// (`ModelProject::replace_source`) keeps the project's adjustment, hook
+/// and joint fit, and the old source is kept in `source/history/1`.
 #[test]
 fn model_projects_round_trip() {
     use model_edit::project::{self, Adjustment, ModelProject};
@@ -14602,6 +14604,25 @@ fn model_projects_round_trip() {
     )
     .unwrap();
     assert!(ModelProject::open(&root.join("away")).is_err());
+
+    let mut fit = model_edit::project::JointFit::new("bone_a");
+    fit.scale = 1.25;
+    made.fits = vec![fit];
+    made.save().unwrap();
+    let edited = root.join("edited");
+    std::fs::create_dir_all(&edited).unwrap();
+    std::fs::copy(models.join("box.fbx"), edited.join("box-edited.fbx")).unwrap();
+    let history = made
+        .replace_source(&edited.join("box-edited.fbx"), &[])
+        .unwrap();
+    assert_eq!(history, "source/history/1");
+    assert!(root.join("box/source/history/1/box.fbx").is_file());
+    let opened = ModelProject::open(&root.join("box")).unwrap();
+    assert_eq!(opened.source, "source/box-edited.fbx");
+    assert_eq!(opened.adjust, made.adjust);
+    assert_eq!(opened.hooks, made.hooks);
+    assert_eq!(opened.fits, made.fits);
+    assert_eq!(opened.adjust.scale, 0.5);
 
     remove_test_folder(&root);
 }

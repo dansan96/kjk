@@ -122,7 +122,35 @@ lines run along the X, Y and Z axes from the model's origin. KOTOR, TSL
 and Jedi Academy models are all shown in meters, Z up, so two models of
 different games compare at their true sizes.
 
-The panel on the right gives the model's width (X), depth (Y) and height
+The viewer's window has five parts, laid out as Blender lays out its
+window:
+
+- The top bar holds Back to picker, the project's name and Save. It also
+  holds the mode, Object or Edit mesh, and two view buttons. Wireframe
+  draws the active model's triangles as lines over it. Bones draws the
+  bones of each body shown.
+- The tool strip along the view's left edge holds Select, Move, Rotate
+  and Scale for the gizmo, then Snap and Undo.
+- The timeline under the view holds the poses, the clip list, Play or
+  Pause, Next frame and the time slider.
+- The Outliner, at the top of the panel on the right, lists the models
+  shown. A model hung on a body is indented under that body.
+- The Properties, under the Outliner, have five tabs: Model, Transform,
+  Mesh, Rig and Export. Transform, Mesh and Rig are shown only while the
+  active model is from a file.
+
+The first model in the Outliner is the active model, marked "active".
+The tabs, the tool strip, the mesh editing, the rig and Save all work on
+it. A click on another model in the Outliner makes that model the active
+one. A right-click on a model offers Make active, Open project and Remove.
+On a head it also offers Hang on, and on a body Hang here. Unhang is
+offered for a model that hangs on a body. While the active model has changes not saved, no
+other model can be made active, so save or undo the changes first. In a
+script, `edit active MODEL` makes a model active, by its number in the
+list (1 for the first) or by its name. `edit tab model`, `transform`,
+`mesh`, `rig` or `export` shows that tab.
+
+The Model tab gives the active model's width (X), depth (Y) and height
 (Z) in meters, and its triangles, vertices and meshes. It lists the
 textures the model names and marks a texture the game's files lack as
 missing.
@@ -140,16 +168,18 @@ closely at a hook or a grip.
 `dump` reports the model's size, box, counts, textures and the camera
 (`model_view`).
 
-A model from a file can be fitted to the games in the panel's Adjust
-section. The section is there whenever a model from a file is shown. It
+A model from a file can be fitted to the games with the tool strip and
+the panel's Transform tab. They work while the active model is from a
+file. It
 changes how the model is shown, not the file.
 
-- **Gizmo** puts the level editor's handles on the model, at its origin.
-  Off shows no handles. Move drags the model along an axis or across a
+- **Move**, **Rotate** and **Scale** in the tool strip put the level
+  editor's handles on the model, at its origin. **Select** shows no
+  handles. Move drags the model along an axis or across a
   plane, and the origin stays where it is, so a drag moves the grip along
   the model. Rotate turns the model about the origin around X, Y or Z, by
   any angle. Scale scales it evenly about the origin. Q, W, E and R pick
-  Off, Move, Rotate and Scale, as in the level editor. With Snap ticked,
+  Select, Move, Rotate and Scale, as in the level editor. With Snap on,
   a move goes in steps of 1 cm, a turn in steps of 15°, and a scale in
   steps of 10%. While a character holds the model, the handles stand in
   his hand. A drag elsewhere in the view still turns the camera. The
@@ -210,7 +240,7 @@ turn as a quaternion, and the point of the file's model that is its
 origin). The adjustment is kept when the model is a model project
 ("Model projects", below).
 
-The panel's In hand section puts the model in a character's right hand,
+The timeline's In hand buttons put the model in a character's right hand,
 so a weapon's grip can be checked before it is exported. The character
 is Carth (`p_carthbb` with the head `p_carthh`). He holds the model at
 its origin, as the game holds a weapon. He is posed by the same code that
@@ -229,15 +259,15 @@ That code needs Jedi Academy installed, as play does.
   long is held as a rifle at first, and a shorter one as a pistol.
 
 The camera then turns around his right hand, 1.6 m from it. The model's
-hooks are marked where they are in his hand. A change in the Adjust
-section poses him again at once. While he holds the model, a compared
+hooks are marked where they are in his hand. A change in the Transform
+tab poses him again at once. While he holds the model, a compared
 model is not shown. Breathing is not shown. In a script,
 `edit hold ready`, `edit hold aimed`, `edit hold firing` and `edit hold
 walking` pose him, with `rifle` or `pistol` after it for the grip,
 and `edit hold off` lets go. `dump` gives the stance, the grip and where
 his right hand is (`hold`).
 
-When the first model is a body, the section is called Pose instead. A
+When the active model is a body, the timeline says Pose instead. A
 body here is a model with bones, a mesh bound to them, and a right hand
 node (`rhand`), such as K1's Sith trooper or a body rigged on it in
 Blender. Carth is then not shown. The body itself is posed by the game's
@@ -255,17 +285,70 @@ or folded part, and a hand that misses the gun shows that the mesh's arm
 does not lie along the arm bones. While a body is posed, its hooks are
 not marked and the model cannot be picked on.
 
-The Bones check box draws the bones of each body shown: a dot at each
+The Bones button in the top bar draws the bones of each body shown: a dot at each
 joint and a line to the joint it hangs from, over the models. The first
 model's bones are yellow, and a compared model's bones are cyan. The
 bones follow the pose. In a script, `edit bones on` and `edit bones off`
 show and hide them.
 
-The Clip list plays one of a body's own KOTOR clips, such as `walk`,
+#### Editing the mesh
+
+The Mesh tab edits the active model's mesh in the viewer, so a small fix
+does not need Blender. The active model must be one from a file or a
+model project.
+
+The Wireframe button in the top bar draws the model's triangles as blue lines over
+it. The wireframe is drawn only while the model stands at rest, with no
+pose and no clip.
+
+Edit mesh in the top bar turns editing on, and Object turns it off.
+While editing is on, the model cannot be posed and plays no clip, and a
+rig or Blender's file is refused until the mesh edits are saved or taken
+back. With no vertex selected, Move, Rotate and Scale show no gizmo. Turning it on lets go of a pose
+and a clip, and turns the wireframe on. While editing is on, the mouse
+selects the model's vertices, which are drawn as orange dots:
+
+- A click on a triangle selects its three corners. A click near one of
+  its corners selects that vertex alone. Where triangles lie over each
+  other, the one nearest the camera is picked. Shift+click adds to the
+  selection, or takes away the vertices clicked if they are all selected
+  already. A click where there is no triangle and no vertex lets go of
+  the selection.
+- A drag with the left button draws a box. Every vertex inside the box is
+  selected, including those on the far side of the model. Shift+drag
+  adds them to the selection.
+- Alt with the left button turns the camera, since the left button alone
+  selects. The right button and the mouse wheel work as they always do.
+- All (A) selects every vertex, and None (Alt+A) selects none. Linked (L)
+  grows the selection by one step. It adds every vertex that shares an
+  edge with a selected vertex. Each press grows it one step more. Invert (I) selects what was not selected
+  instead of what was.
+- Delete faces (Delete or X) deletes every triangle whose three corners
+  are all selected.
+
+The tool strip's Move, Rotate and Scale, or W, E and R, put the gizmo on
+the selection. The gizmo moves, turns and scales the selection about its
+middle. The orange dots follow the drag, and the mesh changes when the
+drag ends. The Soft selection slider makes an edit reach past the
+selection, from 0 to 0.3 meters. A vertex that is not selected but lies
+within that distance of a selected one moves part of the way: all of the
+way next to the selection, and none at the slider's distance. At 0 only
+the selection moves.
+
+Ctrl+Z takes back the last move, turn, scale or delete. An edit counts as
+a change not saved. Save in the top bar writes the edited model as the
+project's new source. The old source is kept in the project's history,
+and the project's scale, turn, hooks and joint fits stay as they are. A
+rigged model keeps its skeleton and its weights, so it still poses and
+plays its clips. A model from a file is made a model project with the
+name in the top bar first. A model with every triangle deleted cannot be
+saved.
+
+The timeline's Clip list plays one of a body's own KOTOR clips, such as `walk`,
 `run`, `pause1` or `die`, in a loop. The list holds the first body's
 clips: its own, and those of its supermodels, which is where a KOTOR body
 gets its clips. A body from a file reads its supermodels from the game
-chosen in the Rig section. Every body shown that has a clip of that name
+chosen in the Rig tab. Every body shown that has a clip of that name
 plays it at the same time, so a new body and the KOTOR body it was rigged
 on move side by side. Play plays the clip in a loop from where it is, and
 Pause stops it there. Next frame stops it and shows its next frame, a
@@ -280,14 +363,13 @@ and `edit clip at 0.4` stop, start and stand it, and `edit clip off` stops
 it.
 
 More models can be shown with the first to compare them, up to 8 models
-in all. The panel's
-Compare section picks its game, KOTOR 1, KOTOR 2 or Jedi Academy, and
-takes its name. As a name is typed, the section suggests up to 12 models
+in all. Add a model…, beside the Outliner's heading, opens a window that picks its game, KOTOR 1, KOTOR 2 or Jedi Academy, and
+takes its name. As a name is typed, it suggests up to 12 models
 of that game whose names hold what is typed. A click on a suggestion, or
 Add, adds the model to those shown. The suggestions come from each game's shared data
 and Jedi Academy's archives, read on a separate thread as the viewer
 opens, so a model that only one level holds is not suggested. With File
-picked in place of a game, the section takes the path of an FBX file, and
+picked in place of a game, it takes the path of an FBX file, and
 Browse chooses one in the system's dialog. With Project picked, it lists
 the model projects whose names hold what is typed, the latest first, so a
 rigged body or head can be shown beside the others.
@@ -298,22 +380,24 @@ column for each model. With two models, a Ratio column gives the second
 model's width, depth, height and counts over the first's. A Ratio of
 ×0.37 under Depth means the second model is 37% as deep as the first.
 With more models, each value gives its ratio to the first model's when
-the pointer rests on it. The Compare section lists the models compared
-with the first, each with a Remove button, and Remove all stops showing
-every model but the first. A ninth model is refused until one is
+the pointer rests on it. The Outliner lists every model shown.
+Remove, in a model's right-click menu, stops showing that model. Remove
+all stops showing every model but the active one. A ninth model is refused until one is
 removed. Each model is numbered in the list, the first as 1.
 
 A head can be hung on a body, as the game hangs a head on a body with a
 separate head model, such as Carth's head `p_carthh` on his body
-`p_carthbb`. The Compare section has a "Hang ... on" choice for each model
-that is no body, with every body shown that has a `headhook` node. A hung
-head stands at that body's `headhook`, leaves the row, and its place in
-the list says "On the headhook of" and the body's name. It follows the
+`p_carthbb`. Right-click a head in the Outliner and choose a body under Hang on, or
+right-click a body and choose a head under Hang here. Hang on lists every
+body shown that has a `headhook` node. Hang here lists every model shown
+that has none. A hung
+head stands at that body's `headhook`, leaves the row, and the Outliner
+shows it under the body, marked "hung". It follows the
 body's pose and motion, and it plays the body's clip on its own neck and
 face. So bodies and heads can be tried on each other: Carth's body with
 Carth's head beside a new armor with a new head, or the new armor with
 Carth's own head. A model from a file can be hung too, so a new head is
-fitted on a game body, and its Adjust section still moves it, at the
+fitted on a game body, and its Transform tab still moves it, at the
 `headhook`. A model with its own head, such as K1's Sith trooper, has a
 `headhook` too, so a head hung on it shows on top of its own. Every body shown is posed, plays a clip and draws its bones, as
 the first does. A model that fails to load leaves what is shown as it
@@ -344,12 +428,29 @@ A model imported from a file is kept as a model project, a project of its
 own apart from the level editor's projects. A level project can use it
 later, for example to place a new prop in a KOTOR level.
 
-The Adjust section of the viewer names the project. A model from a file
-that is not kept yet has a Project name field and Create project. The
-name is 1 to 64 lowercase letters, digits, hyphens and underscores. Create
-project makes the project with the adjustment the model has then. Every
-later change of the adjustment is saved in the project at once. Until a
-project is created, the adjustment is lost when the viewer closes.
+The viewer's top bar shows the project's name as a field. For a model
+from a file that is not kept yet, the name is first made from the file's
+name, and Create project beside it makes the project with the model as it
+is then. For a project, the button is Save, which writes the project's
+changes: its adjustment, hooks, joint fits and export settings. Typed
+over with another name, the button becomes Save as new. It keeps the
+model, with its changes, as a new project of that name, and the viewer
+then shows the new one. The project it came from stays as it was last
+saved, so work can be saved as a second version. Beside the button the
+bar says whether there are unsaved changes. A name is 1 to 64 lowercase
+letters, digits, hyphens and underscores, and no other model project may
+have it.
+
+Changes are not saved until Save is pressed. Back to picker, Quit and
+the window's close button ask first while there are unsaved changes:
+Save, Don't save or Cancel. A rig and taking Blender's file write the
+project themselves, as they give it a new source.
+
+The picker's lists of level projects and model projects, and the
+viewer's list of model projects in the Add a model window, open a menu on a
+right click. Open opens the project. Delete removes the project's folder
+after asking, and cannot be undone. In the viewer, Add shows the project
+beside the others, and a project shown cannot be deleted.
 
 The model projects are folders in `model-projects` in kjk's own folder
 (Windows `%APPDATA%\kjk\model-projects`), beside the level editor's
@@ -374,8 +475,7 @@ model-project NAME` opens one from the picker.
 
 ### Exporting a model
 
-A model project is exported from the viewer's Export section, at the end
-of the Adjust section. The export writes a model that kjk loads. The
+A model project is exported from the viewer's Export tab. The export writes a model that kjk loads. The
 original games cannot load it.
 
 - **Model name** is the model's resource name, such as `w_blstrrfl_001`.
@@ -402,6 +502,16 @@ original games cannot load it.
   one the source names. kjk's FBX export of a KOTOR body names its
   supermodel (`kjk_supermodel`) and the node it takes its clips from
   (`kjk_animation_root`), and a body rigged on it in Blender keeps both.
+- As a name is typed in Model name, Texture name, Supermodel or Also as,
+  a list under the field suggests up to 12 names of KOTOR 1's and KOTOR
+  2's own that hold what is typed. Texture name suggests the games'
+  textures. The other fields suggest the games' models, each with its
+  kind, who wears it, and the games that have it. Supermodel lists the
+  games' supermodels, whose names start with `s_`, first. Also as
+  suggests for the last name typed in it. A click on a suggestion puts it
+  in the field. The list is shown under the field last typed in or
+  clicked, and it goes away once the field holds a whole name of the
+  games.
 - **KOTOR shine** makes metal shine in the original look, for players
   without PBR. The material's metallic map becomes the color texture's
   alpha, one minus it, and a TXI names the games' `cm_baremetal`
@@ -450,7 +560,7 @@ and `edit export mod [FOLDER]` or `edit export level PROJECT` writes it.
 
 ### Exporting to FBX
 
-The viewer's FBX section writes the first model shown as an FBX file, for
+The FBX part of the viewer's Export tab writes the active model as an FBX file, for
 Blender or another 3D program. Export FBX writes it into the folder typed
 in the section. With no folder typed, a model project's model goes into
 `fbx/` in the project's folder, and a game's model into
@@ -552,12 +662,12 @@ export fbx [FOLDER]` writes the file.
 
 ### Rigging a body
 
-The panel's Rig section binds a model project's model to the skeleton of
+The panel's Rig tab binds a model project's model to the skeleton of
 a KOTOR body, so that the game moves the new body as it moves that one.
 It is the same work as rigging by hand in Blender ("Exporting to FBX"),
 done in one step. Pick the game, type the body's name, such as
 `n_sithsoldier` for K1's Sith trooper, and press Rig. Turn the model to
-face +Y first, as the KOTOR bodies face, with the Adjust section.
+face +Y first, as the KOTOR bodies face, with the Transform tab.
 
 The rig goes in five steps:
 
@@ -569,7 +679,7 @@ The rig goes in five steps:
    arms rarely hang as steeply as KOTOR's arm bones. Without this, the
    hands would miss the hand bones, and a gun would float beside them.
 3. The model is weighted to the bones that the body's own meshes are
-   weighted to. Where Blender is found (the FBX section's Blender field),
+   weighted to. Where Blender is found (the Blender field in the Export tab),
    Blender is run with no window and binds the model with its automatic
    weights. Where it is not found, kjk weighs each vertex by its distance
    to the bones and smooths the weights over the surface. kjk's own
@@ -596,7 +706,7 @@ the player's bodies, such as `pmbbm`, take the head the player chose. K1
 has 107 such bodies and TSL has 123.
 
 To rig on a body with a separate head, type the head it is worn with in
-the Rig section's Head field, such as `p_carthh` for Carth's body or
+the Rig tab's Head field, such as `p_carthh` for Carth's body or
 `pmhc01` for a player's body. As a name is typed in the Body or the Head
 field, the section suggests up to 12 bodies or heads of the chosen game.
 They are the ones whose model names hold what is typed, or whose wearers
@@ -624,7 +734,7 @@ refused when a head is typed: the game hangs no head on it, so leave the
 Head field empty. A body with a separate head and no head typed is
 refused, because a
 model with its own head would show two heads on it, and it would be
-scaled to the body's height without its head. In the Compare section,
+scaled to the body's height without its head. In the Outliner,
 hang the game's head or the new head on the rigged body to check the
 seam.
 
@@ -636,12 +746,12 @@ neck, the head, and the face's bones for the brows, eyes, nose, mouth,
 jaw and tongue, which the talking clips move. There are no arms to fit.
 The rigged head takes the clips' keys from its neck down
 (`kjk_animation_root`), as the games' heads do, since it hangs on a body
-that moves already. To check it, hang it on a body in the Compare section,
+that moves already. To check it, hang it on a body in the Outliner,
 beside the KOTOR head on the same body, and play a talking clip such as
 `tlknorm` or `tlklaugh`. Exported under a head's name, such as
 `p_carthh`, it replaces that head wherever the game hangs it.
 
-After a rig, check the model in the Pose section beside the body it was
+After a rig, check the model with the timeline's poses, beside the body it was
 rigged on, with the Bones shown:
 
 - In Aimed and Firing, both hands should close around the rifle. A hand
@@ -661,7 +771,7 @@ from none. The rigged model names the body's supermodel, and it has the
 body's weapon nodes, hooks and dummies. The panel then says what the rig
 did: the scale, how far each arm bone was turned, where the weights came
 from, and how many metal vertices were made rigid. Check the result with
-the Pose section, beside the KOTOR body, and fix the weights in Blender
+the timeline's poses, beside the KOTOR body, and fix the weights in Blender
 where they need it. In a script, `edit rig k1 n_sithsoldier` rigs the
 model, and `edit rig k1 n_sithsoldier own` asks for kjk's own weights
 even where Blender is found.
@@ -673,7 +783,7 @@ joints are. For example, the model's elbow may be a few centimeters below
 the elbow joint, so the arm would bend in the wrong place. Such a joint
 can be fitted by hand, and the next rig then binds the model to it:
 
-1. Tick Bones in the Pose section, so the skeleton is drawn over the
+1. Turn on Bones in the top bar, so the skeleton is drawn over the
    model.
 2. Click a joint to pick it. The picked joint is drawn white, with its
    name beside it.
@@ -688,7 +798,7 @@ model keeps the KOTOR joints exactly where they are, because the game's
 animations are made for them. A fitted joint only tells the rig where the
 model's own joint is. The fits are kept in the project until the next rig
 and are cleared by it, as they belong to the source it replaces. The Rig
-section shows the picked joint and how many joints are fitted. Reset
+tab shows the picked joint and how many joints are fitted. Reset
 joint puts the picked joint back, and Reset all puts every joint back.
 
 In a script, `edit joint rforearm_g` picks a joint and `edit joint off`
@@ -699,7 +809,7 @@ joint rforearm_g reset` and `edit joint reset` take the fits away.
 
 ### Working on a model in Blender
 
-The FBX section's **Open in Blender** writes the first model as FBX, as
+The Export tab's **Open in Blender** writes the active model as FBX, as
 Export FBX does, then starts Blender with the file imported into an empty
 scene. The viewer finds Blender by itself: the program `KJK_BLENDER`
 names, else the one set before, else the newest Blender in

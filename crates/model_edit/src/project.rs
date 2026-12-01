@@ -274,6 +274,20 @@ impl ModelProject {
         Ok(history)
     }
 
+    /// The project's source replaced by `file` (and `textures`), the old
+    /// one kept in the project's history as `take_new_source` keeps it, but
+    /// with the adjustment, hooks and joint fits kept as they are: the new
+    /// file holds the same model, edited in its own space. Saved at once.
+    /// The history folder's path.
+    pub fn replace_source(&mut self, file: &Path, textures: &[PathBuf]) -> Result<String, String> {
+        let (adjust, hooks, fits) = (self.adjust, self.hooks.clone(), self.fits.clone());
+        let history = self.take_new_source(file, textures, hooks)?;
+        self.adjust = adjust;
+        self.fits = fits;
+        self.save()?;
+        Ok(history)
+    }
+
     /// The project in `folder`, read from its `model.toml`.
     pub fn open(folder: &Path) -> Result<ModelProject, String> {
         let path = folder.join(PROJECT_FILE);
@@ -411,6 +425,43 @@ impl ModelProject {
             export,
             fits,
         })
+    }
+
+    /// This project, as it is now, kept as a new project named `name` in
+    /// `root`: its folder copied (but its `rig` work folder), and its
+    /// `model.toml` written with this project's state. Refused when the
+    /// name is not one, or a project of that name exists. The new project.
+    pub fn save_as(&self, root: &Path, name: &str) -> Result<ModelProject, String> {
+        if let Some(problem) = name_problem(name) {
+            return Err(format!("Invalid project name {name:?}: {problem}."));
+        }
+        let folder = root.join(name);
+        if folder.exists() {
+            return Err(format!("A model project named {name} already exists."));
+        }
+        fn copy(from: &Path, to: &Path) -> Result<(), String> {
+            let shown = |error: std::io::Error| format!("{}: {error}", from.display());
+            std::fs::create_dir_all(to).map_err(shown)?;
+            for entry in std::fs::read_dir(from).map_err(shown)? {
+                let entry = entry.map_err(shown)?;
+                let path = entry.path();
+                if path.is_dir() {
+                    if entry.file_name() == "rig" {
+                        continue;
+                    }
+                    copy(&path, &to.join(entry.file_name()))?;
+                } else {
+                    std::fs::copy(&path, to.join(entry.file_name())).map_err(shown)?;
+                }
+            }
+            Ok(())
+        }
+        copy(&self.folder, &folder)?;
+        let mut copied = self.clone();
+        copied.name = name.to_string();
+        copied.folder = folder;
+        copied.save()?;
+        Ok(copied)
     }
 
     /// The source file's path on disk.

@@ -245,6 +245,31 @@ pub fn row(ui: &mut egui::Ui, selected: bool, name: &str, detail: &str) -> egui:
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// A suggestion in a list under a field: `name`, then `detail` dimmer right
+/// after it, cut off at the row's end. The row is lighter under the
+/// pointer.
+pub fn suggestion(ui: &mut egui::Ui, name: &str, detail: &str) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 22.0), egui::Sense::click());
+    let painter = ui.painter_at(rect);
+    if response.hovered() {
+        painter.rect_filled(rect, RADIUS, RAISED);
+    }
+    let font = FontId::new(BODY, FontFamily::Proportional);
+    let name = painter.layout_no_wrap(name.to_string(), font.clone(), TEXT);
+    let at = egui::pos2(rect.left() + 6.0, rect.center().y - name.size().y / 2.0);
+    let after = at.x + name.size().x + 14.0;
+    painter.galley(at, name, TEXT);
+    painter.text(
+        egui::pos2(after, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        detail,
+        FontId::new(12.0, FontFamily::Proportional),
+        TEXT_DIM,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// A row of two lines for a list of projects: `title`, and `under` it in
 /// the secondary text color. The row is lighter under the pointer.
 pub fn card_row(ui: &mut egui::Ui, title: &str, under: &str) -> egui::Response {
@@ -270,16 +295,6 @@ pub fn card_row(ui: &mut egui::Ui, title: &str, under: &str) -> egui::Response {
         TEXT_DIM,
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// A part of a panel under a heading that folds it away. It starts open.
-pub fn group<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
-    ui.add_space(2.0);
-    egui::CollapsingHeader::new(egui::RichText::new(title).strong().color(TEXT))
-        .id_salt(title)
-        .default_open(true)
-        .show(ui, add)
-        .body_returned
 }
 
 /// A heading over a part of a panel, in the secondary text color.

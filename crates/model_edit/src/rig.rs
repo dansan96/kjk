@@ -156,11 +156,11 @@ const TIP_SHARE: f32 = 0.066;
 /// The most bones a vertex follows, as a KOTOR skin mesh has.
 const MOST_BONES: usize = 4;
 /// The plane of `head`'s neck ring, as the head hangs at `hook` (its place
-/// on the body): a point on it, and the way up from it. The neck ring is
+/// on the body): a point on it, the way up from it, and the ring's points. The neck ring is
 /// the lowest of the head's open edges, where the game's head meets the
 /// body. The plane fits its points best. A head with no open edge at its
 /// bottom gives a level plane at its lowest point.
-fn neck_plane(head: &ModelIr, hook: Mat4) -> (Vec3, Vec3) {
+fn neck_plane(head: &ModelIr, hook: Mat4) -> (Vec3, Vec3, Vec<Vec3>) {
     // The head's corners in the body's space, joined where they stand at
     // one place, and each edge with how many triangles use it.
     let key = |point: Vec3| (point * 1000.0).round().as_ivec3().to_array();
@@ -189,7 +189,7 @@ fn neck_plane(head: &ModelIr, hook: Mat4) -> (Vec3, Vec3) {
             }
         }
     }
-    let level = (Vec3::new(0.0, 0.0, lowest), Vec3::Z);
+    let level = (Vec3::new(0.0, 0.0, lowest), Vec3::Z, Vec::new());
     // The open edges, in rings of edges that touch.
     let open: Vec<([i32; 3], [i32; 3])> = (edges.iter())
         .filter(|(_, used)| **used == 1)
@@ -252,11 +252,65 @@ fn neck_plane(head: &ModelIr, hook: Mat4) -> (Vec3, Vec3) {
     }
     let det = xx * yy - xy * xy;
     if det.abs() < 1e-9 {
-        return (centre, Vec3::Z);
+        return (centre, Vec3::Z, ring);
     }
     let a = (xz * yy - yz * xy) / det;
     let b = (yz * xx - xz * xy) / det;
-    (centre, Vec3::new(-a, -b, 1.0).normalize_or(Vec3::Z))
+    (centre, Vec3::new(-a, -b, 1.0).normalize_or(Vec3::Z), ring)
+}
+
+/// How far below the cut the body's neck is pulled in toward the game
+/// head's neck ring (meters), the pull fading from all at the cut to none
+/// there (`fit_to_ring`).
+const NECK_BLEND: f32 = 0.06;
+/// How far from the neck line's middle, as a share of the game head's neck
+/// ring's reach, a piece of the model above the line still goes with the
+/// head where the game's head stays.
+const NECK_NEAR: f32 = 1.6;
+/// How far outside the game head's neck ring the body's neck closes in to,
+/// as a share of the ring's radius, so it does not poke through the head.
+const NECK_ROOM: f32 = 1.03;
+
+/// `point` of the body, below the neck's cut plane (`centre`, `up`), pulled
+/// in toward the game head's neck `ring`, so its distance from the ring's
+/// middle is no more than the ring's own that way, times `NECK_ROOM`. The
+/// pull is all at the cut and fades to none `NECK_BLEND` below it, and it
+/// is as strong as the share of the point's weight on the neck's and the
+/// head's bones (`neckness`), twice over, so the neck's lining closes in
+/// and the collar's plates keep their shape. A point above the cut, or
+/// one already inside the ring, is left where it is.
+fn fit_to_ring(point: Vec3, (centre, up, ring): (Vec3, Vec3, &[Vec3]), neckness: f32) -> Vec3 {
+    let height = up.dot(point - centre);
+    if ring.is_empty() || height > 1e-4 || height < -NECK_BLEND {
+        return point;
+    }
+    let pull = (1.0 + height / NECK_BLEND).clamp(0.0, 1.0) * (neckness * 2.0).clamp(0.0, 1.0);
+    if pull <= 0.0 {
+        return point;
+    }
+    let flat = |at: Vec3| {
+        let off = at - centre;
+        off - up * up.dot(off)
+    };
+    let out = flat(point);
+    let reach = out.length();
+    let Some(way) = out.try_normalize() else {
+        return point;
+    };
+    // The ring's reach the way the point lies: the ring point nearest to
+    // that way.
+    let Some(limit) = (ring.iter())
+        .map(|at| flat(*at))
+        .filter_map(|at| Some((at.try_normalize()?.dot(way), at.length())))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, length)| length * NECK_ROOM)
+    else {
+        return point;
+    };
+    if reach <= limit {
+        return point;
+    }
+    point + way * ((limit - reach) * pull)
 }
 
 /// The node a body with a separate head hangs that head at.
@@ -950,8 +1004,12 @@ pub fn rigged_with_head(
         (crate::import(&project.source_path())?.model.meshes.iter())
             .map(|mesh| mesh.indices.as_chunks::<3>().0.to_vec())
             .collect();
-    let (body_rig, head_rig, counts) =
-        cut_at_neck(&rig, (body, head), (&head_bones, &triangles), hook)?;
+    let (body_rig, head_rig, counts) = cut_at_neck(
+        &rig,
+        (body, head),
+        (&head_bones, &triangles),
+        (hook, part == HeadPart::Keep),
+    )?;
     said.neck = Some((counts.0, counts.1, part));
     let body_files = crate::fbx::project_files_with(project, Some(&body_rig))?;
     let head_files = match part {
@@ -1072,7 +1130,7 @@ fn cut_at_neck(
     rig: &crate::fbx::Rig,
     (body, head): (&ModelIr, &ModelIr),
     (head_bones, triangles): (&[String], &[Vec<[u32; 3]>]),
-    hook: usize,
+    (hook, fit_neck): (usize, bool),
 ) -> Result<(crate::fbx::Rig, crate::fbx::Rig, (usize, usize)), String> {
     use crate::fbx::{Rig, RigMesh};
     let in_head = |name: &str| {
@@ -1129,7 +1187,14 @@ fn cut_at_neck(
     // The plane of the KOTOR head's neck ring, as the head hangs on the
     // body: the model is cut along it, where the game's body meets its
     // head.
-    let (centre, up) = neck_plane(head, hook_world);
+    let (centre, up, ring) = neck_plane(head, hook_world);
+    // The ring's widest reach from its middle, along the plane.
+    let ring_reach = (ring.iter())
+        .map(|at| {
+            let off = *at - centre;
+            (off - up * up.dot(off)).length()
+        })
+        .fold(0.0_f32, f32::max);
     let mut body_meshes = Vec::new();
     let mut head_meshes = Vec::new();
     let (mut body_count, mut head_count) = (0, 0);
@@ -1249,7 +1314,17 @@ fn cut_at_neck(
                 .iter()
                 .filter(|&&corner| head_bone(&weights[corner as usize]))
                 .count();
-            let upper_is_head = !own.is_empty() && heads * 2 >= own.len().max(1) && heads > 0;
+            // Where the game's head stays, a piece above the neck line that
+            // stands close around the neck goes with the head too: a sliver
+            // of the model's collar would stick up through the game's neck.
+            let near_neck = fit_neck
+                && !own.is_empty()
+                && own.iter().all(|&corner| {
+                    let off = positions[corner as usize] - centre;
+                    (off - up * up.dot(off)).length() < ring_reach * NECK_NEAR
+                });
+            let upper_is_head =
+                (!own.is_empty() && heads * 2 >= own.len().max(1) && heads > 0) || near_neck;
             let fan = |polygon: &[u32], into: &mut Vec<[u32; 3]>| {
                 for at in 1..polygon.len().saturating_sub(1) {
                     into.push([polygon[0], polygon[at], polygon[at + 1]]);
@@ -1264,6 +1339,20 @@ fn cut_at_neck(
         }
         body_count += to_body.len();
         head_count += to_head.len();
+        // Where the game's head stays on the new body, the body's neck
+        // closes in on the head's neck ring, so no gap or edge stands out
+        // around it (`fit_to_ring`).
+        if fit_neck {
+            let used: std::collections::BTreeSet<u32> = to_body.iter().flatten().copied().collect();
+            for &vertex in &used {
+                let at = vertex as usize;
+                let neckness: f32 = (weights[at].iter())
+                    .filter(|(bone, _)| rig.nodes.get(*bone).is_some_and(|node| in_head(&node.0)))
+                    .map(|(_, weight)| weight)
+                    .sum();
+                positions[at] = fit_to_ring(positions[at], (centre, up, &ring), neckness);
+            }
+        }
         // The weights again as the rig keeps them: each node with the
         // vertices it moves.
         let mut skin: Vec<(usize, Vec<(u32, f32)>)> = Vec::new();

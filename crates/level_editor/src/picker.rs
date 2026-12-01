@@ -40,6 +40,9 @@ pub(crate) struct Found {
     pub(crate) module: String,
     /// When its folder last changed, for the newest first.
     changed: Option<std::time::SystemTime>,
+    /// The project's folder, for a KOTOR level's project, which Delete
+    /// removes. None for a Jedi Academy level's rooms kept in a project.
+    pub(crate) folder: Option<std::path::PathBuf>,
 }
 
 /// What the thread that reads the installs sends.
@@ -69,6 +72,9 @@ struct Picker {
     projects: Vec<Found>,
     /// The model projects (`model_edit::project`), the newest first.
     model_projects: Vec<model_edit::project::ModelProject>,
+    /// A project the user asked to delete, until they confirm or cancel:
+    /// its name and its folder.
+    deleting: Option<(String, std::path::PathBuf)>,
     /// The modules' names and the models as the thread reads them.
     names: std::sync::Mutex<Receiver<Read>>,
     search: String,
@@ -156,6 +162,7 @@ pub fn install(app: &mut App, headless: bool) {
         tab: 0,
         projects: projects(),
         model_projects: model_projects(),
+        deleting: None,
         names: std::sync::Mutex::new(names),
         search: String::new(),
         showing_models: false,
@@ -261,6 +268,7 @@ fn ja_projects(folder: &std::path::Path) -> Vec<Found> {
                     game: Game::JediAcademy.key().to_string(),
                     module: level_edit::ja_rooms::short(&level).to_string(),
                     changed,
+                    folder: None,
                 }
             })
         })
@@ -299,6 +307,7 @@ pub(crate) fn projects() -> Vec<Found> {
                 game: project.game,
                 module: project.module,
                 changed,
+                folder: Some(path),
             })
         })
         .collect();
@@ -602,6 +611,8 @@ fn window(
     let mut making: Option<(Game, String, String)> = None;
     // A model project clicked in the left panel, to open in the viewer.
     let mut opening_model: Option<String> = None;
+    // A level project the user asked to delete (`delete_dialog`).
+    let mut deleting: Option<(String, std::path::PathBuf)> = None;
     let mut quit = ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Q));
     top_bar(&mut root, picker, &mut quit);
     egui::Panel::left("projects")
@@ -641,14 +652,43 @@ fn window(
                         level.map_or(String::new(), |name| format!("{name}, ")),
                         project.module
                     );
-                    if theme::card_row(ui, &project.name, &under).clicked()
+                    let row = theme::card_row(ui, &project.name, &under);
+                    if row.clicked()
                         && let Some(game) = game
                     {
                         opening = Some((game, project.module.clone(), project.name.clone()));
                     }
+                    row.context_menu(|ui| {
+                        if ui.button("Open").clicked() {
+                            if let Some(game) = game {
+                                opening =
+                                    Some((game, project.module.clone(), project.name.clone()));
+                            }
+                            ui.close();
+                        }
+                        match &project.folder {
+                            Some(folder) => {
+                                if ui.button("Delete…").clicked() {
+                                    deleting = Some((project.name.clone(), folder.clone()));
+                                    ui.close();
+                                }
+                            }
+                            None => {
+                                ui.add_enabled(false, egui::Button::new("Delete…"))
+                                    .on_disabled_hover_text(
+                                        "Jedi Academy rooms are kept inside a project. Delete \
+                                         that project instead.",
+                                    );
+                            }
+                        }
+                    });
                 }
             });
         });
+    if deleting.is_some() {
+        picker.deleting = deleting;
+    }
+    delete_dialog(&ctx, picker);
     egui::Panel::bottom("open")
         .exact_size(56.0)
         .frame(theme::bar_frame())
@@ -1040,7 +1080,7 @@ fn import_model(
 
 /// The model projects, in the left panel while the Models tab is shown:
 /// the one clicked, if any.
-fn model_project_list(ui: &mut egui::Ui, picker: &Picker) -> Option<String> {
+fn model_project_list(ui: &mut egui::Ui, picker: &mut Picker) -> Option<String> {
     theme::section(ui, "Model projects");
     if picker.model_projects.is_empty() {
         ui.label(
@@ -1052,17 +1092,72 @@ fn model_project_list(ui: &mut egui::Ui, picker: &Picker) -> Option<String> {
         );
     }
     let mut clicked = None;
+    let mut delete = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         for project in &picker.model_projects {
             let source = project.source.rsplit('/').next().unwrap_or(&project.source);
             let under = format!("{source}  ·  scale ×{:.3}", project.adjust.scale);
-            if theme::card_row(ui, &project.name, &under).clicked() {
+            let row = theme::card_row(ui, &project.name, &under).on_hover_text(&project.name);
+            if row.clicked() {
                 clicked = Some(project.name.clone());
             }
+            row.context_menu(|ui| {
+                if ui.button("Open").clicked() {
+                    clicked = Some(project.name.clone());
+                    ui.close();
+                }
+                if ui.button("Delete…").clicked() {
+                    delete = Some((project.name.clone(), project.folder.clone()));
+                    ui.close();
+                }
+            });
         }
     });
+    if delete.is_some() {
+        picker.deleting = delete;
+    }
     clicked
+}
+
+/// The question before a project is deleted: its name and folder, and
+/// that this cannot be undone. Delete removes the folder and lists the
+/// projects again. Cancel keeps it.
+fn delete_dialog(ctx: &egui::Context, picker: &mut Picker) {
+    let Some((name, folder)) = picker.deleting.clone() else {
+        return;
+    };
+    let mut answer = None;
+    egui::Modal::new(egui::Id::new("delete project")).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.heading(format!("Delete {name}?"));
+        ui.label(format!(
+            "The project's folder {} and everything in it are removed. This cannot be undone.",
+            folder.display()
+        ));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.add(theme::primary_button("Delete")).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    match answer {
+        Some(true) => {
+            picker.deleting = None;
+            picker.message = Some(match std::fs::remove_dir_all(&folder) {
+                Ok(()) => format!("Deleted the project {name}."),
+                Err(error) => format!("Failed to delete {name}: {error}"),
+            });
+            picker.projects = projects();
+            picker.model_projects = model_projects();
+        }
+        Some(false) => picker.deleting = None,
+        None => {}
+    }
 }
 
 /// The Models tab's bottom bar: the model selected and where it is from,

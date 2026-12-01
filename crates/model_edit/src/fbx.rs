@@ -1498,7 +1498,7 @@ pub fn project_files_with(
             bone: false,
         });
     }
-    if let Some(rig) = rig {
+    if let Some(rig) = rig.filter(|rig| !rig.nodes.is_empty()) {
         mark_skeleton(
             &mut scene,
             (rig.supermodel.as_deref(), rig.animation_root.as_deref()),

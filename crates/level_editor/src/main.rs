@@ -146,7 +146,9 @@ fn main() -> ExitCode {
                 plugins: Some(Box::new(move |app| {
                     model_view::install(app, view, headless)
                 })),
-                asks_before_closing: false,
+                // The viewer asks before closing while a project has
+                // changes not saved (`model_view::close_requests`).
+                asks_before_closing: true,
                 sound: false,
                 tool_window: Some("kjk model viewer"),
             });

@@ -373,7 +373,7 @@ level commands `open GAME MODULE [PROJECT]` and `new GAME BASE NAME`.
 `source`. It
 also takes `list [GAME]`, which writes `models.json`: every model of that
 game, or of the tab's game, with its `name`, `kind`, `level` and
-`from_mod`, and `done` saying whether the list is whole. Send `list` again
+`from_mod`, its `label` (who wears it, from `appearance.2da`, for a body or a head), and `done` saying whether the list is whole. Send `list` again
 once `done` is true in `live.json`. `close` closes the picker.
 
 **The model viewer** writes `models`: the model opened first, then the
@@ -546,8 +546,13 @@ thirtieth of a second on for a clip, 32 milliseconds for a posed body's
 motion), `clip at SECONDS` stands it at that time, and `clip off` stops
 it. The bones follow the clip.
 
-`rig [k1|tsl] BODY [own]` binds the first model, a model project's, to the
-skeleton of the KOTOR body `BODY`, such as `rig k1 n_sithsoldier`. The
+`rig [k1|tsl] BODY [with HEAD keep|new] [own]` binds the first model, a
+model project's, to the skeleton of the KOTOR body `BODY`, such as `rig
+k1 n_sithsoldier`. For a body with a separate head model, name the head
+it is worn with: `rig k1 p_carthbb with p_carthh keep` cuts the model at
+the game's head's neck line and leaves the model's head out, and `... new`
+also keeps the model's head as the model project `NAME-head`, rigged on
+the game's head. The
 game defaults to KOTOR 1. Turn the model to face +Y first (`turn z 180`
 for a model that faces −Y). The rig scales the model to the body's
 height, fits the upper arm bones to its arms, weights it, keeps metal

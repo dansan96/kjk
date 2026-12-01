@@ -1285,6 +1285,65 @@ pub struct RigMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub skin: Vec<(usize, Vec<(u32, f32)>)>,
+    /// The triangles of the mesh that are kept, where a cut keeps only some
+    /// (`rig::cut_at_neck`). None keeps them all. A vertex no kept triangle
+    /// uses is left out.
+    pub triangles: Option<Vec<[u32; 3]>>,
+    /// The vertices a cut made, after the mesh's own in `positions`: each
+    /// between two vertices of the mesh, that share of the way. Its texture
+    /// places are blended from theirs.
+    pub added: Vec<(u32, u32, f32)>,
+}
+
+/// `mesh` with only `triangles`, and only the vertices they use, numbered
+/// again in their order.
+fn kept_part(mesh: Mesh, triangles: &[[u32; 3]]) -> Mesh {
+    let mut number: Vec<Option<u32>> = vec![None; mesh.positions.len()];
+    let mut order: Vec<usize> = Vec::new();
+    for &corner in triangles.iter().flatten() {
+        let corner = corner as usize;
+        if corner < number.len() && number[corner].is_none() {
+            number[corner] = Some(order.len() as u32);
+            order.push(corner);
+        }
+    }
+    let pick = |values: &[[f32; 3]]| -> Vec<[f32; 3]> {
+        order
+            .iter()
+            .filter_map(|&at| values.get(at).copied())
+            .collect()
+    };
+    let pick2 = |values: &[[f32; 2]]| -> Vec<[f32; 2]> {
+        order
+            .iter()
+            .filter_map(|&at| values.get(at).copied())
+            .collect()
+    };
+    Mesh {
+        positions: pick(&mesh.positions),
+        normals: pick(&mesh.normals),
+        uv: pick2(&mesh.uv),
+        uv2: pick2(&mesh.uv2),
+        triangles: (triangles.iter())
+            .filter_map(|corners| {
+                let [a, b, c] =
+                    corners.map(|corner| number.get(corner as usize).copied().flatten());
+                Some([a?, b?, c?])
+            })
+            .collect(),
+        material: mesh.material,
+        skin: (mesh.skin.into_iter())
+            .map(|(bone, moved)| {
+                let moved = (moved.into_iter())
+                    .filter_map(|(vertex, weight)| {
+                        Some((number.get(vertex as usize).copied().flatten()?, weight))
+                    })
+                    .collect::<Vec<_>>();
+                (bone, moved)
+            })
+            .filter(|(_, moved)| !moved.is_empty())
+            .collect(),
+    }
 }
 
 /// A model project as FBX, as `project_files` writes it. With a `rig`, the
@@ -1396,16 +1455,39 @@ pub fn project_files_with(
             skin: Vec::new(),
         };
         let built = match rigged {
-            Some(rigged) => Mesh {
-                positions: rigged.positions.clone(),
-                normals: rigged.normals.clone(),
-                skin: (rigged.skin.iter())
-                    .map(|(bone, moved)| (bone + 1, moved.clone()))
-                    .collect(),
-                ..built
-            },
+            Some(rigged) => {
+                let blend = |values: &[[f32; 2]]| -> Vec<[f32; 2]> {
+                    let mut values = values.to_vec();
+                    if values.is_empty() {
+                        return values;
+                    }
+                    for &(from, to, share) in &rigged.added {
+                        let [a, b] = [from, to]
+                            .map(|at| values.get(at as usize).copied().unwrap_or([0.0; 2]));
+                        values.push([a[0] + (b[0] - a[0]) * share, a[1] + (b[1] - a[1]) * share]);
+                    }
+                    values
+                };
+                let built = Mesh {
+                    uv: blend(&built.uv),
+                    uv2: blend(&built.uv2),
+                    positions: rigged.positions.clone(),
+                    normals: rigged.normals.clone(),
+                    skin: (rigged.skin.iter())
+                        .map(|(bone, moved)| (bone + 1, moved.clone()))
+                        .collect(),
+                    ..built
+                };
+                match &rigged.triangles {
+                    Some(triangles) => kept_part(built, triangles),
+                    None => built,
+                }
+            }
             None => built,
         };
+        if built.triangles.is_empty() {
+            continue;
+        }
         scene.nodes.push(Node {
             name: format!("{}_mesh{number}", project.name),
             parent: Some(0),

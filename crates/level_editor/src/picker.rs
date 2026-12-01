@@ -540,6 +540,7 @@ fn command(
                         "kind": model.kind.key(),
                         "level": model.module,
                         "from_mod": model.from_mod,
+                        "label": model.label,
                     })
                 })
                 .collect();

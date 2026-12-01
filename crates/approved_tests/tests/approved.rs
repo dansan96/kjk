@@ -4115,6 +4115,24 @@ fn area_grass_and_weather_in_the_games() {
     }
 }
 
+/// A test's temporary folder taken away. On Windows another program, such
+/// as the virus scanner, may still hold a file the test has just written,
+/// so the removal is tried again for up to 2 seconds.
+fn remove_test_folder(root: &std::path::Path) {
+    let mut tries = 0;
+    loop {
+        match std::fs::remove_dir_all(root) {
+            Ok(()) => return,
+            Err(error) if tries < 20 && error.kind() != std::io::ErrorKind::NotFound => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("{}: {error}", root.display()),
+        }
+    }
+}
+
 /// Prints `checks` and fails on any that did not pass, or on fewer than
 /// `at_least` (probes gone missing).
 fn passed(what: &str, checks: &[script_ncs::probes::Check], at_least: usize) {
@@ -14049,7 +14067,7 @@ fn model_fbx_written() {
         near(point[0], -2.0) && near(point[1], 0.0) && near(point[2], 0.0),
         "{point:?}"
     );
-    std::fs::remove_dir_all(&root).unwrap();
+    remove_test_folder(&root);
 }
 
 /// `model_edit::fbx::game_files` and `model_edit::import`, a skinned KOTOR
@@ -14224,7 +14242,7 @@ fn model_fbx_skin_written() {
             weight(vertex, b)
         );
     }
-    std::fs::remove_dir_all(&root).unwrap();
+    remove_test_folder(&root);
 }
 
 /// `model_edit::fbx::game_files`, a KOTOR model written as FBX, read back
@@ -14333,7 +14351,7 @@ fn model_fbx_kotor_settings() {
         near(point[0], -0.3) && near(point[1], 0.0) && near(point[2], 0.5),
         "{point:?}"
     );
-    std::fs::remove_dir_all(&root).unwrap();
+    remove_test_folder(&root);
 }
 
 /// `model_edit::blender`, a model project's FBX taken through Blender and
@@ -14396,7 +14414,7 @@ fn model_fbx_blender_round_trip() {
     assert!(comparison.most_hook <= model_edit::blender::PLACE_NEAR);
     assert!(comparison.settings_differ.is_empty());
     assert!(comparison.unchanged());
-    std::fs::remove_dir_all(&root).unwrap();
+    remove_test_folder(&root);
 }
 
 /// `model_edit::import`, a model made in another program read into kjk's
@@ -14585,7 +14603,7 @@ fn model_projects_round_trip() {
     .unwrap();
     assert!(ModelProject::open(&root.join("away")).is_err());
 
-    std::fs::remove_dir_all(&root).unwrap();
+    remove_test_folder(&root);
 }
 
 /// `fmt_odyssey::mdl::written_tree`, a skinned KOTOR body written as MDL
@@ -14776,7 +14794,13 @@ fn model_body_written() {
 /// 0.1 m of the ground. The project's fits are gone after the rig, as they
 /// were of the old source. The same body with a `headhook` node, and no
 /// weight on a head bone, is refused: it is a body with a separate head
-/// model.
+/// model. Rigged on that body with a head model of its own (`c_head`, 0.4 m
+/// tall and open at its bottom, hung at the `headhook` 1.8 m up), a strip
+/// 2.2 m tall with a row of vertices every 0.1 m is not scaled, as the body
+/// with its head is 2.2 m tall, and is cut along the plane of the head's
+/// neck ring: the body part ends below 1.95 m, the head part starts at the
+/// hook in the head's own space and reaches 0.4 m, and it follows the
+/// head's bone `head_g` alone.
 #[test]
 fn model_rig_written() {
     use fmt_odyssey::mdl::{WrittenMesh, WrittenNode, WrittenSkin, written_tree};
@@ -14934,7 +14958,141 @@ fn model_rig_written() {
     .unwrap_err();
     assert!(refused.contains("separate head model"), "{refused}");
 
-    std::fs::remove_dir_all(&root).unwrap();
+    // The same body with a head model of its own: a head `c_head` with a
+    // bone `head_g` and a skin mesh from 0 to 0.4 m, open at its bottom,
+    // hung at the body's `headhook` (1.8 m up). A strip 2.2 m tall, with a
+    // row of vertices every 0.1 m, rigged with it is not scaled (the body
+    // and its head are 2.2 m tall) and is cut at the head's neck ring: the
+    // body part ends below 1.95 m, the head part starts at the hook in the
+    // head's own space and reaches 0.4 m, and it follows the head's bone
+    // alone.
+    let head = {
+        let mut mesh = node("c_head0", Some(0), [0.0; 3]);
+        mesh.mesh = Some(WrittenMesh {
+            name: "c_head0".to_string(),
+            texture: "c_head_tex".to_string(),
+            positions: vec![
+                [-0.1, -0.1, 0.0],
+                [0.1, -0.1, 0.0],
+                [0.0, 0.1, 0.0],
+                [0.0, 0.0, 0.4],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uv1: vec![[0.0, 0.0]; 4],
+            uv2: vec![[0.0, 0.0]; 4],
+            triangles: vec![[0, 1, 3], [1, 2, 3], [2, 0, 3]],
+            ..WrittenMesh::default()
+        });
+        mesh.skin = Some(WrittenSkin {
+            bones: vec![1],
+            vertex_bones: vec![[0, 0, 0, 0]; 4],
+            vertex_weights: vec![[1.0, 0.0, 0.0, 0.0]; 4],
+        });
+        let nodes = vec![
+            node("c_head", None, [0.0; 3]),
+            node("head_g", Some(0), [0.0, 0.0, 0.1]),
+            mesh,
+        ];
+        let (mdl, mdx) = written_tree("c_head", "s_body", &nodes, Some(1)).unwrap();
+        asset_odyssey::model::ModelIr::from_model(
+            &fmt_odyssey::mdl::Model::parse(&mdl, &mdx).unwrap(),
+        )
+    };
+    assert!(model_edit::rig::is_head(&head));
+    let fresh = root.join("fresh");
+    std::fs::create_dir_all(&fresh).unwrap();
+    let strip = {
+        use model_edit::fbx::{Material, Mesh, Node, Scene};
+        let rows = 23;
+        let mut positions = Vec::new();
+        for row in 0..rows {
+            let z = row as f32 * 0.1;
+            positions.push([-0.1, 0.0, z]);
+            positions.push([0.1, 0.0, z]);
+        }
+        let mut triangles = Vec::new();
+        for row in 0..rows - 1 {
+            let at = (row * 2) as u32;
+            triangles.push([at, at + 1, at + 3]);
+            triangles.push([at, at + 3, at + 2]);
+        }
+        let count = positions.len();
+        let scene = Scene {
+            nodes: vec![Node {
+                name: "strip".to_string(),
+                parent: None,
+                translation: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                mesh: Some(Mesh {
+                    positions,
+                    normals: vec![[0.0, -1.0, 0.0]; count],
+                    uv: vec![[0.0, 0.0]; count],
+                    uv2: Vec::new(),
+                    triangles,
+                    material: 0,
+                    skin: Vec::new(),
+                }),
+                custom: Vec::new(),
+                bone: false,
+            }],
+            materials: vec![Material {
+                name: "strip".to_string(),
+                color: [1.0; 3],
+                maps: Vec::new(),
+            }],
+        };
+        let path = fresh.join("strip.fbx");
+        std::fs::write(&path, scene.fbx()).unwrap();
+        path
+    };
+    let project = ModelProject::create(&fresh, "strip", &strip, &[]).unwrap();
+    let (body_files, head_files, said) = model_edit::rig::rigged_with_head(
+        &project,
+        (&headless, &head),
+        (model_edit::rig::HeadPart::New, "strip-head"),
+        (model_edit::rig::Weigher::Own, &root.join("work")),
+    )
+    .unwrap();
+    assert!((said.height - 2.2).abs() < 1e-3, "{said:?}");
+    let (body_triangles, head_triangles, _) = said.neck.expect("the model was cut");
+    assert!(body_triangles > 0 && head_triangles > 0, "{said:?}");
+    let read = |files: &[(String, Vec<u8>)], folder: &str| {
+        let into = root.join(folder);
+        std::fs::create_dir_all(&into).unwrap();
+        for (name, bytes) in files {
+            std::fs::write(into.join(name), bytes).unwrap();
+        }
+        model_edit::import(&into.join(&files[0].0)).unwrap().model
+    };
+    let body_part = read(&body_files, "body-part");
+    let head_part = read(&head_files.expect("a new head"), "head-part");
+    let heights = |model: &asset_odyssey::model::ModelIr| {
+        (model.meshes.iter())
+            .flat_map(|mesh| mesh.positions.iter().map(|point| point[2]))
+            .fold((f32::MAX, f32::MIN), |(low, high), z| {
+                (low.min(z), high.max(z))
+            })
+    };
+    let (_, body_top) = heights(&body_part);
+    let (head_bottom, head_top) = heights(&head_part);
+    assert!(body_top < 1.95, "the body part ends at {body_top}");
+    // The head part is in the head's own space: its bottom at the hook.
+    assert!(
+        head_bottom > -1e-3 && head_bottom < 0.15 && (head_top - 0.4).abs() < 1e-3,
+        "the head part reaches from {head_bottom} to {head_top}"
+    );
+    let head_skin = head_part
+        .meshes
+        .iter()
+        .find_map(|mesh| mesh.skin.as_ref())
+        .unwrap();
+    assert!(
+        (head_skin.joints.iter()).all(|&joint| head_part.nodes[joint].name == "head_g"),
+        "{:?}",
+        head_skin.joints
+    );
+
+    remove_test_folder(&root);
 }
 
 /// `model_edit::export` and `fmt_odyssey::mdl::written_with_hooks`, an
@@ -15221,5 +15379,5 @@ fn model_export_files() {
         *hash,
         blake3::hash(variant("w_box_002.mdl")).to_hex().to_string()
     );
-    std::fs::remove_dir_all(&root).unwrap();
+    remove_test_folder(&root);
 }

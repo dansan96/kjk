@@ -97,11 +97,16 @@ pub(crate) struct Listed {
     pub(crate) module: Option<String>,
     /// Whether a mod in the game's `override/` folder brings the model.
     pub(crate) from_mod: bool,
+    /// Who wears the model, as the game's tables name them: the labels of
+    /// the `appearance.2da` rows that use it as a body, or whose head it
+    /// is, such as `Party_NPC_Carth`. Empty for any other model.
+    pub(crate) label: String,
 }
 
 /// The kinds the KOTOR game's tables give its models.
 struct Tables {
     kinds: BTreeMap<String, Kind>,
+    labels: BTreeMap<String, String>,
 }
 
 impl Tables {
@@ -131,7 +136,44 @@ impl Tables {
         let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
         add("appearance", &bodies, Kind::Body);
         add("heads", &["head"], Kind::Head);
-        Tables { kinds }
+        // Who wears each body and head: the labels of the appearance rows
+        // that name the body, or whose `normalhead` row of `heads.2da`
+        // names the head.
+        let mut labels: BTreeMap<String, String> = BTreeMap::new();
+        let mut label = |model: String, who: &str| {
+            let known = labels.entry(model).or_default();
+            if !known.split(' ').any(|word| word.eq_ignore_ascii_case(who)) {
+                if !known.is_empty() {
+                    known.push(' ');
+                }
+                known.push_str(who);
+            }
+        };
+        let heads = resolver.two_da("heads");
+        if let Some(appearance) = resolver.two_da("appearance") {
+            for row in 0..appearance.cells.len() {
+                let Some(who) = appearance.text(row, "label") else {
+                    continue;
+                };
+                for column in &bodies {
+                    if let Some(model) = appearance.resref(row, column) {
+                        label(model, &who);
+                    }
+                }
+                let head = (appearance.int(row, "normalhead"))
+                    .and_then(|at| usize::try_from(at).ok())
+                    .zip(heads.as_ref())
+                    .and_then(|(at, heads)| heads.resref(at, "head"));
+                if let Some(head) = head {
+                    label(head, &who);
+                }
+            }
+        }
+        Tables { kinds, labels }
+    }
+
+    fn label(&self, model: &str) -> String {
+        self.labels.get(model).cloned().unwrap_or_else(String::new)
     }
 
     fn kind(&self, model: &str) -> Kind {
@@ -177,6 +219,7 @@ pub(crate) fn kotor_shared(resolver: &Resolver) -> Vec<Listed> {
             },
             from_mod: mods.contains(&name),
             module: None,
+            label: tables.label(&name),
             name,
         })
         .collect()
@@ -206,6 +249,7 @@ pub(crate) fn kotor_module(
             },
             from_mod: false,
             module: own.contains(&name).then(|| module.to_string()),
+            label: tables.label(&name),
             name,
         })
         .collect()
@@ -231,6 +275,7 @@ pub(crate) fn ja<'a>(files: impl Iterator<Item = &'a str>) -> Vec<Listed> {
             name: path.to_string(),
             module: None,
             from_mod: false,
+            label: String::new(),
         })
         .collect();
     models.sort_by(|a, b| a.name.cmp(&b.name));

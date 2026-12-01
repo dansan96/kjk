@@ -662,6 +662,8 @@ fn remove_left(
 enum CompareFrom {
     Game(Game),
     File,
+    /// A model project, by its name.
+    Project,
 }
 
 /// What the catalog's thread sends: one game's models.
@@ -715,13 +717,30 @@ impl Catalog {
 
     /// Up to `most` models of `game` whose names hold `search`.
     fn matching(&self, game: Game, search: &str, most: usize) -> Vec<&Listed> {
+        self.matching_kind(game, search, None, most)
+    }
+
+    /// The models of `game` whose names, or the labels of who wears them
+    /// (`Listed::label`), hold `search`, of `kind` where one is given, at
+    /// most `most` of them. Those whose names hold it come first.
+    fn matching_kind(
+        &self,
+        game: Game,
+        search: &str,
+        kind: Option<model_list::Kind>,
+        most: usize,
+    ) -> Vec<&Listed> {
         let search = search.to_ascii_lowercase();
-        (self.models.iter())
+        let models: Vec<&Listed> = (self.models.iter())
             .filter(|(of, _)| *of == game)
             .flat_map(|(_, models)| models)
-            .filter(|model| model.name.contains(&search))
-            .take(most)
-            .collect()
+            .filter(|model| kind.is_none_or(|kind| model.kind == kind))
+            .collect();
+        let by_name = models.iter().filter(|model| model.name.contains(&search));
+        let by_label = (models.iter()).filter(|model| {
+            !model.name.contains(&search) && model.label.to_ascii_lowercase().contains(&search)
+        });
+        by_name.chain(by_label).take(most).copied().collect()
     }
 }
 
@@ -863,10 +882,14 @@ pub struct ModelView {
     exporting: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Result<String, String>>>>,
     /// The model project being rigged in the background, which is read
     /// again when the rig is done (`rig_command`).
-    rigging: Option<String>,
+    rigging: Option<(String, Option<String>)>,
     /// The Rig section's KOTOR body, and its game.
     rig_typed: String,
     rig_game: Game,
+    /// The Rig section's head for a body with a separate head model, empty
+    /// for none, and whether the model's own head becomes a head model.
+    rig_head_typed: String,
+    rig_head_new: bool,
 }
 
 /// A body's motion: its frames, each node in its parent's space.
@@ -1033,6 +1056,8 @@ pub fn open(
         rigging: None,
         rig_typed: "n_sithsoldier".to_string(),
         rig_game: Game::Kotor1,
+        rig_head_typed: String::new(),
+        rig_head_new: false,
     };
     if let Some(at) = view.adjustable() {
         view.scale_typed = view.parts[at].adjust.scale;
@@ -1898,10 +1923,23 @@ impl ModelView {
             }
             rest => (self.rig_game, rest),
         };
-        let (body, own) = match rest {
-            [body] => (*body, false),
-            [body, "own"] => (*body, true),
-            _ => return Err("rig: give a KOTOR body, such as rig k1 n_sithsoldier".into()),
+        let usage = "rig: give a KOTOR body, such as rig k1 n_sithsoldier, and for a body with a \
+                     separate head, with HEAD and keep or new, such as rig k1 p_carthbb with \
+                     p_carthh keep";
+        let (body, rest) = rest.split_first().ok_or(usage)?;
+        let (head, rest) = match rest {
+            ["with", head, rest @ ..] => (Some(*head), rest),
+            rest => (None, rest),
+        };
+        let (new_head, rest) = match rest {
+            ["new", rest @ ..] => (true, rest),
+            ["keep", rest @ ..] => (false, rest),
+            rest => (false, rest),
+        };
+        let own = match rest {
+            [] => false,
+            ["own"] => true,
+            _ => return Err(usage.into()),
         };
         let part = self.parts.first().ok_or("no model is shown")?;
         let project = (part.project.clone())
@@ -1914,33 +1952,76 @@ impl ModelView {
         if !model_edit::export::is_body(&body_ir) {
             return Err(format!("{body} is no body: it has no bones or no skin."));
         }
+        let head_ir = match head {
+            Some(head) => {
+                let read = Part::read(game, head, None)?;
+                let ir = (read.scene.models.first())
+                    .ok_or(format!("{head}: no model"))?
+                    .ir
+                    .clone();
+                if !model_edit::rig::is_head(&ir) {
+                    return Err(format!("{head} is no head model."));
+                }
+                Some(ir)
+            }
+            None => None,
+        };
         let blender = if own { None } else { self.blender() };
         let folder = project.folder.join("rig");
         self.rig_typed = body.to_string();
         self.rig_game = game;
+        self.rig_head_typed = head.unwrap_or("").to_string();
+        self.rig_head_new = new_head;
         let name = project.name.clone();
+        let projects = model_edit::project::root(|var| std::env::var(var).ok());
         self.in_background_saying(
             move || {
                 let weigher = match &blender {
                     Some(blender) => model_edit::rig::Weigher::Blender(blender),
                     None => model_edit::rig::Weigher::Own,
                 };
-                let (files, said) = model_edit::rig::rigged_files(
-                    &project,
-                    &body_ir,
-                    weigher,
-                    &folder.join("work"),
-                )?;
+                let work = folder.join("work");
+                let (files, head_files, said) = match &head_ir {
+                    Some(head_ir) => {
+                        let part = match new_head {
+                            true => model_edit::rig::HeadPart::New,
+                            false => model_edit::rig::HeadPart::Keep,
+                        };
+                        model_edit::rig::rigged_with_head(
+                            &project,
+                            (&body_ir, head_ir),
+                            (part, &format!("{}-head", project.name)),
+                            (weigher, &work),
+                        )?
+                    }
+                    None => {
+                        let (files, said) =
+                            model_edit::rig::rigged_files(&project, &body_ir, weigher, &work)?;
+                        (files, None, said)
+                    }
+                };
+                let mut said = said.text();
+                if let Some(head_files) = head_files {
+                    let root = projects.ok_or("no folder for model projects")?;
+                    let head_name = format!("{}-head", project.name);
+                    said.push(' ');
+                    said.push_str(&model_edit::rig::take_head(
+                        &root,
+                        &head_name,
+                        &head_files,
+                        &folder.join("head-out"),
+                    )?);
+                }
                 let mut project = project;
                 let history = model_edit::rig::take(&mut project, &files, &folder.join("out"))?;
-                Ok(format!(
-                    "{} The old source is kept in {history}.",
-                    said.text()
-                ))
+                Ok(format!("{said} The old source is kept in {history}."))
             },
             "Rigging…",
         )?;
-        self.rigging = Some(name);
+        let head_project = new_head
+            .then(|| format!("{name}-head"))
+            .filter(|_| head.is_some());
+        self.rigging = Some((name, head_project));
         Ok(())
     }
 
@@ -3473,10 +3554,33 @@ fn export_done(mut view: ResMut<ModelView>) {
     view.exporting = None;
     let rigged = view.rigging.take();
     let said = match (result, rigged) {
-        (Ok(said), Some(name)) => match Part::from_project(&name) {
+        (Ok(said), Some((name, head))) => match Part::from_project(&name) {
             Ok(part) => {
                 view.parts[0] = part;
                 view.undo.clear();
+                // A new head is shown hung on the rigged body, in the place
+                // of the head project shown before.
+                let mut said = said;
+                if let Some(head) = head {
+                    let shown = (view.parts.iter().enumerate().skip(1)).position(|(_, part)| {
+                        part.project
+                            .as_ref()
+                            .is_some_and(|project| project.name == head)
+                    });
+                    if let Some(at) = shown {
+                        view.parts.remove(at + 1);
+                    }
+                    match Part::from_project(&head) {
+                        Ok(mut part) if view.parts.len() < MOST_MODELS => {
+                            part.hung_on = Some(0);
+                            view.parts.push(part);
+                        }
+                        Ok(_) => said.push_str(&format!(
+                            " The head is not shown, as {MOST_MODELS} models are shown already."
+                        )),
+                        Err(why) => said.push_str(&format!(" Failed to show the head: {why}")),
+                    }
+                }
                 view.recompose();
                 said
             }
@@ -4013,7 +4117,7 @@ fn window(
                 if view
                     .parts
                     .first()
-                    .is_some_and(|part| part.project.is_some())
+                    .is_some_and(|part| matches!(part.from, From::File { .. }))
                 {
                     theme::group(ui, "Rig", |ui| rig_section(ui, view, &mut asked));
                 }
@@ -4027,15 +4131,22 @@ fn window(
                             );
                         }
                         ui.selectable_value(&mut view.compare_from, CompareFrom::File, "File");
+                        ui.selectable_value(
+                            &mut view.compare_from,
+                            CompareFrom::Project,
+                            "Project",
+                        );
                     });
                     let key = match view.compare_from {
                         CompareFrom::Game(game) => game.key(),
                         CompareFrom::File => FILE_KEY,
+                        CompareFrom::Project => PROJECT_KEY,
                     };
                     ui.horizontal(|ui| {
                         let hint = match view.compare_from {
                             CompareFrom::Game(_) => "Model name",
                             CompareFrom::File => "Path of an FBX file",
+                            CompareFrom::Project => "Model project name",
                         };
                         ui.add(
                             egui::TextEdit::singleline(&mut view.compare_name)
@@ -4062,6 +4173,28 @@ fn window(
                     });
                     // The installed models whose names hold what was typed.
                     let typed = view.compare_name.trim().to_ascii_lowercase();
+                    // The model projects whose names hold what was typed, or
+                    // the latest while nothing is typed.
+                    if view.compare_from == CompareFrom::Project {
+                        let projects = model_edit::project::root(|var| std::env::var(var).ok())
+                            .map_or_else(Vec::new, |root| model_edit::project::list(&root));
+                        let shown: Vec<&ModelProject> = (projects.iter())
+                            .filter(|project| project.name.contains(&typed))
+                            .take(SUGGESTIONS)
+                            .collect();
+                        if shown.is_empty() {
+                            ui.label(egui::RichText::new("No model project matches.").weak());
+                        }
+                        if !shown.iter().any(|project| project.name == typed) {
+                            ui.horizontal_wrapped(|ui| {
+                                for project in shown {
+                                    if ui.small_button(&project.name).clicked() {
+                                        picked = Some((key, project.name.clone()));
+                                    }
+                                }
+                            });
+                        }
+                    }
                     if let CompareFrom::Game(game) = view.compare_from
                         && !typed.is_empty()
                     {
@@ -4144,7 +4277,14 @@ fn window(
     ));
     hook_labels(&ctx, view, &cameras, free);
     bone_lines(&ctx, view, &cameras, free);
-    view.pointer_on_panel = ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui();
+    // The pointer is on the panel, or on a bar, wherever it is outside the
+    // part of the window the 3D view shows: a scroll there scrolls the
+    // panel, and does not zoom the camera.
+    let in_view = ctx
+        .input(|input| input.pointer.latest_pos())
+        .is_some_and(|at| free.contains(at));
+    view.pointer_on_panel =
+        !in_view || ctx.egui_wants_pointer_input() || ctx.is_pointer_over_egui();
     view.keys_on_panel = ctx.egui_wants_keyboard_input();
     gizmo_in_view(&ctx, view, &cameras, free);
     if let Some((key, name)) = picked {
@@ -4735,10 +4875,176 @@ fn motion_controls(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<Stri
     }
 }
 
+/// The models of the Rig section's game of `kind` (bodies or heads) whose
+/// names, or who wears them, hold what is typed in that kind's field, as
+/// buttons under it. A click fills the field with the model's name. None
+/// while the field holds a model's whole name already.
+fn rig_suggestions(ui: &mut egui::Ui, view: &mut ModelView, kind: model_list::Kind) {
+    let typed = match kind {
+        model_list::Kind::Head => view.rig_head_typed.trim().to_ascii_lowercase(),
+        _ => view.rig_typed.trim().to_ascii_lowercase(),
+    };
+    if typed.is_empty() {
+        return;
+    }
+    let matches = view
+        .catalog
+        .matching_kind(view.rig_game, &typed, Some(kind), SUGGESTIONS);
+    if matches.iter().any(|model| model.name == typed) {
+        return;
+    }
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        for model in &matches {
+            // Who wears it: the first 3 labels, the rest on hover.
+            let labels: Vec<&str> = model
+                .label
+                .split(' ')
+                .filter(|word| !word.is_empty())
+                .collect();
+            let shown = match labels.len() {
+                0 => model.name.clone(),
+                1..=3 => format!("{}   {}", model.name, labels.join(", ")),
+                more => format!(
+                    "{}   {} and {} more",
+                    model.name,
+                    labels[..3].join(", "),
+                    more - 3
+                ),
+            };
+            let button = ui.small_button(shown);
+            let button = match labels.len() > 3 {
+                true => button.on_hover_text(labels.join(", ")),
+                false => button,
+            };
+            if button.clicked() {
+                chosen = Some(model.name.clone());
+            }
+        }
+        if matches.is_empty() {
+            ui.label(
+                egui::RichText::new(format!(
+                    "No {} matches.",
+                    kind.single().to_ascii_lowercase()
+                ))
+                .weak(),
+            );
+        }
+    });
+    if let Some(name) = chosen {
+        match kind {
+            model_list::Kind::Head => view.rig_head_typed = name,
+            _ => view.rig_typed = name,
+        }
+    }
+}
+
+/// While the Head field is empty and the Body field names a body of the
+/// catalog: the heads worn with that body, as buttons. A head is worn with
+/// it where the game's appearance table gives both one wearer, such as
+/// `Party_NPC_Carth` for `p_carthba` and `p_carthh`. A click fills the
+/// Head field. A body worn by many shows its first `SUGGESTIONS` heads.
+fn worn_heads(ui: &mut egui::Ui, view: &mut ModelView) {
+    if !view.rig_head_typed.trim().is_empty() {
+        return;
+    }
+    let body = view.rig_typed.trim().to_ascii_lowercase();
+    let game = view.rig_game;
+    let models = || {
+        (view.catalog.models.iter())
+            .filter(move |(of, _)| *of == game)
+            .flat_map(|(_, models)| models)
+    };
+    let Some(listed) =
+        models().find(|model| model.name == body && model.kind == model_list::Kind::Body)
+    else {
+        return;
+    };
+    let wearers: Vec<&str> = listed
+        .label
+        .split(' ')
+        .filter(|word| !word.is_empty())
+        .collect();
+    if wearers.is_empty() {
+        return;
+    }
+    let heads: Vec<String> = models()
+        .filter(|model| model.kind == model_list::Kind::Head)
+        .filter(|model| model.label.split(' ').any(|who| wearers.contains(&who)))
+        .take(SUGGESTIONS)
+        .map(|model| model.name.clone())
+        .collect();
+    if heads.is_empty() {
+        return;
+    }
+    let mut chosen = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new("Worn with").weak());
+        for head in &heads {
+            if ui.small_button(head).clicked() {
+                chosen = Some(head.clone());
+            }
+        }
+    });
+    if let Some(head) = chosen {
+        view.rig_head_typed = head;
+    }
+}
+
+/// A model project's name made from a file's name: lowercase, with every
+/// character a project name may not hold made a hyphen, at most 64
+/// characters, and without its file ending.
+fn suggested_project_name(file: &str) -> String {
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    let mut name: String = (stem.to_ascii_lowercase().chars())
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    name.truncate(64);
+    let name = name.trim_matches('-').to_string();
+    if name.is_empty() {
+        "model".to_string()
+    } else {
+        name
+    }
+}
+
 /// The Rig section: the model project's model bound to a KOTOR body's
 /// skeleton (`rig`). Each control asks for the command an agent would send,
 /// into `asked`.
 fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
+    if view
+        .parts
+        .first()
+        .is_some_and(|part| part.project.is_none())
+    {
+        // The rigged model becomes a project's source, so a model that is
+        // not kept in a project yet is kept in one first.
+        if view.project_typed.trim().is_empty()
+            && let Some(part) = view.parts.first()
+        {
+            view.project_typed = suggested_project_name(part.short());
+        }
+        ui.horizontal(|ui| {
+            ui.label("Project");
+            ui.add(
+                egui::TextEdit::singleline(&mut view.project_typed)
+                    .hint_text("Project name")
+                    .desired_width(200.0),
+            );
+        });
+        ui.label(
+            egui::RichText::new(
+                "The rigged model is kept as a model project, so the model is first kept in a                  project of this name.",
+            )
+            .weak(),
+        );
+    }
     ui.horizontal(|ui| {
         ui.selectable_value(&mut view.rig_game, Game::Kotor1, "KOTOR 1");
         ui.selectable_value(&mut view.rig_game, Game::Kotor2, "KOTOR 2");
@@ -4747,19 +5053,75 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
                 .hint_text("Body, such as n_sithsoldier")
                 .desired_width(160.0),
         );
-        let ready = !view.rig_typed.trim().is_empty() && view.exporting.is_none();
+        let has_project = view.parts.first().is_some_and(|part| part.project.is_some());
+        let name_ok = has_project || model_edit::project::name_problem(&view.project_typed).is_none();
+        let ready = !view.rig_typed.trim().is_empty() && view.exporting.is_none() && name_ok;
+        let label = if has_project { "Rig" } else { "Create project and rig" };
         if ui
-            .add_enabled(ready, egui::Button::new("Rig"))
+            .add_enabled(ready, theme::primary_button(label))
             .on_hover_text("Bind the model to this body's skeleton.")
+            .on_disabled_hover_text(
+                "Enter a body, and a project name: lowercase letters, digits, hyphens and                  underscores.",
+            )
             .clicked()
         {
+            if !has_project {
+                asked.push(format!("project create {}", view.project_typed.trim()));
+            }
+            let head = view.rig_head_typed.trim();
+            let with = match (head.is_empty(), view.rig_head_new) {
+                (true, _) => String::new(),
+                (false, true) => format!(" with {head} new"),
+                (false, false) => format!(" with {head} keep"),
+            };
             asked.push(format!(
-                "rig {} {}",
+                "rig {} {}{with}",
                 view.rig_game.key(),
                 view.rig_typed.trim()
             ));
         }
     });
+    rig_suggestions(ui, view, model_list::Kind::Body);
+    ui.horizontal(|ui| {
+        ui.label("Head");
+        ui.add(
+            egui::TextEdit::singleline(&mut view.rig_head_typed)
+                .hint_text("For a body with a separate head, such as p_carthh")
+                .desired_width(220.0),
+        )
+        .on_hover_text(
+            "The head the body is worn with. The model is scaled to the body's height with \
+             this head on, and cut at the neck.",
+        );
+    });
+    rig_suggestions(ui, view, model_list::Kind::Head);
+    worn_heads(ui, view);
+    let has_head = !view.rig_head_typed.trim().is_empty();
+    ui.add_enabled_ui(has_head, |ui| {
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut view.rig_head_new, false, "Keep the game's head")
+                .on_hover_text(
+                    "Leave the model's head out, so the game's own head sits on the new body.",
+                )
+                .on_disabled_hover_text("Fill in the Head field first.");
+            ui.radio_value(&mut view.rig_head_new, true, "New head")
+                .on_hover_text(
+                    "Make the model's head a head model of its own, in a model project named \
+                     after this one with -head.",
+                )
+                .on_disabled_hover_text("Fill in the Head field first.");
+        });
+    });
+    if !has_head {
+        ui.label(
+            egui::RichText::new(
+                "Leave the Head field empty for a body whose own meshes include its head, such \
+                 as n_sithsoldier. For a body the game hangs a head on, such as p_carthbb, fill \
+                 it in.",
+            )
+            .weak(),
+        );
+    }
     if view.first_bones().is_some() {
         let fitted = (view.parts.first())
             .and_then(|part| part.project.as_ref())

@@ -288,7 +288,9 @@ Add, adds the model to those shown. The suggestions come from each game's shared
 and Jedi Academy's archives, read on a separate thread as the viewer
 opens, so a model that only one level holds is not suggested. With File
 picked in place of a game, the section takes the path of an FBX file, and
-Browse chooses one in the system's dialog.
+Browse chooses one in the system's dialog. With Project picked, it lists
+the model projects whose names hold what is typed, the latest first, so a
+rigged body or head can be shown beside the others.
 
 The models stand in a row along the X axis, each beside the one before
 it (Side by side), or all at the same origin (Overlay). The table has a
@@ -581,8 +583,9 @@ The rig goes in five steps:
    skeleton. The rigged model keeps the body's joints exactly where they
    are, because the game's animations are made for them there.
 
-A body to rig on must have its head in its own meshes, as most armored,
-alien and named characters of the games have. K1 has about 60 such bodies
+A body to rig on has its head in its own meshes, as most armored,
+alien and named characters of the games have, or the game hangs a head
+model on it. K1 has about 60 bodies of the first kind
 and TSL about 80, among them K1's and TSL's Sith troopers (`n_sithsoldier`),
 TSL's Sith commando (`n_sithcommando`), the Mandalorians
 (`n_mandalorian`) and Malak (`n_darthmalak`). The player's bodies, the
@@ -590,10 +593,40 @@ party members' bodies and most common people's bodies have no head of
 their own. The game hangs a separate head model on them, at their
 `headhook` node: Carth's body `p_carthbb` takes the head `p_carthh`, and
 the player's bodies, such as `pmbbm`, take the head the player chose. K1
-has 107 such bodies and TSL has 123. The rig refuses them and says why. A
-model with its own head would show two heads on such a body, and it
-would be scaled to the body's height without its head. Bodies with a
-separate head cannot be rigged yet.
+has 107 such bodies and TSL has 123.
+
+To rig on a body with a separate head, type the head it is worn with in
+the Rig section's Head field, such as `p_carthh` for Carth's body or
+`pmhc01` for a player's body. As a name is typed in the Body or the Head
+field, the section suggests up to 12 bodies or heads of the chosen game.
+They are the ones whose model names hold what is typed, or whose wearers
+do, as the game's `appearance.2da` names them. So "carth" suggests
+Carth's head `p_carthh`, his bodies, and the armor bodies he can wear. A
+click on a suggestion fills the field. The rig hangs that head on the body and
+scales the model to the height of both together. Then it cuts the model
+at the neck. The cut follows the plane of the game's head's neck ring,
+the open edge at the bottom of the game's head where it meets the body.
+Triangles that cross that plane are split along it, so the seam is a
+clean line. A part above the plane belongs to the head where it follows
+the head's and neck's bones, and to the body where it follows others,
+such as a shoulder pad that rises above the neck line. Two choices
+follow:
+
+- **Keep the game's head** leaves the model's head out. The game's own
+  head, any player's head among them, sits on the new body.
+- **New head** makes the model's head a head model of its own, rigged on
+  the game's head. It is kept as a second model project, named after the
+  first with `-head`, and shown hung on the rigged body. Export it under
+  the head's name to replace that head.
+
+A body whose own meshes include its head, such as K1's Sith trooper, is
+refused when a head is typed: the game hangs no head on it, so leave the
+Head field empty. A body with a separate head and no head typed is
+refused, because a
+model with its own head would show two heads on it, and it would be
+scaled to the body's height without its head. In the Compare section,
+hang the game's head or the new head on the rigged body to check the
+seam.
 
 A head can be rigged too. Rig it on one of the games' head models, such
 as Carth's head `p_carthh` or a player's head (`pmhc01`). The new head is

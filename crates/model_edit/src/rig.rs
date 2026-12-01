@@ -77,6 +77,9 @@ pub struct Said {
     pub hand_fitted: usize,
     /// Whether the KOTOR model rigged on is a head (`is_head`).
     pub head: bool,
+    /// For a body with a separate head (`rigged_with_head`): how many
+    /// triangles became the body and the head, and what became of the head.
+    pub neck: Option<(usize, usize, HeadPart)>,
 }
 
 impl Said {
@@ -124,6 +127,17 @@ impl Said {
             ));
         }
         said.push_str(&format!(" All {} vertices are weighted.", self.vertices));
+        match self.neck {
+            Some((body, head, HeadPart::Keep)) => said.push_str(&format!(
+                " The model was cut at the neck into {body} triangles of the body and {head} of \
+                 the head. The head is left out, so the game's own head sits on the new body."
+            )),
+            Some((body, head, HeadPart::New)) => said.push_str(&format!(
+                " The model was cut at the neck into {body} triangles of the body and {head} of \
+                 the head. The head became a head model of its own."
+            )),
+            None => {}
+        }
         said
     }
 }
@@ -141,6 +155,110 @@ const MOST_TURN: f32 = 40.0;
 const TIP_SHARE: f32 = 0.066;
 /// The most bones a vertex follows, as a KOTOR skin mesh has.
 const MOST_BONES: usize = 4;
+/// The plane of `head`'s neck ring, as the head hangs at `hook` (its place
+/// on the body): a point on it, and the way up from it. The neck ring is
+/// the lowest of the head's open edges, where the game's head meets the
+/// body. The plane fits its points best. A head with no open edge at its
+/// bottom gives a level plane at its lowest point.
+fn neck_plane(head: &ModelIr, hook: Mat4) -> (Vec3, Vec3) {
+    // The head's corners in the body's space, joined where they stand at
+    // one place, and each edge with how many triangles use it.
+    let key = |point: Vec3| (point * 1000.0).round().as_ivec3().to_array();
+    let mut place_of: std::collections::HashMap<[i32; 3], Vec3> = std::collections::HashMap::new();
+    let mut edges: std::collections::HashMap<([i32; 3], [i32; 3]), u32> =
+        std::collections::HashMap::new();
+    let mut lowest = f32::MAX;
+    for mesh in &head.meshes {
+        let place = hook * mat(&head.nodes[mesh.node].world);
+        let points: Vec<Vec3> = (mesh.positions.iter())
+            .map(|point| place.transform_point3(Vec3::from_array(*point)))
+            .collect();
+        for point in &points {
+            lowest = lowest.min(point.z);
+            place_of.insert(key(*point), *point);
+        }
+        for corners in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = corners.map(|corner| points.get(corner as usize).copied().map(key));
+            let (Some(a), Some(b), Some(c)) = (a, b, c) else {
+                continue;
+            };
+            for (from, to) in [(a, b), (b, c), (c, a)] {
+                if from != to {
+                    *edges.entry((from.min(to), from.max(to))).or_default() += 1;
+                }
+            }
+        }
+    }
+    let level = (Vec3::new(0.0, 0.0, lowest), Vec3::Z);
+    // The open edges, in rings of edges that touch.
+    let open: Vec<([i32; 3], [i32; 3])> = (edges.iter())
+        .filter(|(_, used)| **used == 1)
+        .map(|(edge, _)| *edge)
+        .collect();
+    let mut ring_of: std::collections::HashMap<[i32; 3], usize> = std::collections::HashMap::new();
+    let mut rings: Vec<Vec<[i32; 3]>> = Vec::new();
+    for &(a, b) in &open {
+        let (ra, rb) = (ring_of.get(&a).copied(), ring_of.get(&b).copied());
+        match (ra, rb) {
+            (None, None) => {
+                rings.push(vec![a, b]);
+                ring_of.insert(a, rings.len() - 1);
+                ring_of.insert(b, rings.len() - 1);
+            }
+            (Some(ring), None) => {
+                rings[ring].push(b);
+                ring_of.insert(b, ring);
+            }
+            (None, Some(ring)) => {
+                rings[ring].push(a);
+                ring_of.insert(a, ring);
+            }
+            (Some(first), Some(second)) if first != second => {
+                let moved = std::mem::take(&mut rings[second]);
+                for point in &moved {
+                    ring_of.insert(*point, first);
+                }
+                rings[first].extend(moved);
+            }
+            _ => {}
+        }
+    }
+    let ring = (rings.iter())
+        .filter(|ring| ring.len() >= 3)
+        .map(|ring| {
+            ring.iter()
+                .filter_map(|point| place_of.get(point).copied())
+                .collect::<Vec<Vec3>>()
+        })
+        .min_by(|a, b| {
+            let mean = |ring: &Vec<Vec3>| {
+                ring.iter().map(|point| point.z).sum::<f32>() / ring.len() as f32
+            };
+            mean(a).total_cmp(&mean(b))
+        });
+    let Some(ring) = ring else {
+        return level;
+    };
+    // The plane z = a x + b y + d that fits the ring best, about its middle.
+    let centre = ring.iter().copied().sum::<Vec3>() / ring.len() as f32;
+    let (mut xx, mut xy, mut yy, mut xz, mut yz) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    for point in &ring {
+        let d = *point - centre;
+        xx += d.x * d.x;
+        xy += d.x * d.y;
+        yy += d.y * d.y;
+        xz += d.x * d.z;
+        yz += d.y * d.z;
+    }
+    let det = xx * yy - xy * xy;
+    if det.abs() < 1e-9 {
+        return (centre, Vec3::Z);
+    }
+    let a = (xz * yy - yz * xy) / det;
+    let b = (yz * xx - xz * xy) / det;
+    (centre, Vec3::new(-a, -b, 1.0).normalize_or(Vec3::Z))
+}
+
 /// The node a body with a separate head hangs that head at.
 const HEAD_HOOK: &str = "headhook";
 
@@ -167,8 +285,9 @@ pub fn separate_head(body: &str) -> String {
     format!(
         "{body} has a separate head model, which the game hangs at the body's headhook node. \
          A model with its own head would show two heads on it, and the rig would scale it to \
-         the body's height without a head. Rig on a body whose own meshes include the head, \
-         such as K1's n_sithsoldier. Bodies with a separate head cannot be rigged yet."
+         the body's height without a head. Rig on it with the head it is worn with, such as \
+         rig k1 p_carthbb with p_carthh keep, or on a body whose own meshes include the head, \
+         such as K1's n_sithsoldier."
     )
 }
 
@@ -384,6 +503,19 @@ pub fn rigged_files(
     weigher: Weigher,
     work: &Path,
 ) -> Result<(Files, Said), String> {
+    let (rig, said) = rigged(project, body, weigher, work)?;
+    let files = crate::fbx::project_files_with(project, Some(&rig))?;
+    Ok((files, said))
+}
+
+/// The rig of `rigged_files`, before it is written: the skeleton, and each
+/// mesh where the rig placed it with its weights.
+pub fn rigged(
+    project: &ModelProject,
+    body: &ModelIr,
+    weigher: Weigher,
+    work: &Path,
+) -> Result<(crate::fbx::Rig, Said), String> {
     let source = project.source_path();
     let imported = crate::import(&source)?;
     let model = &imported.model;
@@ -740,6 +872,8 @@ pub fn rigged_files(
                 positions: positions.iter().map(|point| point.to_array()).collect(),
                 normals: normals.iter().map(|normal| normal.to_array()).collect(),
                 skin,
+                triangles: None,
+                added: Vec::new(),
             }
         })
         .collect();
@@ -749,7 +883,6 @@ pub fn rigged_files(
         animation_root: crate::fbx::animation_root_name(body),
         meshes: rig_meshes,
     };
-    let files = crate::fbx::project_files_with(project, Some(&rig))?;
     let said = Said {
         body: body.name.clone(),
         scale,
@@ -761,8 +894,466 @@ pub fn rigged_files(
         vertices,
         hand_fitted,
         head: is_head(body),
+        neck: None,
     };
-    Ok((files, said))
+    Ok((rig, said))
+}
+
+/// What to do with a model's head when it is rigged on a body with a
+/// separate head model (`rigged_with_head`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadPart {
+    /// The model's head is left out, and the game's own head sits on the
+    /// new body.
+    Keep,
+    /// The model's head becomes a head model of its own, rigged on the
+    /// game's head.
+    New,
+}
+
+/// A model rigged on a body with a separate head model, such as Carth's
+/// `p_carthbb` with his head `p_carthh`: the body's files, the head's
+/// files when `part` is `HeadPart::New`, and what the rig did.
+///
+/// The body and the head are joined into one skeleton first, the head at
+/// the body's `headhook` (`joined`), and the model is rigged on it, so it
+/// is scaled to the height of the body with its head on. Then the model is
+/// cut at the neck (`cut_at_neck`): a triangle whose corners mostly follow
+/// a bone the head's own meshes are weighted to is the head's. The body
+/// part is written on the body's skeleton, and the head part on the
+/// head's, in the head's own space, named `head_name`.
+pub fn rigged_with_head(
+    project: &ModelProject,
+    (body, head): (&ModelIr, &ModelIr),
+    (part, head_name): (HeadPart, &str),
+    (weigher, work): (Weigher, &Path),
+) -> Result<(Files, Option<Files>, Said), String> {
+    let hook = (body.nodes.iter())
+        .position(|node| node.name.eq_ignore_ascii_case(HEAD_HOOK))
+        .ok_or(format!("{} has no {HEAD_HOOK}", body.name))?;
+    if weighted_names(body)
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(HEAD))
+    {
+        return Err(format!(
+            "{} has its head in its own meshes, so the game hangs no head on it. Rig on it \
+             without a head.",
+            body.name
+        ));
+    }
+    let joined = joined(body, head, hook);
+    let (rig, mut said) = rigged(project, &joined, weigher, work)?;
+    said.body = format!("{} with the head {}", body.name, head.name);
+    let head_bones: Vec<String> = weighted_names(head);
+    // The model's triangles, as the rig's meshes have them.
+    let triangles: Vec<Vec<[u32; 3]>> =
+        (crate::import(&project.source_path())?.model.meshes.iter())
+            .map(|mesh| mesh.indices.as_chunks::<3>().0.to_vec())
+            .collect();
+    let (body_rig, head_rig, counts) =
+        cut_at_neck(&rig, (body, head), (&head_bones, &triangles), hook)?;
+    said.neck = Some((counts.0, counts.1, part));
+    let body_files = crate::fbx::project_files_with(project, Some(&body_rig))?;
+    let head_files = match part {
+        HeadPart::Keep => None,
+        HeadPart::New => {
+            let mut named = project.clone();
+            named.name = head_name.to_string();
+            Some(crate::fbx::project_files_with(&named, Some(&head_rig))?)
+        }
+    };
+    Ok((body_files, head_files, said))
+}
+
+/// The names of the nodes `model`'s skin has weight on.
+fn weighted_names(model: &ModelIr) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for skin in model.meshes.iter().filter_map(|mesh| mesh.skin.as_ref()) {
+        for (joints, weights) in skin.vertex_joints.iter().zip(&skin.vertex_weights) {
+            for slot in 0..4 {
+                if weights[slot] <= 0.0 {
+                    continue;
+                }
+                let Some(node) = skin.joints.get(usize::from(joints[slot])) else {
+                    continue;
+                };
+                let name = &model.nodes[*node].name;
+                if !names.iter().any(|known| known.eq_ignore_ascii_case(name)) {
+                    names.push(name.clone());
+                }
+            }
+        }
+    }
+    names
+}
+
+/// `body` with `head` hung at its node `hook`, as one model: the head's
+/// nodes that the body has not, under the body's nodes of the same names
+/// or under `hook`, and the head's meshes in the body's space, bound to the
+/// joined nodes. The rig takes it as a body whose head is its own.
+fn joined(body: &ModelIr, head: &ModelIr, hook: usize) -> ModelIr {
+    let mut joined = body.clone();
+    let hook_world = mat(&body.nodes[hook].world);
+    let named = |nodes: &[asset_odyssey::model::NodeIr], name: &str| {
+        nodes
+            .iter()
+            .position(|node| node.name.eq_ignore_ascii_case(name))
+    };
+    // Each head node's node in the joined model.
+    let mut at: Vec<usize> = Vec::with_capacity(head.nodes.len());
+    for (index, node) in head.nodes.iter().enumerate() {
+        if index == 0 {
+            at.push(hook);
+            continue;
+        }
+        if let Some(found) = named(&joined.nodes, &node.name) {
+            at.push(found);
+            continue;
+        }
+        let parent = node
+            .parent
+            .and_then(|parent| at.get(parent).copied())
+            .unwrap_or(hook);
+        let world = hook_world * mat(&node.world);
+        let (_, turn, place) =
+            (mat(&joined.nodes[parent].world).inverse() * world).to_scale_rotation_translation();
+        let columns = world.to_cols_array_2d();
+        let mut rows = [[0.0; 4]; 4];
+        for (column, values) in columns.iter().enumerate() {
+            for (row, value) in values.iter().enumerate() {
+                rows[row][column] = *value;
+            }
+        }
+        joined.nodes.push(asset_odyssey::model::NodeIr {
+            name: node.name.clone(),
+            parent: Some(parent),
+            translation: place.to_array(),
+            rotation: turn.normalize().to_array(),
+            world: rows,
+            animated: node.animated,
+        });
+        at.push(joined.nodes.len() - 1);
+    }
+    for mesh in &head.meshes {
+        let place = hook_world * mat(&head.nodes[mesh.node].world);
+        let mut mesh = mesh.clone();
+        for point in &mut mesh.positions {
+            *point = place.transform_point3(Vec3::from_array(*point)).to_array();
+        }
+        for normal in &mut mesh.normals {
+            *normal = place
+                .transform_vector3(Vec3::from_array(*normal))
+                .normalize_or(Vec3::Z)
+                .to_array();
+        }
+        mesh.node = 0;
+        if let Some(skin) = &mut mesh.skin {
+            skin.joints = skin
+                .joints
+                .iter()
+                .map(|&joint| at.get(joint).copied().unwrap_or(hook))
+                .collect();
+        }
+        joined.meshes.push(mesh);
+    }
+    joined
+}
+
+/// `rig`, made on a body joined with its head (`joined`), cut at the neck:
+/// the body part on the body's own skeleton, the head part on the head's,
+/// in the head's space, and how many triangles each has. A triangle is the
+/// head's when it lies above the plane of the KOTOR head's neck ring
+/// (`neck_plane`) and most of its corners follow a bone named in
+/// `head_bones` more than any other. A triangle that crosses the plane is
+/// cut in two along it, with new vertices whose places, normals, weights
+/// and texture places are blended (`RigMesh::added`). A weight on a node the part's
+/// skeleton has not goes to its nearest node above that the part has.
+fn cut_at_neck(
+    rig: &crate::fbx::Rig,
+    (body, head): (&ModelIr, &ModelIr),
+    (head_bones, triangles): (&[String], &[Vec<[u32; 3]>]),
+    hook: usize,
+) -> Result<(crate::fbx::Rig, crate::fbx::Rig, (usize, usize)), String> {
+    use crate::fbx::{Rig, RigMesh};
+    let in_head = |name: &str| {
+        head_bones
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name))
+    };
+    // Each rig node's index in the body and in the head, by name, or the
+    // nearest node above it that the part has.
+    let to_part = |part: &ModelIr| -> Vec<Option<usize>> {
+        (0..rig.nodes.len())
+            .map(|index| {
+                let mut at = Some(index);
+                while let Some(node) = at {
+                    let name = &rig.nodes[node].0;
+                    if let Some(found) =
+                        (part.nodes.iter()).position(|known| known.name.eq_ignore_ascii_case(name))
+                    {
+                        return Some(found);
+                    }
+                    at = rig.nodes[node].1;
+                }
+                None
+            })
+            .collect()
+    };
+    let (body_of, head_of) = (to_part(body), to_part(head));
+    // The parts' skeletons, as the rig writes one: every node of the part
+    // but its own root and the nodes that only held its own meshes, each
+    // with its parent among them; and each part node's place in it.
+    let skeleton = |part: &ModelIr| -> (Vec<crate::fbx::RigNode>, Vec<Option<usize>>) {
+        let mesh_nodes: BTreeSet<usize> = part.meshes.iter().map(|mesh| mesh.node).collect();
+        let has_children = |index: usize| part.nodes.iter().any(|node| node.parent == Some(index));
+        let kept: Vec<usize> = (1..part.nodes.len())
+            .filter(|&index| !mesh_nodes.contains(&index) || has_children(index))
+            .collect();
+        let mut number = vec![None; part.nodes.len()];
+        for (at, &index) in kept.iter().enumerate() {
+            number[index] = Some(at);
+        }
+        let nodes = (kept.iter())
+            .map(|&index| {
+                let node = &part.nodes[index];
+                let parent = node.parent.and_then(|parent| number[parent]);
+                (node.name.clone(), parent, node.translation, node.rotation)
+            })
+            .collect();
+        (nodes, number)
+    };
+    let (body_nodes, body_number) = skeleton(body);
+    let (head_nodes, head_number) = skeleton(head);
+    let hook_world = mat(&body.nodes[hook].world);
+    let hook_back = hook_world.inverse();
+    // The plane of the KOTOR head's neck ring, as the head hangs on the
+    // body: the model is cut along it, where the game's body meets its
+    // head.
+    let (centre, up) = neck_plane(head, hook_world);
+    let mut body_meshes = Vec::new();
+    let mut head_meshes = Vec::new();
+    let (mut body_count, mut head_count) = (0, 0);
+    for (number, mesh) in rig.meshes.iter().enumerate() {
+        // Each vertex's weights, by the rig's nodes.
+        let mut weights: Vec<Vec<(usize, f32)>> = vec![Vec::new(); mesh.positions.len()];
+        for (bone, moved) in &mesh.skin {
+            for &(vertex, weight) in moved {
+                if let Some(found) = weights.get_mut(vertex as usize) {
+                    found.push((*bone, weight));
+                }
+            }
+        }
+        let mut positions: Vec<Vec3> = mesh
+            .positions
+            .iter()
+            .map(|point| Vec3::from_array(*point))
+            .collect();
+        let mut normals: Vec<Vec3> = mesh
+            .normals
+            .iter()
+            .map(|normal| Vec3::from_array(*normal))
+            .collect();
+        let source = positions.len() as u32;
+        // The vertices made where an edge crosses the plane: each between
+        // two vertices of the mesh, that share of the way.
+        let mut added: Vec<(u32, u32, f32)> = Vec::new();
+        let mut crossing: std::collections::HashMap<(u32, u32), u32> =
+            std::collections::HashMap::new();
+        let side = |point: Vec3| up.dot(point - centre);
+        let head_bone = |found: &[(usize, f32)]| {
+            (found.iter())
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .and_then(|(bone, _)| rig.nodes.get(*bone))
+                .is_some_and(|node| in_head(&node.0))
+        };
+        let triangles = triangles.get(number).cloned().unwrap_or_else(Vec::new);
+        let (mut to_body, mut to_head) = (Vec::new(), Vec::new());
+        for corners in triangles {
+            if corners.iter().any(|&corner| corner >= source) {
+                continue;
+            }
+            let sides = corners.map(|corner| side(positions[corner as usize]));
+            let above = sides.iter().filter(|&&s| s >= 0.0).count();
+            // A triangle wholly on one side, or cut into a part above the
+            // plane and a part below it. The new vertex on an edge is
+            // shared by the triangles on both sides of that edge.
+            let (upper, lower): (Vec<u32>, Vec<u32>) = if above == 3 || above == 0 {
+                match above {
+                    3 => (corners.to_vec(), Vec::new()),
+                    _ => (Vec::new(), corners.to_vec()),
+                }
+            } else {
+                let mut upper = Vec::new();
+                let mut lower = Vec::new();
+                for at in 0..3 {
+                    let (a, b) = (corners[at], corners[(at + 1) % 3]);
+                    let (sa, sb) = (sides[at], sides[(at + 1) % 3]);
+                    if sa >= 0.0 {
+                        upper.push(a);
+                    } else {
+                        lower.push(a);
+                    }
+                    if (sa >= 0.0) != (sb >= 0.0) {
+                        let key = (a.min(b), a.max(b));
+                        let made = match crossing.get(&key) {
+                            Some(&made) => made,
+                            None => {
+                                let (from, to) = key;
+                                let (sf, st) =
+                                    (side(positions[from as usize]), side(positions[to as usize]));
+                                let share = (sf / (sf - st)).clamp(0.0, 1.0);
+                                let point =
+                                    positions[from as usize].lerp(positions[to as usize], share);
+                                let normal = normals
+                                    .get(from as usize)
+                                    .copied()
+                                    .unwrap_or(Vec3::Z)
+                                    .lerp(
+                                        normals.get(to as usize).copied().unwrap_or(Vec3::Z),
+                                        share,
+                                    )
+                                    .normalize_or(Vec3::Z);
+                                let mut blended: Vec<(usize, f32)> = Vec::new();
+                                for (weights_of, part) in [(from, 1.0 - share), (to, share)] {
+                                    for &(bone, weight) in &weights[weights_of as usize] {
+                                        match blended.iter_mut().find(|(known, _)| *known == bone) {
+                                            Some(found) => found.1 += weight * part,
+                                            None => blended.push((bone, weight * part)),
+                                        }
+                                    }
+                                }
+                                positions.push(point);
+                                normals.push(normal);
+                                weights.push(normalized(blended));
+                                added.push((from, to, share));
+                                let made = (positions.len() - 1) as u32;
+                                crossing.insert(key, made);
+                                made
+                            }
+                        };
+                        upper.push(made);
+                        lower.push(made);
+                    }
+                }
+                (upper, lower)
+            };
+            // The part above the plane is the head's where most of the
+            // corners it has of the triangle follow the head's bones, else
+            // the body's, as a shoulder pad that rises above the neck line.
+            let own: Vec<u32> = upper
+                .iter()
+                .copied()
+                .filter(|&corner| corner < source)
+                .collect();
+            let heads = own
+                .iter()
+                .filter(|&&corner| head_bone(&weights[corner as usize]))
+                .count();
+            let upper_is_head = !own.is_empty() && heads * 2 >= own.len().max(1) && heads > 0;
+            let fan = |polygon: &[u32], into: &mut Vec<[u32; 3]>| {
+                for at in 1..polygon.len().saturating_sub(1) {
+                    into.push([polygon[0], polygon[at], polygon[at + 1]]);
+                }
+            };
+            if upper_is_head {
+                fan(&upper, &mut to_head);
+            } else {
+                fan(&upper, &mut to_body);
+            }
+            fan(&lower, &mut to_body);
+        }
+        body_count += to_body.len();
+        head_count += to_head.len();
+        // The weights again as the rig keeps them: each node with the
+        // vertices it moves.
+        let mut skin: Vec<(usize, Vec<(u32, f32)>)> = Vec::new();
+        for (vertex, found) in weights.iter().enumerate() {
+            for &(bone, weight) in found {
+                match skin.iter_mut().find(|(known, _)| *known == bone) {
+                    Some((_, moved)) => moved.push((vertex as u32, weight)),
+                    None => skin.push((bone, vec![(vertex as u32, weight)])),
+                }
+            }
+        }
+        let positions: Vec<[f32; 3]> = positions.iter().map(|point| point.to_array()).collect();
+        let normals: Vec<[f32; 3]> = normals.iter().map(|normal| normal.to_array()).collect();
+        let remapped = |map: &[Option<usize>], number: &[Option<usize>]| {
+            let mut remade: Vec<(usize, Vec<(u32, f32)>)> = Vec::new();
+            for (bone, moved) in &skin {
+                let Some(Some(part_node)) = map.get(*bone) else {
+                    continue;
+                };
+                let Some(Some(at)) = number.get(*part_node) else {
+                    continue;
+                };
+                let at = *at;
+                match remade.iter_mut().find(|(known, _)| *known == at) {
+                    Some((_, known)) => known.extend(moved.iter().copied()),
+                    None => remade.push((at, moved.clone())),
+                }
+            }
+            // Weights of one vertex on one node, added up.
+            for (_, moved) in &mut remade {
+                moved.sort_by_key(|(vertex, _)| *vertex);
+                moved.dedup_by(|b, a| {
+                    if a.0 == b.0 {
+                        a.1 += b.1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+            remade
+        };
+        body_meshes.push(RigMesh {
+            positions: positions.clone(),
+            normals: normals.clone(),
+            skin: remapped(&body_of, &body_number),
+            triangles: Some(to_body),
+            added: added.clone(),
+        });
+        head_meshes.push(RigMesh {
+            positions: (positions.iter())
+                .map(|point| {
+                    hook_back
+                        .transform_point3(Vec3::from_array(*point))
+                        .to_array()
+                })
+                .collect(),
+            normals: (normals.iter())
+                .map(|normal| {
+                    hook_back
+                        .transform_vector3(Vec3::from_array(*normal))
+                        .normalize_or(Vec3::Z)
+                        .to_array()
+                })
+                .collect(),
+            skin: remapped(&head_of, &head_number),
+            triangles: Some(to_head),
+            added,
+        });
+    }
+    if head_count == 0 {
+        return Err(
+            "No part of the model follows the head's bones, so no head was cut off. \
+                    Is the model turned to face +Y?"
+                .into(),
+        );
+    }
+    let body_rig = Rig {
+        nodes: body_nodes,
+        supermodel: body.supermodel.clone(),
+        animation_root: crate::fbx::animation_root_name(body),
+        meshes: body_meshes,
+    };
+    let head_rig = Rig {
+        nodes: head_nodes,
+        supermodel: head.supermodel.clone(),
+        animation_root: crate::fbx::animation_root_name(head),
+        meshes: head_meshes,
+    };
+    Ok((body_rig, head_rig, (body_count, head_count)))
 }
 
 /// The name a mesh is given in the FBX file Blender weighs.
@@ -1013,6 +1604,48 @@ pub fn take(
         ));
     }
     project.take_new_source(fbx, textures, imported.hooks.clone())
+}
+
+/// A head part's `files` (`rigged_with_head`) kept as the model project
+/// `name` in `root`: a new project made from them, or, where a project of
+/// that name is there already, its new source, the old one kept in its
+/// history. Each file is written into `folder` first. What to say.
+pub fn take_head(
+    root: &Path,
+    name: &str,
+    files: &[(String, Vec<u8>)],
+    folder: &Path,
+) -> Result<String, String> {
+    std::fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+    let mut written = Vec::new();
+    for (file, bytes) in files {
+        let path = folder.join(file);
+        std::fs::write(&path, bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+        written.push(path);
+    }
+    let (fbx, textures) = written.split_first().ok_or("the rig wrote no head file")?;
+    let imported = crate::import(fbx)?;
+    if !crate::export::is_body(&imported.model) {
+        return Err(format!(
+            "{}: the rigged head read back has no skin",
+            fbx.display()
+        ));
+    }
+    match ModelProject::open(&root.join(name)) {
+        Ok(mut project) => {
+            let history = project.take_new_source(fbx, textures, imported.hooks.clone())?;
+            Ok(format!(
+                "The head is the new source of the model project {name}. Its old source is kept \
+                 in {history}."
+            ))
+        }
+        Err(_) => {
+            let mut project = ModelProject::create(root, name, fbx, textures)?;
+            project.hooks = imported.hooks.clone();
+            project.save()?;
+            Ok(format!("The head is the new model project {name}."))
+        }
+    }
 }
 
 #[cfg(test)]

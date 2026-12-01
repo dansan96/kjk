@@ -15145,6 +15145,7 @@ fn model_rig_written() {
                 custom: Vec::new(),
                 bone: false,
             }],
+            takes: Vec::new(),
             materials: vec![Material {
                 name: "strip".to_string(),
                 color: [1.0; 3],
@@ -15265,6 +15266,7 @@ fn model_rig_written() {
                 custom: Vec::new(),
                 bone: false,
             }],
+            takes: Vec::new(),
             materials: vec![Material {
                 name: name.to_string(),
                 color: [1.0; 3],

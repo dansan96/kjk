@@ -42,6 +42,8 @@ enum Value {
     Text(String),
     Raw(Vec<u8>),
     I32s(Vec<i32>),
+    I64s(Vec<i64>),
+    F32s(Vec<f32>),
     F64s(Vec<f64>),
 }
 
@@ -134,6 +136,8 @@ fn three(values: [f64; 3]) -> Vec<Value> {
 
 /// The array values longer than this many bytes are compressed with zlib.
 const COMPRESS_FROM: usize = 1024;
+/// An FBX key's flags for a linear key (`eInterpolationLinear`).
+const LINEAR_KEYS: i32 = 0x0000_0004;
 
 fn put_value(out: &mut Vec<u8>, value: &Value) {
     let array = |out: &mut Vec<u8>, kind: u8, count: usize, bytes: Vec<u8>| {
@@ -190,6 +194,20 @@ fn put_value(out: &mut Vec<u8>, value: &Value) {
                 .flat_map(|number| number.to_le_bytes())
                 .collect();
             array(out, b'd', numbers.len(), bytes);
+        }
+        Value::I64s(numbers) => {
+            let bytes = numbers
+                .iter()
+                .flat_map(|number| number.to_le_bytes())
+                .collect();
+            array(out, b'l', numbers.len(), bytes);
+        }
+        Value::F32s(numbers) => {
+            let bytes = numbers
+                .iter()
+                .flat_map(|number| number.to_le_bytes())
+                .collect();
+            array(out, b'f', numbers.len(), bytes);
         }
     }
 }
@@ -420,6 +438,88 @@ pub struct Material {
 pub struct Scene {
     pub nodes: Vec<Node>,
     pub materials: Vec<Material>,
+    /// The scene's animations, each an FBX animation stack, which Blender
+    /// reads as an action of its own.
+    pub takes: Vec<Take>,
+}
+
+/// One animation of a scene: a KOTOR clip as an FBX animation stack. Its
+/// name, its length in seconds, and the keys of each node it moves.
+#[derive(Debug, Clone, Default)]
+pub struct Take {
+    pub name: String,
+    pub length: f32,
+    pub tracks: Vec<TakeTrack>,
+}
+
+/// The keys of one node in a take: the node, by its name in the scene, and
+/// its place and turn (a quaternion, x y z w) in its parent's space at each
+/// key's time in seconds. A node with no place keys keeps its place, and
+/// one with no turn keys keeps its turn.
+#[derive(Debug, Clone, Default)]
+pub struct TakeTrack {
+    pub node: String,
+    pub places: Vec<(f32, [f32; 3])>,
+    pub turns: Vec<(f32, [f32; 4])>,
+}
+
+/// FBX counts time in ticks, this many to the second.
+const TICKS_PER_SECOND: f64 = 46_186_158_000.0;
+
+/// The takes of `clips` on `model`, a KOTOR body (`clip.bind`): for each
+/// clip, each node the clip moves, with its place (its rest place plus the
+/// clip's offset, times the model's animation scale) and its turn at each
+/// key, as the game poses it.
+pub fn takes_of(
+    model: &ModelIr,
+    clips: &[std::sync::Arc<asset_odyssey::anim::AnimationIr>],
+) -> Vec<Take> {
+    let scale = model.animation_scale;
+    (clips.iter())
+        .map(|clip| {
+            let bound = clip.bind(model);
+            let tracks = (bound.iter().enumerate())
+                .filter_map(|(node, track)| {
+                    let keys = clip.tracks.get((*track)?)?;
+                    let rest = model.nodes[node].translation;
+                    Some(TakeTrack {
+                        node: model.nodes[node].name.clone(),
+                        places: (keys.positions.iter())
+                            .map(|(at, key)| (*at, [0, 1, 2].map(|i| rest[i] + scale * key[i])))
+                            .collect(),
+                        turns: keys.orientations.clone(),
+                    })
+                })
+                .collect();
+            Take {
+                name: clip.name.clone(),
+                length: clip.length,
+                tracks,
+            }
+        })
+        .collect()
+}
+
+/// Euler angles in degrees, as `euler_degrees` gives them, for each of
+/// `turns`, each angle moved by whole turns to lie within half a turn of
+/// the one before it, so a curve does not jump a whole turn between keys.
+fn smooth_eulers(turns: &[(f32, [f32; 4])]) -> Vec<[f64; 3]> {
+    let mut out: Vec<[f64; 3]> = Vec::with_capacity(turns.len());
+    for (_, turn) in turns {
+        let mut angles = euler_degrees(*turn);
+        if let Some(before) = out.last() {
+            for axis in 0..3 {
+                while angles[axis] - before[axis] > 180.0 {
+                    angles[axis] -= 360.0;
+                }
+                while angles[axis] - before[axis] < -180.0 {
+                    angles[axis] += 360.0;
+                }
+            }
+        }
+        out.push(angles);
+    }
+    out
 }
 
 /// A 4 × 4 matrix, rows first, its place in the last column.
@@ -796,6 +896,144 @@ impl Scene {
             );
             count("Pose");
         }
+        // The takes: for each, an animation stack with one layer, and for
+        // each node it moves, a curve node for its place and one for its
+        // turn, each with a curve for X, Y and Z.
+        for take in &self.takes {
+            let stack = id();
+            let layer = id();
+            let stop = (f64::from(take.length) * TICKS_PER_SECOND) as i64;
+            objects.push(
+                Record::new(
+                    "AnimationStack",
+                    vec![
+                        stack.into(),
+                        object_name(&take.name, "AnimStack").into(),
+                        "".into(),
+                    ],
+                )
+                .with(Record::new("Properties70", Vec::new()).with_all([
+                    setting("LocalStart", "KTime", "Time", Value::I64(0)),
+                    setting("LocalStop", "KTime", "Time", Value::I64(stop)),
+                    setting("ReferenceStart", "KTime", "Time", Value::I64(0)),
+                    setting("ReferenceStop", "KTime", "Time", Value::I64(stop)),
+                ])),
+            );
+            count("AnimationStack");
+            objects.push(Record::new(
+                "AnimationLayer",
+                vec![
+                    layer.into(),
+                    object_name("BaseLayer", "AnimLayer").into(),
+                    "".into(),
+                ],
+            ));
+            count("AnimationLayer");
+            links.push(link(layer, stack));
+            for track in &take.tracks {
+                let Some(node) = (self.nodes.iter())
+                    .position(|node| node.name.eq_ignore_ascii_case(&track.node))
+                else {
+                    continue;
+                };
+                let places: Vec<(f32, [f64; 3])> = (track.places.iter())
+                    .map(|(at, place)| (*at, place.map(f64::from)))
+                    .collect();
+                let eulers = smooth_eulers(&track.turns);
+                let turns: Vec<(f32, [f64; 3])> = (track.turns.iter().zip(eulers))
+                    .map(|((at, _), angles)| (*at, angles))
+                    .collect();
+                for (keys, short, property_name) in [
+                    (places, "T", "Lcl Translation"),
+                    (turns, "R", "Lcl Rotation"),
+                ] {
+                    if keys.is_empty() {
+                        continue;
+                    }
+                    let curve_node = id();
+                    let first = keys[0].1;
+                    objects.push(
+                        Record::new(
+                            "AnimationCurveNode",
+                            vec![
+                                curve_node.into(),
+                                object_name(short, "AnimCurveNode").into(),
+                                "".into(),
+                            ],
+                        )
+                        .with(
+                            Record::new("Properties70", Vec::new()).with_all(
+                                ["d|X", "d|Y", "d|Z"]
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(axis, name)| {
+                                        Record::new(
+                                            "P",
+                                            vec![
+                                                (*name).into(),
+                                                "Number".into(),
+                                                "".into(),
+                                                "A".into(),
+                                                first[axis].into(),
+                                            ],
+                                        )
+                                    }),
+                            ),
+                        ),
+                    );
+                    count("AnimationCurveNode");
+                    links.push(link(curve_node, layer));
+                    links.push(Record::new(
+                        "C",
+                        vec![
+                            "OP".into(),
+                            curve_node.into(),
+                            node_ids[node].into(),
+                            property_name.into(),
+                        ],
+                    ));
+                    let times: Vec<i64> = (keys.iter())
+                        .map(|(at, _)| (f64::from(*at) * TICKS_PER_SECOND) as i64)
+                        .collect();
+                    for (axis, channel) in ["d|X", "d|Y", "d|Z"].iter().enumerate() {
+                        let curve = id();
+                        let values: Vec<f32> =
+                            keys.iter().map(|(_, value)| value[axis] as f32).collect();
+                        objects.push(
+                            Record::new(
+                                "AnimationCurve",
+                                vec![curve.into(), object_name("", "AnimCurve").into(), "".into()],
+                            )
+                            .with(one("Default", f64::from(values[0])))
+                            .with(one("KeyVer", 4009))
+                            .with(Record::new("KeyTime", vec![Value::I64s(times.clone())]))
+                            .with(Record::new("KeyValueFloat", vec![Value::F32s(values)]))
+                            // Linear keys, as KOTOR's clips blend between
+                            // their keys.
+                            .with(Record::new("KeyAttrFlags", vec![Value::I32s(vec![LINEAR_KEYS])]))
+                            .with(Record::new(
+                                "KeyAttrDataFloat",
+                                vec![Value::F32s(vec![0.0, 0.0, 0.0, 0.0])],
+                            ))
+                            .with(Record::new(
+                                "KeyAttrRefCount",
+                                vec![Value::I32s(vec![times.len() as i32])],
+                            )),
+                        );
+                        count("AnimationCurve");
+                        links.push(Record::new(
+                            "C",
+                            vec![
+                                "OP".into(),
+                                curve.into(),
+                                curve_node.into(),
+                                (*channel).into(),
+                            ],
+                        ));
+                    }
+                }
+            }
+        }
         let total: i32 = counts.values().sum::<i32>() + 1;
         let mut definitions = Record::new("Definitions", Vec::new())
             .with(one("Version", 100))
@@ -1056,7 +1294,17 @@ pub fn game_files(
     model: &ModelIr,
     textures: &BTreeMap<String, TextureIr>,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    model_files(model, textures, Rows::BottomFirst)
+    model_files(model, textures, (Rows::BottomFirst, &[]))
+}
+
+/// `game_files`, with `takes` written into the FBX file as its animations
+/// (`takes_of` makes them of a body's KOTOR clips).
+pub fn game_files_with_takes(
+    model: &ModelIr,
+    textures: &BTreeMap<String, TextureIr>,
+    takes: &[Take],
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    model_files(model, textures, (Rows::BottomFirst, takes))
 }
 
 /// A model of Jedi Academy as FBX (a GLM in its base pose, or an MD3), as
@@ -1096,7 +1344,7 @@ pub fn ja_files(
         mesh.skinned = false;
         mesh.skin = None;
     }
-    model_files(&kept, textures, Rows::TopFirst)
+    model_files(&kept, textures, (Rows::TopFirst, &[]))
 }
 
 /// Which row of a game's texture comes first as the viewer keeps it: the
@@ -1113,9 +1361,12 @@ enum Rows {
 fn model_files(
     model: &ModelIr,
     textures: &BTreeMap<String, TextureIr>,
-    rows: Rows,
+    (rows, takes): (Rows, &[Take]),
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let mut scene = Scene::default();
+    let mut scene = Scene {
+        takes: takes.to_vec(),
+        ..Scene::default()
+    };
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut material_of: BTreeMap<String, usize> = BTreeMap::new();
     for node in &model.nodes {
@@ -1614,5 +1865,59 @@ mod tests {
             euler_degrees([0.0, half, 0.0, half]),
             [0.0, 90.0, 0.0]
         ));
+    }
+
+    /// A take written into an FBX file reads back as an animation stack of
+    /// its name and length, and moves its node as its keys say. A bone 1 m
+    /// up under the root is keyed at 0 s at rest, and at 1 s 0.5 m higher and
+    /// turned a quarter about Z. Read back with ufbx at 0.5 s, it stands
+    /// halfway, at 1.25 m, turned an eighth (45°) about Z.
+    #[test]
+    fn takes_read_back_as_animation() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let node = |name: &str, parent: Option<usize>, translation: [f32; 3]| Node {
+            name: name.to_string(),
+            parent,
+            translation,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            mesh: None,
+            custom: Vec::new(),
+            bone: parent.is_some(),
+        };
+        let scene = Scene {
+            nodes: vec![
+                node("root", None, [0.0; 3]),
+                node("bone", Some(0), [0.0, 0.0, 1.0]),
+            ],
+            materials: Vec::new(),
+            takes: vec![Take {
+                name: "lift".to_string(),
+                length: 1.0,
+                tracks: vec![TakeTrack {
+                    node: "bone".to_string(),
+                    places: vec![(0.0, [0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.5])],
+                    turns: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, half, half])],
+                }],
+            }],
+        };
+        let bytes = scene.fbx();
+        let read = ufbx::load_memory(&bytes, ufbx::LoadOpts::default()).expect("the file reads");
+        assert_eq!(read.anim_stacks.len(), 1);
+        let stack = &read.anim_stacks[0];
+        assert_eq!(stack.element.name.as_ref(), "lift");
+        assert!((stack.time_end - stack.time_begin - 1.0).abs() < 1e-4);
+        let bone = read.find_node("bone").expect("the bone is there");
+        let at = ufbx::evaluate_transform(&stack.anim, bone, 0.5);
+        assert!(
+            (at.translation.z - 1.25).abs() < 1e-3,
+            "{}",
+            at.translation.z
+        );
+        let turn = 2.0 * at.rotation.z.atan2(at.rotation.w);
+        assert!(
+            (turn.to_degrees() - 45.0).abs() < 0.5,
+            "{}",
+            turn.to_degrees()
+        );
     }
 }

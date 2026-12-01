@@ -483,6 +483,9 @@ own (`docs/LEVEL-EDIT.md`, "Exporting a model"). `exporting` in
 wrote, and where, or why it failed. A model's `export` in `live.json`
 gives the project's export settings, with `also`.
 
+`export fbx clips on` makes `export fbx` and `blender open` write a KOTOR
+body's clips into the FBX file as animations, one for each clip, and
+`export fbx clips off` leaves them out.
 `export fbx [FOLDER]` writes the first model as FBX with its textures as
 PNG files, into FOLDER or the default folder (`docs/LEVEL-EDIT.md`,
 "Exporting to FBX"). It works for a game's model of KOTOR 1, KOTOR 2 or

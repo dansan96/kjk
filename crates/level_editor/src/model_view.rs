@@ -1040,6 +1040,9 @@ pub struct ModelView {
     /// The folder the FBX section writes into, as typed. Empty for the
     /// default (`ModelView::fbx_folder`).
     fbx_typed: String,
+    /// Whether an FBX export of a KOTOR body writes its clips as
+    /// animations, for Blender (`fbx clips on|off`).
+    fbx_clips: bool,
     /// Blender's program as typed. Empty for the one found
     /// (`model_edit::blender::find`).
     blender_typed: String,
@@ -1304,6 +1307,7 @@ pub fn open(
         joint_pressed: None,
         also_typed: String::new(),
         fbx_typed: String::new(),
+        fbx_clips: false,
         blender_typed: String::new(),
         watch: None,
         blender_started: Vec::new(),
@@ -2504,7 +2508,16 @@ impl ModelView {
                     .ir
                     .clone();
                 let textures = part.scene.textures.clone();
-                Box::new(move || model_edit::fbx::game_files(&model, &textures))
+                // A body's clips, its own and its supermodels', as
+                // animations, when asked for.
+                let clips = match self.fbx_clips && model_edit::export::is_body(&model) {
+                    true => self.first_clips().to_vec(),
+                    false => Vec::new(),
+                };
+                Box::new(move || {
+                    let takes = model_edit::fbx::takes_of(&model, &clips);
+                    model_edit::fbx::game_files_with_takes(&model, &textures, &takes)
+                })
             }
         };
         let path = folder.join(file);
@@ -2791,6 +2804,10 @@ impl ModelView {
     /// `export level PROJECT`. `None` when the words are none of these.
     fn export_command(&mut self, words: &[&str]) -> Option<Result<Option<String>, String>> {
         let done = match words {
+            ["export", "fbx", "clips", on @ ("on" | "off")] => {
+                self.fbx_clips = *on == "on";
+                Ok(None)
+            }
             ["export", "fbx", rest @ ..] => {
                 let folder = (!rest.is_empty()).then(|| rest.join(" "));
                 self.export_fbx(folder)
@@ -6373,6 +6390,22 @@ fn fbx_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
             view.fbx_typed = folder.display().to_string();
         }
     });
+    // A KOTOR body's clips, written as animations.
+    let body_clips = (view.parts.first())
+        .is_some_and(|part| matches!(part.from, From::Game(Game::Kotor1 | Game::Kotor2)))
+        && !view.first_clips().is_empty();
+    let mut clips = view.fbx_clips;
+    if ui
+        .add_enabled(body_clips, egui::Checkbox::new(&mut clips, "With the body's clips"))
+        .on_hover_text(format!(
+            "Write the body's {} KOTOR clips into the FBX file as animations, so Blender can              start from the game's own motion. Each clip becomes one action in Blender.",
+            view.first_clips().len()
+        ))
+        .on_disabled_hover_text("Only a KOTOR body shown from the games has clips to write.")
+        .changed()
+    {
+        asked.push(format!("export fbx clips {}", if clips { "on" } else { "off" }));
+    }
     let found = view.blender();
     ui.horizontal(|ui| {
         ui.label("Blender");

@@ -578,7 +578,15 @@ drawing, and the panel then says what it wrote.
   Each node keeps its place and turn, and a node without a mesh, such as
   a hook or a bone, becomes an empty object. Each texture the model's
   meshes name becomes a PNG file beside the FBX file. A mesh's second set
-  of texture places, its lightmap's, is kept as a second UV map.
+    of texture places, its lightmap's, is kept as a second UV map.
+- **A KOTOR body's clips** are written too when **With the body's clips**
+  is ticked. Each clip, the body's own and its supermodels', becomes an
+  FBX animation, which Blender reads as an action of its own: 266 actions
+  for K1's Sith trooper. Each bone's keys are its place and turn in its
+  parent's space, as the game poses it, with linear keys between them. So
+  a creator starts from the game's own motion. Blender starts each action
+  at frame 1, and plays the file at 24 frames a second. The FBX file of a
+  body with all its clips is large, about 25 MB for the Sith trooper.
 - **A model project** is written as the viewer shows it, with its scale,
   turn and origin in its vertices. In Blender the model stands at the
   origin the game holds it by. Its meshes hang under one empty object

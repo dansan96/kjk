@@ -794,9 +794,22 @@ can be fitted by hand, and the next rig then binds the model to it:
 
 The rig binds the model to the fitted joints, then carries the model back
 onto the KOTOR skeleton, as it does with the fitted arm bones. The rigged
-model keeps the KOTOR joints exactly where they are, because the game's
-animations are made for them. A fitted joint only tells the rig where the
-model's own joint is. The fits are kept in the project until the next rig
+model keeps the KOTOR joints exactly where they are. A fitted joint then
+only tells the rig where the model's own joint is.
+
+The **Keep the fitted joints** check box keeps the joints where they are
+fitted instead, so the body keeps the model's own proportions, such as
+longer arms or longer legs. The rig still binds the model to the fitted
+joints, but it writes each joint at its fitted place. Only where a joint
+stands is kept. Each joint keeps the KOTOR body's turn, because the clips
+set the joints' turns every frame. A taller body must stand on the floor
+in its own file, with its hips raised as far as its legs are longer. Play
+puts a body's root where the clips put the KOTOR body's, scaled by the
+height of its hips, so a body with longer legs and hips at the KOTOR
+height stands with its feet in the floor. A body worn with a separate head,
+such as `p_carthbb`, cannot keep its fitted joints yet, and the rig says
+so. The check box is kept in the project. In a script, `edit rig keep on`
+and `edit rig keep off` set it. The fits are kept in the project until the next rig
 and are cleared by it, as they belong to the source it replaces. The Rig
 tab shows the picked joint and how many joints are fitted. Reset
 joint puts the picked joint back, and Reset all puts every joint back.

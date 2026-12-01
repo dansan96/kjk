@@ -14813,7 +14813,11 @@ fn model_body_written() {
 /// 0.1 m higher than the body's, so the rig carries the box's top down: it
 /// ends below 1.99 m and above 1.9 m, and the box's bottom stays within
 /// 0.1 m of the ground. The project's fits are gone after the rig, as they
-/// were of the old source. The same body with a `headhook` node, and no
+/// were of the old source. With the project's joints kept (`keep_joints`,
+/// read back the same), the same fit with a scale of 1.25 leaves the chest
+/// where it was fitted, 0.1 m higher at 1.6 m, and the box's top stays at
+/// 2 m. The same
+/// body with a `headhook` node, and no
 /// weight on a head bone, is refused: it is a body with a separate head
 /// model. Rigged on that body with a head model of its own (`c_head`, 0.4 m
 /// tall and open at its bottom, hung at the `headhook` 1.8 m up), a strip
@@ -14961,6 +14965,48 @@ fn model_rig_written() {
         lowest.1 > highest.1,
         "lowest {lowest:?}, highest {highest:?}"
     );
+
+    // The same fit with the joints kept, and the chest also scaled by 1.25.
+    // The chest stands where it was fitted, 0.1 m higher. The box is not
+    // carried down, and the scale does not shrink its top toward the chest.
+    let mut kept = ModelProject::create(
+        &root,
+        "box-kept",
+        &models.join("box.fbx"),
+        &imported.texture_files,
+    )
+    .unwrap();
+    kept.keep_joints = true;
+    kept.fits = vec![model_edit::project::JointFit {
+        offset: [0.0, 0.0, 0.1],
+        scale: 1.25,
+        ..model_edit::project::JointFit::new("chest")
+    }];
+    kept.save().unwrap();
+    assert!(ModelProject::open(&kept.folder).unwrap().keep_joints);
+    let (files, said) = model_edit::rig::rigged_files(
+        &kept,
+        &body,
+        model_edit::rig::Weigher::Own,
+        &root.join("work-kept"),
+    )
+    .unwrap();
+    assert!(said.joints_kept);
+    model_edit::rig::take(&mut kept, &files, &root.join("out-kept")).unwrap();
+    let rigged = model_edit::import(&kept.source_path()).unwrap();
+    let chest = (rigged.model.nodes.iter())
+        .find(|node| node.name == "chest")
+        .expect("the chest is kept");
+    assert!(
+        (chest.world[2][3] - 1.6).abs() < 1e-3,
+        "the chest stands at {}",
+        chest.world[2][3]
+    );
+    let top = (rigged.model.meshes.iter())
+        .flat_map(|mesh| mesh.positions.iter())
+        .map(|point| point[2])
+        .fold(f32::MIN, f32::max);
+    assert!((top - 2.0).abs() < 1e-3, "the box's top stands at {top}");
 
     // A body whose head is a model of its own: a `headhook`, and no weight
     // on a head bone. The rig refuses it.

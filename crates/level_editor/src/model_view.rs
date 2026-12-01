@@ -2247,6 +2247,19 @@ impl ModelView {
     /// asks for kjk's own. The project takes the rigged model as its new
     /// source, and the viewer reads it again when the rig is done.
     fn rig_command(&mut self, words: &[&str]) -> Result<(), String> {
+        if let ["keep", rest @ ..] = words {
+            let on = match rest {
+                ["on"] => true,
+                ["off"] => false,
+                _ => return Err("rig keep: give on or off, such as rig keep on".into()),
+            };
+            let project = (self.parts.first_mut())
+                .and_then(|part| part.project.as_mut())
+                .ok_or("Only a model project's rig keeps its joints. Create a project first.")?;
+            project.keep_joints = on;
+            self.unsaved = true;
+            return Ok(());
+        }
         let (game, rest) = match words {
             [key, rest @ ..]
                 if matches!(Game::from_key(key), Some(Game::Kotor1 | Game::Kotor2)) =>
@@ -2257,7 +2270,7 @@ impl ModelView {
         };
         let usage = "rig: give a KOTOR body, such as rig k1 n_sithsoldier, and for a body with a \
                      separate head, with HEAD and keep or new, such as rig k1 p_carthbb with \
-                     p_carthh keep";
+                     p_carthh keep. rig keep on or rig keep off keeps the fitted joints or not.";
         let (body, rest) = rest.split_first().ok_or(usage)?;
         let (head, rest) = match rest {
             ["with", head, rest @ ..] => (Some(*head), rest),
@@ -7121,11 +7134,26 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
                 "{fitted} joints are fitted by hand. With Bones shown, click a joint to pick it, \
                  then turn, move or scale it with the gizmo (E, W, R) until it stands where the \
                  model's own joint is. Every joint under it moves with it. The next rig binds the \
-                 model to the fitted joints, and the rigged model keeps the KOTOR joints where \
-                 they are. Ctrl+Z takes a change back."
+                 model to the fitted joints. Ctrl+Z takes a change back."
             ))
             .weak(),
         );
+        let keep = (view.parts.first())
+            .and_then(|part| part.project.as_ref())
+            .is_some_and(|project| project.keep_joints);
+        let mut on = keep;
+        if ui
+            .checkbox(&mut on, "Keep the fitted joints")
+            .on_hover_text(
+                "On, the rigged body keeps its joints where they are fitted, so it keeps the \
+                 model's proportions, such as longer arms or legs. Off, the joints stay where the \
+                 KOTOR body has them, and the model is carried onto them. Only where the joints \
+                 stand is kept. Their turns stay the KOTOR body's, as the clips set them.",
+            )
+            .changed()
+        {
+            asked.push(format!("rig keep {}", if on { "on" } else { "off" }));
+        }
     }
     let weights = match view.blender() {
         Some(_) => "Blender's automatic weights",
@@ -7923,6 +7951,7 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "project": part.project.as_ref().map(|project| serde_json::json!({
                 "name": project.name,
                 "folder": project.folder,
+                "keep_joints": project.keep_joints,
             })),
             "export": part.project.as_ref().map(|project| serde_json::json!({
                 "model": project.export.model,

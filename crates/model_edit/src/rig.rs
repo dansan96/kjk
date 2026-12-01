@@ -75,6 +75,9 @@ pub struct Said {
     pub vertices: usize,
     /// How many joints the creator fitted by hand (`JointFit`).
     pub hand_fitted: usize,
+    /// Whether the fitted joints were kept where the fits put them
+    /// (`ModelProject::keep_joints`).
+    pub joints_kept: bool,
     /// Whether the KOTOR model rigged on is a head (`is_head`).
     pub head: bool,
     /// For a body with a separate head (`rigged_with_head`): how many
@@ -104,6 +107,12 @@ impl Said {
             0 => {}
             1 => said.push_str(" 1 joint was fitted by hand."),
             count => said.push_str(&format!(" {count} joints were fitted by hand.")),
+        }
+        if self.joints_kept && self.hand_fitted > 0 {
+            said.push_str(
+                " The fitted joints were kept where they were fitted, so the body keeps the \
+                 model's proportions.",
+            );
         }
         if self.blender {
             said.push_str(" The weights are Blender's automatic weights.");
@@ -385,6 +394,27 @@ fn tips(points: &[Vec3], band: f32) -> [Option<Vec3>; 2] {
             .collect();
         (!tip.is_empty()).then(|| tip.iter().copied().sum::<Vec3>() / tip.len() as f32)
     })
+}
+
+/// The places of `nodes` (as `rest` gives them, parents first) with each
+/// joint where `fits` puts it. Each joint keeps the turn `rest` gives it,
+/// and has no scale. A fit moves a joint and the joints under it, but here
+/// it turns none of them. These are the places the rig writes when it keeps the fitted joints
+/// (`ModelProject::keep_joints`). A body's clips set its joints' turns
+/// each frame, but not their places, so the places are what a body keeps
+/// of the fits in play.
+pub fn kept_places(
+    nodes: &[asset_odyssey::model::NodeIr],
+    rest: &[Mat4],
+    fits: &[crate::project::JointFit],
+) -> Vec<Mat4> {
+    let placed = fitted_worlds(nodes, rest, fits);
+    (rest.iter().zip(&placed))
+        .map(|(rest, placed)| {
+            let (_, turn, _) = rest.to_scale_rotation_translation();
+            Mat4::from_rotation_translation(turn, placed.w_axis.truncate())
+        })
+        .collect()
 }
 
 /// The places of a skeleton's `nodes` (`worlds`, in the skeleton's space)
@@ -880,9 +910,22 @@ pub fn rigged(
         }
     }
 
-    // 5. Back onto the KOTOR skeleton.
-    let back: Vec<Mat4> = (rest.iter().zip(&fitted))
-        .map(|(rest, fitted)| *rest * fitted.inverse())
+    // 5. Back onto the skeleton that is written. Without the joints kept,
+    // that is the KOTOR body's skeleton, and both the arm fit and the fits
+    // by hand are taken back. With them kept, only the automatic arm fit is
+    // taken back. The mesh keeps the fits' moves, turns and scales, so it
+    // still reaches the joints under a fitted one, which stand at their
+    // kept places (`kept_places`).
+    let target: Vec<Mat4> = match project.keep_joints {
+        true => fitted_worlds(&body.nodes, &rest, &project.fits),
+        false => rest.clone(),
+    };
+    let places: Vec<Mat4> = match project.keep_joints {
+        true => kept_places(&body.nodes, &rest, &project.fits),
+        false => rest.clone(),
+    };
+    let back: Vec<Mat4> = (target.iter().zip(&fitted))
+        .map(|(target, fitted)| *target * fitted.inverse())
         .collect();
     for ((positions, normals), of_mesh) in meshes.iter_mut().zip(&weights) {
         for (vertex, found) in of_mesh.iter().enumerate() {
@@ -903,7 +946,19 @@ pub fn rigged(
         .map(|&index| {
             let node = &body.nodes[index];
             let parent = node.parent.and_then(number);
-            (node.name.clone(), parent, node.translation, node.rotation)
+            // A kept joint stands where it was fitted, in its parent's
+            // space. Its turn stays the KOTOR body's.
+            let translation = match project.keep_joints {
+                true => {
+                    let above = node.parent.map_or(Mat4::IDENTITY, |parent| places[parent]);
+                    (above.inverse() * places[index])
+                        .w_axis
+                        .truncate()
+                        .to_array()
+                }
+                false => node.translation,
+            };
+            (node.name.clone(), parent, translation, node.rotation)
         })
         .collect();
     let mut vertices = 0;
@@ -947,6 +1002,7 @@ pub fn rigged(
         rigid,
         vertices,
         hand_fitted,
+        joints_kept: project.keep_joints,
         head: is_head(body),
         neck: None,
     };
@@ -982,6 +1038,15 @@ pub fn rigged_with_head(
     (part, head_name): (HeadPart, &str),
     (weigher, work): (Weigher, &Path),
 ) -> Result<(Files, Option<Files>, Said), String> {
+    // The cut at the neck builds both skeletons from the KOTOR joints, so
+    // a body with a separate head cannot keep fitted joints yet.
+    if project.keep_joints {
+        return Err(format!(
+            "{} is worn with a separate head, and such a body cannot keep its fitted joints \
+             yet. Turn off Keep the fitted joints in the Rig tab, or rig without a head.",
+            body.name
+        ));
+    }
     let hook = (body.nodes.iter())
         .position(|node| node.name.eq_ignore_ascii_case(HEAD_HOOK))
         .ok_or(format!("{} has no {HEAD_HOOK}", body.name))?;
@@ -1790,5 +1855,45 @@ mod tests {
         // The hand's own scale is about its own place, so it stays there.
         let (scale, _, _) = fitted[2].to_scale_rotation_translation();
         assert!((scale - Vec3::splat(2.0)).length() < 1e-5, "{scale}");
+    }
+
+    /// The places a rig keeps (`kept_places`). Each joint stands where the
+    /// fits put it, turned as the rest skeleton turns it, with no scale. A fit
+    /// that lengthens the forearm by half moves the hand 0.5 m further out,
+    /// and the turn of the hand stays the rest's.
+    #[test]
+    fn kept_places_move_joints_and_keep_their_turns() {
+        use asset_odyssey::model::{IDENTITY, NodeIr};
+        let node = |name: &str, parent: Option<usize>| NodeIr {
+            name: name.to_string(),
+            parent,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            world: IDENTITY,
+            animated: true,
+        };
+        let nodes = vec![
+            node("root", None),
+            node("forearm", Some(0)),
+            node("hand", Some(1)),
+        ];
+        let turned = Quat::from_rotation_x(0.3);
+        let rest = vec![
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+            Mat4::from_rotation_translation(turned, Vec3::new(2.0, 0.0, 0.0)),
+        ];
+        let fits = vec![crate::project::JointFit {
+            scale: 1.5,
+            turn: Quat::from_rotation_z(0.2).to_array(),
+            ..crate::project::JointFit::new("forearm")
+        }];
+        let kept = kept_places(&nodes, &rest, &fits);
+        let fitted = fitted_worlds(&nodes, &rest, &fits);
+        let (scale, turn, place) = kept[2].to_scale_rotation_translation();
+        assert!((scale - Vec3::ONE).length() < 1e-5, "{scale}");
+        assert!(turn.angle_between(turned) < 1e-5);
+        assert!(place.distance(fitted[2].w_axis.truncate()) < 1e-5);
+        assert!((place.distance(Vec3::new(1.0, 0.0, 0.0)) - 1.5).abs() < 1e-5);
     }
 }

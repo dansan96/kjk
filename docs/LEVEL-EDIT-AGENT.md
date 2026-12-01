@@ -652,7 +652,12 @@ each about where it stands, with every joint under it carried along.
 every fit away. `undo` takes the last change back. The fits are kept in
 the project's `model.toml` once it is saved. The next `rig` binds the model to
 the fitted joints, carries it back onto the KOTOR skeleton, says how many
-joints were fitted by hand, and clears the fits. Only a model project's
+joints were fitted by hand, and clears the fits. `rig keep on` makes the
+rigs of the first model's project keep the fitted joints where they are
+fitted instead, so the body keeps the model's proportions, and `rig keep
+off` turns that off. Only the joints' places are kept, and their turns stay
+the KOTOR body's. A rig `with HEAD` is refused while the joints are kept. The setting is kept in `model.toml` as `keep_joints`, and
+`keep_joints` in a model's `project` entry of `live.json` gives it. Only a model project's
 joints can be fitted, and not while a body is posed.
 
 A command that would leave no model from a file to fit, a scale of 0 or

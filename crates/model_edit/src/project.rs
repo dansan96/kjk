@@ -114,6 +114,12 @@ pub struct ModelProject {
     /// The joints of a body's skeleton fitted by hand to the model, for the
     /// next rig (`rig`). Each joint is fitted at most once.
     pub fits: Vec<JointFit>,
+    /// Whether the rig keeps the joints where the fits put them, so the body
+    /// keeps the model's proportions, such as longer arms (milestone 9,
+    /// "option B"). Off, the joints stay where the KOTOR body has them, and
+    /// the model is carried onto them. Kept as `keep_joints` in
+    /// `model.toml`.
+    pub keep_joints: bool,
 }
 
 /// How a model project is exported (`export::files`).
@@ -195,6 +201,7 @@ impl ModelProject {
             hooks: Vec::new(),
             export: ExportSettings::default(),
             fits: Vec::new(),
+            keep_joints: false,
         };
         let saved = made
             .map_err(|error| format!("{}: {error}", folder.display()))
@@ -424,6 +431,13 @@ impl ModelProject {
             hooks,
             export,
             fits,
+            keep_joints: match document.get("keep_joints") {
+                None => false,
+                Some(item) => item.as_bool().ok_or(format!(
+                    "{}: keep_joints must be true or false",
+                    folder.join(PROJECT_FILE).display()
+                ))?,
+            },
         })
     }
 
@@ -483,6 +497,9 @@ impl ModelProject {
         let mut document = toml_edit::DocumentMut::new();
         document["name"] = toml_edit::value(self.name.as_str());
         document["source"] = toml_edit::value(self.source.as_str());
+        if self.keep_joints {
+            document["keep_joints"] = toml_edit::value(true);
+        }
         let mut adjust = toml_edit::Table::new();
         adjust["scale"] = toml_edit::value(f64::from(self.adjust.scale));
         adjust["turn"] = list(&self.adjust.turn);

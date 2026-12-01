@@ -90,6 +90,9 @@ const UNDO_MOST: usize = 100;
 /// The farthest the cursor may move between the left button going down and
 /// coming up, in pixels, for a click rather than a drag (`pick_clicks`).
 const CLICK_MOST: f32 = 4.0;
+/// Why another model cannot become the first while a rig runs.
+const RIGGING_NOW: &str =
+    "The active model is being rigged. Wait until the rig is done before choosing another model.";
 /// Why a pose or a clip is refused while the mesh is edited.
 const EDITING_AT_REST: &str =
     "The mesh is edited at rest. Choose Object in the top bar to pose the model or play a clip.";
@@ -538,6 +541,16 @@ impl Part {
     }
 
     /// Where the model is from, as the panel says it.
+    /// What tells this model apart from the others for a job that runs
+    /// on it: its project's name, else its name (a file's path, a game
+    /// model's name).
+    fn identity(&self) -> String {
+        match &self.project {
+            Some(project) => format!("the model project {}", project.name),
+            None => self.name.clone(),
+        }
+    }
+
     fn origin_label(&self) -> String {
         match (&self.from, &self.level) {
             (From::Game(game), Some(level)) => format!("{}, level {level}", game_label(*game)),
@@ -601,7 +614,7 @@ fn run_export(
                 .and_then(|()| std::fs::write(folder.join(MOD_README), mod_readme(settings)))
                 .map_err(|error| format!("{}: {error}", folder.display()))?;
             let listed_at = into.join(level_edit::mods::manifest_file(&project.name));
-            let removed = remove_left(&into, &listed_at, &files)?;
+            let removed = remove_left(&into, &listed_at, &files, "override/")?;
             let written = model_edit::export::write(&into, &files)?;
             let listed: Vec<(String, &[u8])> = (files.iter())
                 .map(|(name, bytes)| (format!("override/{name}"), bytes.as_slice()))
@@ -625,9 +638,26 @@ fn run_export(
             let folder = level_edit::folder_of(name, |var| std::env::var(var).ok())?;
             level_edit::Project::open(&folder)
                 .map_err(|why| format!("No level project {name}: {why}"))?;
+            // The same list of files as a mod's, kept in the level project,
+            // so the next export removes what this one brings and that one
+            // does not. The level project reads no TOML file as a resource.
+            let listed_at = folder.join(level_edit::mods::manifest_file(&project.name));
+            let removed = remove_left(&folder, &listed_at, &files, "")?;
             let written = model_edit::export::write(&folder, &files)?;
+            let listed: Vec<(String, &[u8])> = (files.iter())
+                .map(|(name, bytes)| (name.clone(), bytes.as_slice()))
+                .collect();
+            let manifest =
+                level_edit::mods::Manifest::of_files(&project.name, MOD_VERSION, &listed);
+            std::fs::write(&listed_at, manifest.text())
+                .map_err(|error| format!("{}: {error}", listed_at.display()))?;
+            let removed = match removed {
+                0 => String::new(),
+                1 => " It removed 1 file the last export brought.".to_string(),
+                count => format!(" It removed {count} files the last export brought."),
+            };
             Ok(format!(
-                "Exported {} files into {}.",
+                "Exported {} files into {}.{removed}",
                 written.len(),
                 folder.display()
             ))
@@ -635,13 +665,16 @@ fn run_export(
     }
 }
 
-/// Removes from `into` (a mod's `override/`) each file that the manifest
-/// at `listed_at` lists and `files` does not hold. How many it removed.
-/// Only a file directly in `override/` is removed.
+/// Removes from `into` (a mod's `override/`, or a level project's folder)
+/// each file that the manifest at `listed_at` lists and `files` does not
+/// hold. The manifest lists each file with `prefix` in front, such as
+/// `override/`. How many it removed. Only a file directly in `into` is
+/// removed.
 fn remove_left(
     into: &std::path::Path,
     listed_at: &std::path::Path,
     files: &[(String, Vec<u8>)],
+    prefix: &str,
 ) -> Result<usize, String> {
     let Ok(text) = std::fs::read_to_string(listed_at) else {
         return Ok(0);
@@ -650,7 +683,7 @@ fn remove_left(
         .map_err(|why| format!("{}: {why}", listed_at.display()))?;
     let mut removed = 0;
     for (path, _, _) in &last.files {
-        let Some(name) = path.strip_prefix("override/") else {
+        let Some(name) = path.strip_prefix(prefix) else {
             continue;
         };
         let kept = files
@@ -1150,6 +1183,9 @@ impl GizmoTool {
 #[derive(Debug, Clone)]
 struct Watch {
     file: std::path::PathBuf,
+    /// The model the file was written from (`Part::identity`), which alone
+    /// takes Blender's saves.
+    of: String,
     seen: Option<(std::time::SystemTime, u64)>,
     before: Option<(std::time::SystemTime, u64)>,
     changed: bool,
@@ -2076,6 +2112,9 @@ impl ModelView {
     /// the place of every model shown. Refused while the first model's
     /// project has changes not saved.
     fn open_project(&mut self, name: &str) -> Result<(), String> {
+        if self.rigging.is_some() {
+            return Err(RIGGING_NOW.into());
+        }
         if self.has_changes() {
             return Err(
                 "Save or undo the changes first: the project has changes not saved.".into(),
@@ -2482,8 +2521,10 @@ impl ModelView {
             script.clone(),
         ];
         self.blender_started = started;
+        let of = (self.parts.first()).map_or_else(String::new, Part::identity);
         self.watch = Some(Watch {
             file: path.clone(),
+            of,
             seen: None,
             before: None,
             changed: false,
@@ -2523,13 +2564,27 @@ impl ModelView {
             .watch
             .as_mut()
             .ok_or("No file is being watched for Blender's saves.")?;
+        let of = watch.of.clone();
+        let part = self.parts.first().ok_or("no model is shown")?;
+        if part.identity() != of {
+            return Err(format!(
+                "Blender's file was opened from {of}, which is not the active model now. Make \
+                 {of} the active model in the Outliner first."
+            ));
+        }
+        let watch = self
+            .watch
+            .as_mut()
+            .ok_or("No file is being watched for Blender's saves.")?;
         watch.changed = false;
         let file = watch.file.clone();
         let imported = model_edit::import(&file)?;
         let part = self.parts.first().ok_or("no model is shown")?;
         let Some(project) = part.project.clone() else {
             self.parts[0] = Part::import(&file.display().to_string())?;
-            self.parts.truncate(1);
+            if let Some(watch) = &mut self.watch {
+                watch.of = self.parts[0].identity();
+            }
             self.recompose();
             return Ok(format!(
                 "Opened Blender's {}. Create a model project to keep it.",
@@ -4049,6 +4104,9 @@ impl ModelView {
         }
         if at == 0 {
             return Ok(());
+        }
+        if self.rigging.is_some() {
+            return Err(RIGGING_NOW.into());
         }
         if self.has_changes() {
             let name = self.parts[0].shown();
@@ -7443,9 +7501,11 @@ fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
         .map(|name| model_edit::export::resref_problem(name));
     if let Some(problem) = problems.iter().flatten().next() {
         ui.label(
-            egui::RichText::new(format!("Names: {problem}, at most 16."))
-                .small()
-                .color(ui.visuals().warn_fg_color),
+            egui::RichText::new(format!(
+                "The model's and the texture's names cannot be used. For each name, {problem}."
+            ))
+            .small()
+            .color(ui.visuals().warn_fg_color),
         );
     }
     let replaced = (view.catalog.models.iter())

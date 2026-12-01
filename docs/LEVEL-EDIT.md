@@ -145,7 +145,9 @@ it. A click on another model in the Outliner makes that model the active
 one. A right-click on a model offers Make active, Open project and Remove.
 On a head it also offers Hang on, and on a body Hang here. Unhang is
 offered for a model that hangs on a body. While the active model has changes not saved, no
-other model can be made active, so save or undo the changes first. In a
+other model can be made active, so save or undo the changes first. No
+other model can be made active while the active model is being rigged
+either. In a
 script, `edit active MODEL` makes a model active, by its number in the
 list (1 for the first) or by its name. `edit tab model`, `transform`,
 `mesh`, `rig` or `export` shows that tab.
@@ -530,7 +532,11 @@ original games cannot load it.
   leaves no model behind.
 - **Level project** writes the files into a level project's folder. The
   level project then loads the model when it is played or edited, and its
-  own mod brings the files.
+  own mod brings the files. The export writes the same list of files,
+  `kjk-mod-<project>.toml`, into the level project's folder, where the
+  game does not read it. The next export removes each file that list
+  names and the new export does not bring. A KOTOR shine turned off so
+  leaves no TXI behind, and a name taken out of Also as leaves no model.
 
 A model with a skeleton, rigged by hand in Blender on a KOTOR body
 ("Exporting to FBX"), is exported as a KOTOR body: its bones, weapon
@@ -844,8 +850,11 @@ offers two buttons:
   ones the file marks. A file that marks no hooks, because Custom
   Properties was not ticked, keeps the project's hooks where they were.
   The panel then says the size and the triangle count before and after.
-  For a game's model, the viewer shows Blender's file in its place, to
-  be kept as a new model project.
+    For a game's model, the viewer shows Blender's file in its place, to
+  be kept as a new model project. The other models shown stay. Blender's
+  file belongs to the model it was opened from. While another model is
+  the active one, Import changes is refused, and the message names the
+  model to make active again.
 - **Ignore** leaves Blender's save alone. The next save is offered again.
 
 The trip through Blender can also be checked without opening Blender's

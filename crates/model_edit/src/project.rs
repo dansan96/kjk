@@ -20,6 +20,11 @@ pub const PROJECT_FILE: &str = "model.toml";
 
 /// The folder in a project that holds its copies of the source files.
 pub const SOURCE_FOLDER: &str = "source";
+/// The folder beside the source folder that a new source is written into
+/// first (`take_new_source`), and that is gone once the new source is in
+/// place.
+const INCOMING_FOLDER: &str = "source-incoming";
+
 /// The folder in `source/` that keeps the sources a project had before
 /// (`ModelProject::take_new_source`).
 pub const HISTORY_FOLDER: &str = "history";
@@ -262,16 +267,45 @@ impl ModelProject {
                 }
             }
         }
-        std::fs::create_dir_all(&kept).map_err(shown)?;
-        for entry in std::fs::read_dir(&sources).map_err(shown)? {
-            let entry = entry.map_err(shown)?;
-            if entry.path().is_file() {
-                std::fs::rename(entry.path(), kept.join(entry.file_name())).map_err(shown)?;
+        // The new files are written beside the source folder first. If one
+        // does not write, nothing of the project has changed.
+        let aside = self.folder.join(INCOMING_FOLDER);
+        let _ = std::fs::remove_dir_all(&aside);
+        let written = (|| {
+            std::fs::create_dir_all(&aside)?;
+            for (name, bytes) in &incoming {
+                std::fs::write(aside.join(name), bytes)?;
             }
+            Ok::<(), std::io::Error>(())
+        })();
+        if let Err(error) = written {
+            let _ = std::fs::remove_dir_all(&aside);
+            return Err(format!("{}: {error}", aside.display()));
         }
-        for (name, bytes) in &incoming {
-            std::fs::write(sources.join(name), bytes).map_err(shown)?;
+        // The old files go into the history. A move that fails puts back
+        // the files already moved.
+        std::fs::create_dir_all(&kept).map_err(shown)?;
+        let mut moved: Vec<std::ffi::OsString> = Vec::new();
+        let old: Vec<_> = (std::fs::read_dir(&sources).map_err(shown)?)
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .map(|entry| entry.file_name())
+            .collect();
+        for name in old {
+            if let Err(error) = std::fs::rename(sources.join(&name), kept.join(&name)) {
+                for back in &moved {
+                    let _ = std::fs::rename(kept.join(back), sources.join(back));
+                }
+                let _ = std::fs::remove_dir(&kept);
+                let _ = std::fs::remove_dir_all(&aside);
+                return Err(shown(error));
+            }
+            moved.push(name);
         }
+        for (name, _) in &incoming {
+            std::fs::rename(aside.join(name), sources.join(name)).map_err(shown)?;
+        }
+        let _ = std::fs::remove_dir_all(&aside);
         self.source = format!("{SOURCE_FOLDER}/{file_name}");
         self.adjust = Adjustment::default();
         self.hooks = hooks;
@@ -470,7 +504,11 @@ impl ModelProject {
             }
             Ok(())
         }
-        copy(&self.folder, &folder)?;
+        if let Err(why) = copy(&self.folder, &folder) {
+            // A half-copied project would block the name and not open.
+            let _ = std::fs::remove_dir_all(&folder);
+            return Err(why);
+        }
         let mut copied = self.clone();
         copied.name = name.to_string();
         copied.folder = folder;

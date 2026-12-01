@@ -723,10 +723,63 @@ scales the model to the height of both together. Then it cuts the model
 at the neck. The cut follows the plane of the game's head's neck ring,
 the open edge at the bottom of the game's head where it meets the body.
 Triangles that cross that plane are split along it, so the seam is a
-clean line. A part above the plane belongs to the head where it follows
-the head's and neck's bones, and to the body where it follows others,
-such as a shoulder pad that rises above the neck line. Two choices
-follow:
+clean line. The parts above the plane are joined where they touch. A joined piece
+belongs to the head when it holds a point that follows the head's bone
+most and also comes close to the neck. So the model's head goes whole,
+with its helmet's rim and the neck under it. Any other piece stays on the
+body, such as a shoulder pad that rises above the neck line, whichever
+bones move it. Where the game's head is kept, a part above the plane that
+stands close around the neck goes too, so the model's collar does not
+stick up through the game's neck.
+
+Where the game's head is kept, the body's own surface is bent so that
+its edge at the cut meets the game head's neck ring. Each point of the
+edge moves in toward the neck, by at most 4 cm, and the move is spread
+smoothly over the body down to 15 cm below the cut. So the collar closes
+in on the neck with its own texture and its own triangles. Only the collar's edge within 1.8 times the neck's reach
+is bent, so an open edge farther out at the same height, such as a
+shoulder pad's, stays where it is. A model whose
+collar opens wider than that, such as a deep V-neck, would still leave a
+gap between the collar and the
+game's neck, through which the inside of the body shows. So the rig adds
+a band that joins the body's edge at the cut to the game head's neck
+ring. The band's inner edge follows the neck bone, as the game's head
+does, so the two move together. A player's body has no neck bone, as its
+head model brings it, so there the band follows the bone the head hangs
+from. The band is split into rows across its width,
+each row at most 1.2 cm wide, so its triangles are about as large as the
+collar's. The band continues the collar's texture
+inward: each of its corners on the collar takes the texture of its own
+point, and each corner on the ring takes the texture of the nearest
+collar point. Where two neighboring collar points lie on different
+pieces of the texture, their triangle takes one point's texture, so the
+texture is not smeared across the band. The band joins the collar's outer
+face, where the cut runs through a collar of some thickness. Its shading
+is smooth, leaning out from the neck and up.
+
+The bend and the band are on unless the Rig tab's **Fit the collar to the
+game's neck** is unticked. With it unticked, the rig only cuts the body
+at the neck, so the collar can be fitted by hand in Edit mesh or in
+Blender. The choice is kept in the project. In a script, `edit rig neck
+off` and `edit rig neck on` set it.
+
+**Restore the previous source**, in the Rig tab, goes back to the model as
+it was before the last rig, Blender import or saved mesh edits, with the
+scale, turn, origin, hooks, joint fits and rig settings it had then. The
+source it replaces is kept in the project's history, so pressing it again
+goes forward. Each change of source keeps the project's settings beside
+the old source in the history for this. A source kept before this version
+has no settings beside it, and cannot be restored here, though its files
+are still in the history. In a script, `edit rig back` does the same.
+
+A model whose head was cut off before, as by an earlier rig with a head,
+has an open neck: a ring of open edges near its top, with nothing above
+it. The rig finds that ring and matches it to the game head's neck,
+instead of scaling the model's top to the top of the game's head. The rig's message then says that the model's neck was matched. With
+Keep the game's head, such a model loses nothing at the cut. New head is
+refused for it, as it has no head to make one from. Without this,
+a body rigged a second time would be stretched by the height of a head,
+and the cut would tear through its shoulders. Two choices follow:
 
 - **Keep the game's head** leaves the model's head out. The game's own
   head, any player's head among them, sits on the new body.
@@ -813,8 +866,8 @@ in its own file, with its hips raised as far as its legs are longer. Play
 puts a body's root where the clips put the KOTOR body's, scaled by the
 height of its hips, so a body with longer legs and hips at the KOTOR
 height stands with its feet in the floor. A body worn with a separate head,
-such as `p_carthbb`, cannot keep its fitted joints yet, and the rig says
-so. The check box is kept in the project. In a script, `edit rig keep on`
+such as `p_carthbb`, keeps its fitted joints too. The cut at the neck then
+builds the body's and the head's skeletons from the kept places. The check box is kept in the project. In a script, `edit rig keep on`
 and `edit rig keep off` set it. The fits are kept in the project until the next rig
 and are cleared by it, as they belong to the source it replaces. The Rig
 tab shows the picked joint and how many joints are fitted. Reset

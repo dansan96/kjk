@@ -656,7 +656,13 @@ joints were fitted by hand, and clears the fits. `rig keep on` makes the
 rigs of the first model's project keep the fitted joints where they are
 fitted instead, so the body keeps the model's proportions, and `rig keep
 off` turns that off. Only the joints' places are kept, and their turns stay
-the KOTOR body's. A rig `with HEAD` is refused while the joints are kept. The setting is kept in `model.toml` as `keep_joints`, and
+the KOTOR body's.  A rig `with HEAD` keeps them too, on the body and on the
+head. `rig neck off` makes a rig with the game's head kept only cut the
+body at the neck, with no bend of the collar and no band, and `rig neck
+on` turns the fit on again. `fit_neck` in a model's `project` entry of
+`live.json` gives it. `rig back` goes back to the source before the last
+rig, Blender import or saved mesh edits, with the settings it had then.
+It is refused while the project has changes not saved or a rig runs. The setting is kept in `model.toml` as `keep_joints`, and
 `keep_joints` in a model's `project` entry of `live.json` gives it. Only a model project's
 joints can be fitted, and not while a body is posed.
 

@@ -2286,6 +2286,24 @@ impl ModelView {
     /// asks for kjk's own. The project takes the rigged model as its new
     /// source, and the viewer reads it again when the rig is done.
     fn rig_command(&mut self, words: &[&str]) -> Result<(), String> {
+        if let ["neck", rest @ ..] = words {
+            let on = match rest {
+                ["on"] => true,
+                ["off"] => false,
+                _ => return Err("rig neck: give on or off, such as rig neck off".into()),
+            };
+            let project = (self.parts.first_mut())
+                .and_then(|part| part.project.as_mut())
+                .ok_or("Only a model project's rig fits a neck. Create a project first.")?;
+            project.fit_neck = on;
+            self.unsaved = true;
+            return Ok(());
+        }
+        if let ["back"] = words {
+            let said = self.restore_previous_source()?;
+            self.message = Some(said);
+            return Ok(());
+        }
         if let ["keep", rest @ ..] = words {
             let on = match rest {
                 ["on"] => true,
@@ -2553,6 +2571,34 @@ impl ModelView {
     /// marked hooks keeps the project's hooks where they were. A game's
     /// model is replaced in the viewer by the file, to be kept as a new
     /// project. What to say when it is done.
+    /// `rig back`: the project's source before its last change (a rig,
+    /// Blender's file, or saved mesh edits) made its source again, with the
+    /// settings it had then (`ModelProject::restore_previous_source`), and
+    /// the model shown again from it. Refused while the project has changes
+    /// not saved, or while a rig runs. What to say.
+    fn restore_previous_source(&mut self) -> Result<String, String> {
+        if self.rigging.is_some() {
+            return Err(RIGGING_NOW.into());
+        }
+        if self.has_changes() {
+            return Err(
+                "Save or undo the changes first: the project has changes not saved.".into(),
+            );
+        }
+        let part = self.parts.first().ok_or("no model is shown")?;
+        let mut project =
+            (part.project.clone()).ok_or("Only a model project has earlier sources.")?;
+        let said = project.restore_previous_source()?;
+        let mut part = Part::from_project(&project.name)?;
+        part.hung_on = self.parts[0].hung_on;
+        self.parts[0] = part;
+        self.undo.clear();
+        self.selection.clear();
+        self.load_export();
+        self.recompose_in_place();
+        Ok(said)
+    }
+
     fn import_blender(&mut self) -> Result<String, String> {
         if self.mesh_edited {
             return Err(
@@ -7149,6 +7195,27 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
                 .on_disabled_hover_text("Fill in the Head field first.");
         });
     });
+    // Fitting the collar to the game's neck, or only the cut, for a
+    // creator who fits it by hand.
+    let fit = (view.parts.first())
+        .and_then(|part| part.project.as_ref())
+        .is_none_or(|project| project.fit_neck);
+    let mut on = fit;
+    if ui
+        .add_enabled(
+            has_head && !view.rig_head_new,
+            egui::Checkbox::new(&mut on, "Fit the collar to the game's neck"),
+        )
+        .on_hover_text(
+            "On, the rig bends the body's collar in to meet the game head's neck, and closes \
+             any gap left with a band. Off, the body is only cut at the neck, so the collar can \
+             be fitted by hand in Edit mesh or in Blender.",
+        )
+        .on_disabled_hover_text("Only a rig that keeps the game's head fits the collar.")
+        .changed()
+    {
+        asked.push(format!("rig neck {}", if on { "on" } else { "off" }));
+    }
     if !has_head {
         ui.label(
             egui::RichText::new(
@@ -7212,6 +7279,23 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
         {
             asked.push(format!("rig keep {}", if on { "on" } else { "off" }));
         }
+    }
+    // Going back to the source before the last rig, or other change of
+    // source.
+    let has_project = (view.parts.first()).is_some_and(|part| part.project.is_some());
+    if ui
+        .add_enabled(
+            has_project,
+            egui::Button::new("Restore the previous source"),
+        )
+        .on_hover_text(
+            "Go back to the model as it was before the last rig, Blender import or saved mesh \
+             edits, with the settings it had then. The source it has now is kept in the \
+             project's history, so pressing this again goes forward.",
+        )
+        .clicked()
+    {
+        asked.push("rig back".to_string());
     }
     let weights = match view.blender() {
         Some(_) => "Blender's automatic weights",
@@ -8012,6 +8096,7 @@ fn facts(view: &ModelView) -> serde_json::Value {
                 "name": project.name,
                 "folder": project.folder,
                 "keep_joints": project.keep_joints,
+                "fit_neck": project.fit_neck,
             })),
             "export": part.project.as_ref().map(|project| serde_json::json!({
                 "model": project.export.model,

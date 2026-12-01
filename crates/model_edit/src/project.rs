@@ -125,6 +125,12 @@ pub struct ModelProject {
     /// the model is carried onto them. Kept as `keep_joints` in
     /// `model.toml`.
     pub keep_joints: bool,
+    /// Whether a rig with the game's head kept fits the body's collar to
+    /// the head's neck: bends it in and closes what is left with a band
+    /// (`rig::conform_neck`, `rig::bridge_neck`). Off, the body is only cut
+    /// at the neck, for a creator who fits the collar by hand. On unless
+    /// `model.toml` says `fit_neck = false`.
+    pub fit_neck: bool,
 }
 
 /// How a model project is exported (`export::files`).
@@ -207,6 +213,7 @@ impl ModelProject {
             export: ExportSettings::default(),
             fits: Vec::new(),
             keep_joints: false,
+            fit_neck: true,
         };
         let saved = made
             .map_err(|error| format!("{}: {error}", folder.display()))
@@ -282,9 +289,14 @@ impl ModelProject {
             let _ = std::fs::remove_dir_all(&aside);
             return Err(format!("{}: {error}", aside.display()));
         }
-        // The old files go into the history. A move that fails puts back
-        // the files already moved.
+        // The old files go into the history, with the project's settings as
+        // they were (`model.toml`), so `restore_previous_source` can go back
+        // to both. A move that fails puts back the files already moved.
         std::fs::create_dir_all(&kept).map_err(shown)?;
+        let settings = self.folder.join(PROJECT_FILE);
+        if settings.is_file() {
+            std::fs::copy(&settings, kept.join(PROJECT_FILE)).map_err(shown)?;
+        }
         let mut moved: Vec<std::ffi::OsString> = Vec::new();
         let old: Vec<_> = (std::fs::read_dir(&sources).map_err(shown)?)
             .filter_map(Result::ok)
@@ -327,6 +339,71 @@ impl ModelProject {
         self.fits = fits;
         self.save()?;
         Ok(history)
+    }
+
+    /// The source the project had before its last change of source (a rig,
+    /// Blender's file, or saved mesh edits) made its source again, with the
+    /// adjustment, hooks, joint fits and rig settings it had then. The
+    /// source it has now goes into the history like any other, so pressing
+    /// it again goes forward. Refused when the last history folder holds no
+    /// settings, as before this was kept. Saved at once. What to say.
+    pub fn restore_previous_source(&mut self) -> Result<String, String> {
+        let history = self.folder.join(SOURCE_FOLDER).join(HISTORY_FOLDER);
+        let last = (std::fs::read_dir(&history).ok())
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            .max()
+            .ok_or("The project has no earlier source to go back to.")?;
+        let kept = history.join(last.to_string());
+        if !kept.join(PROJECT_FILE).is_file() {
+            return Err(format!(
+                "source/history/{last} holds no settings, as it was kept before kjk kept them, so \
+                 it cannot be restored here. Its files are still there."
+            ));
+        }
+        let before = ModelProject::open(&kept)?;
+        let file_name = before
+            .source
+            .rsplit('/')
+            .next()
+            .unwrap_or(&before.source)
+            .to_string();
+        // The kept files are moved aside first, so the source that goes
+        // into the history now takes the same number.
+        let aside = self.folder.join("source-restore");
+        let _ = std::fs::remove_dir_all(&aside);
+        std::fs::rename(&kept, &aside).map_err(|error| format!("{}: {error}", kept.display()))?;
+        let file = aside.join(&file_name);
+        let textures: Vec<PathBuf> = (std::fs::read_dir(&aside).ok())
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_file() && *path != file)
+            .filter(|path| path.file_name().is_some_and(|name| name != PROJECT_FILE))
+            .collect();
+        let taken = self.take_new_source(&file, &textures, before.hooks.clone());
+        match taken {
+            Ok(history) => {
+                let _ = std::fs::remove_dir_all(&aside);
+                self.adjust = before.adjust;
+                self.fits = before.fits;
+                self.keep_joints = before.keep_joints;
+                self.fit_neck = before.fit_neck;
+                self.save()?;
+                Ok(format!(
+                    "Went back to the source before the last change. The source it replaced is \
+                     kept in {history}."
+                ))
+            }
+            Err(why) => {
+                // Nothing changed: the kept files go back where they were.
+                let _ = std::fs::rename(&aside, &kept);
+                Err(why)
+            }
+        }
     }
 
     /// The project in `folder`, read from its `model.toml`.
@@ -465,6 +542,13 @@ impl ModelProject {
             hooks,
             export,
             fits,
+            fit_neck: match document.get("fit_neck") {
+                None => true,
+                Some(item) => item.as_bool().ok_or(format!(
+                    "{}: fit_neck must be true or false",
+                    folder.join(PROJECT_FILE).display()
+                ))?,
+            },
             keep_joints: match document.get("keep_joints") {
                 None => false,
                 Some(item) => item.as_bool().ok_or(format!(
@@ -537,6 +621,9 @@ impl ModelProject {
         document["source"] = toml_edit::value(self.source.as_str());
         if self.keep_joints {
             document["keep_joints"] = toml_edit::value(true);
+        }
+        if !self.fit_neck {
+            document["fit_neck"] = toml_edit::value(false);
         }
         let mut adjust = toml_edit::Table::new();
         adjust["scale"] = toml_edit::value(f64::from(self.adjust.scale));

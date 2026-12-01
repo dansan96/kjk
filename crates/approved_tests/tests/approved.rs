@@ -14533,7 +14533,11 @@ fn model_import_fbx() {
 /// refused. A `model.toml` whose source points out of its folder is
 /// refused. A source replaced by an edited copy of the model
 /// (`ModelProject::replace_source`) keeps the project's adjustment, hook
-/// and joint fit, and the old source is kept in `source/history/1`.
+/// and joint fit, and the old source is kept in `source/history/1`. After
+/// a further source is taken, as a rig takes it, going back
+/// (`restore_previous_source`) restores the edited source with its
+/// adjustment, hook, fit and `fit_neck`, and keeps the rig's source in
+/// `source/history/2`.
 #[test]
 fn model_projects_round_trip() {
     use model_edit::project::{self, Adjustment, ModelProject};
@@ -14623,6 +14627,31 @@ fn model_projects_round_trip() {
     assert_eq!(opened.hooks, made.hooks);
     assert_eq!(opened.fits, made.fits);
     assert_eq!(opened.adjust.scale, 0.5);
+
+    // A source taken as a rig takes it: the adjustment starts again from
+    // none. Going back restores the edited source with the adjustment, the
+    // hook, the fit and `fit_neck` it had, and keeps the rig's source in
+    // the history, under the number the restored one had.
+    let mut opened = opened;
+    opened.fit_neck = false;
+    opened.save().unwrap();
+    assert!(!ModelProject::open(&opened.folder).unwrap().fit_neck);
+    std::fs::copy(models.join("box.fbx"), edited.join("box-rigged.fbx")).unwrap();
+    let history = opened
+        .take_new_source(&edited.join("box-rigged.fbx"), &[], Vec::new())
+        .unwrap();
+    assert_eq!(history, "source/history/2");
+    assert_eq!(opened.adjust, model_edit::project::Adjustment::default());
+    let said = opened.restore_previous_source().unwrap();
+    assert!(said.contains("source/history/2"), "{said}");
+    let back = ModelProject::open(&opened.folder).unwrap();
+    assert_eq!(back.source, "source/box-edited.fbx");
+    assert_eq!(back.adjust, made.adjust);
+    assert_eq!(back.hooks, made.hooks);
+    assert_eq!(back.fits, made.fits);
+    assert!(!back.fit_neck);
+    assert!(root.join("box/source/history/2/box-rigged.fbx").is_file());
+    assert!(!root.join("box/source-restore").exists());
 
     remove_test_folder(&root);
 }
@@ -14825,7 +14854,21 @@ fn model_body_written() {
 /// with its head is 2.2 m tall, and is cut along the plane of the head's
 /// neck ring: the body part ends below 1.95 m, the head part starts at the
 /// hook in the head's own space and reaches 0.4 m, and it follows the
-/// head's bone `head_g` alone.
+/// head's bone `head_g` alone. Rigged the same way with the joints kept
+/// and `chest` fitted 0.1 m up, the body part's `chest` stands at 1.6 m and
+/// its `headhook` at 1.9 m, and the head part stays in the head's space.
+/// A tube from the ground to 1.8 m, open at its top as a body whose head
+/// was cut off before, is rigged with the head and matched at its neck: the
+/// rig says its neck was matched at 1.8 m, it is scaled by 1, and its top
+/// stays at 1.8 m instead of being stretched to the 2.2 m of the body with
+/// its head on. A tube with a head of its own (a cap up to 2.3 m) and two
+/// shoulder pads 0.3 m out to each side, rising from below to above the
+/// head's joint, keeps both pads whole on the body: all 8 of their
+/// corners, their tops above 1.95 m. Their tops follow the head's bone
+/// most, but they do not come near the neck. With the collar's fit off
+/// (`fit_neck`), the rig only cuts: the collar keeps its reach of about
+/// 0.115 m, and the body has fewer triangles, as no band joins it to the
+/// head's ring.
 #[test]
 fn model_rig_written() {
     use fmt_odyssey::mdl::{WrittenMesh, WrittenNode, WrittenSkin, written_tree};
@@ -15157,6 +15200,204 @@ fn model_rig_written() {
         (head_skin.joints.iter()).all(|&joint| head_part.nodes[joint].name == "head_g"),
         "{:?}",
         head_skin.joints
+    );
+
+    // The same rig with the joints kept and the chest fitted 0.1 m up. The
+    // body part's chest and the headhook under it stand 0.1 m higher, and
+    // the head part stays in the head's own space.
+    let mut kept = ModelProject::create(&fresh, "strip-kept", &strip, &[]).unwrap();
+    kept.keep_joints = true;
+    kept.fits = vec![model_edit::project::JointFit {
+        offset: [0.0, 0.0, 0.1],
+        ..model_edit::project::JointFit::new("chest")
+    }];
+    let (body_files, head_files, said) = model_edit::rig::rigged_with_head(
+        &kept,
+        (&headless, &head),
+        (model_edit::rig::HeadPart::New, "strip-kept-head"),
+        (model_edit::rig::Weigher::Own, &root.join("work-kept")),
+    )
+    .unwrap();
+    assert!(said.joints_kept);
+    let body_part = read(&body_files, "body-kept");
+    let head_part = read(&head_files.expect("a new head"), "head-kept");
+    let height_of = |model: &asset_odyssey::model::ModelIr, name: &str| {
+        (model.nodes.iter())
+            .find(|node| node.name == name)
+            .map(|node| node.world[2][3])
+            .unwrap_or(f32::NAN)
+    };
+    assert!(
+        (height_of(&body_part, "chest") - 1.6).abs() < 1e-3,
+        "the kept chest stands at {}",
+        height_of(&body_part, "chest")
+    );
+    assert!(
+        (height_of(&body_part, "headhook") - 1.9).abs() < 1e-3,
+        "the kept headhook stands at {}",
+        height_of(&body_part, "headhook")
+    );
+    let (head_bottom, head_top) = heights(&head_part);
+    assert!(
+        head_bottom > -0.2 && head_bottom < 0.15 && head_top < 0.45,
+        "the kept head part reaches from {head_bottom} to {head_top}"
+    );
+
+    // A model written as FBX from its points and triangles.
+    let fbx_of = |name: &str, positions: Vec<[f32; 3]>, triangles: Vec<[u32; 3]>| {
+        use model_edit::fbx::{Material, Mesh, Node, Scene};
+        let count = positions.len();
+        let scene = Scene {
+            nodes: vec![Node {
+                name: name.to_string(),
+                parent: None,
+                translation: [0.0; 3],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                mesh: Some(Mesh {
+                    positions,
+                    normals: vec![[0.0, -1.0, 0.0]; count],
+                    uv: vec![[0.0, 0.0]; count],
+                    uv2: Vec::new(),
+                    triangles,
+                    material: 0,
+                    skin: Vec::new(),
+                }),
+                custom: Vec::new(),
+                bone: false,
+            }],
+            materials: vec![Material {
+                name: name.to_string(),
+                color: [1.0; 3],
+                maps: Vec::new(),
+            }],
+        };
+        let path = fresh.join(format!("{name}.fbx"));
+        std::fs::write(&path, scene.fbx()).unwrap();
+        path
+    };
+    // A tube 0.12 m wide around Z from the ground to `top`, a ring of 16
+    // points every 0.1 m, open at both ends.
+    let tube = |top: f32| {
+        let (sides, rows) = (16u32, (top / 0.1).round() as u32 + 1);
+        let mut positions = Vec::new();
+        for row in 0..rows {
+            for side in 0..sides {
+                let angle = side as f32 / sides as f32 * std::f32::consts::TAU;
+                positions.push([0.12 * angle.cos(), 0.12 * angle.sin(), row as f32 * 0.1]);
+            }
+        }
+        let mut triangles = Vec::new();
+        for row in 0..rows - 1 {
+            for side in 0..sides {
+                let (a, b) = (row * sides + side, row * sides + (side + 1) % sides);
+                triangles.push([a, b, b + sides]);
+                triangles.push([a, b + sides, a + sides]);
+            }
+        }
+        (positions, triangles)
+    };
+
+    // A body whose neck is open already, as after an earlier rig with a
+    // separate head: a tube from the ground to 1.8 m. Its neck is matched
+    // to the game head's neck ring at the hook, 1.8 m up, so it is not
+    // stretched to the 2.2 m of the body with its head on.
+    let (positions, triangles) = tube(1.8);
+    let headless_tube = fbx_of("tube", positions, triangles);
+    let project = ModelProject::create(&fresh, "tube", &headless_tube, &[]).unwrap();
+    let (body_files, _, said) = model_edit::rig::rigged_with_head(
+        &project,
+        (&headless, &head),
+        (model_edit::rig::HeadPart::Keep, "tube-head"),
+        (model_edit::rig::Weigher::Own, &root.join("work-tube")),
+    )
+    .unwrap();
+    let matched = said.matched_neck.expect("the tube's neck is open");
+    assert!((matched - 1.8).abs() < 0.01, "matched at {matched}");
+    assert!((said.scale - 1.0).abs() < 0.01, "scaled by {}", said.scale);
+    let (_, top) = heights(&read(&body_files, "tube-body"));
+    assert!((top - 1.8).abs() < 0.01, "the tube's top stands at {top}");
+
+    // A body with a head of its own (the tube closed by a cap up to 2.3 m)
+    // and two shoulder pads 0.3 m out to each side, rising above the neck
+    // line. The cut reaches no farther than the head is wide, so each pad
+    // stays whole on the body.
+    let (mut positions, mut triangles) = tube(2.2);
+    let rim = positions.len() as u32 - 16;
+    positions.push([0.0, 0.0, 2.3]);
+    let cap = positions.len() as u32 - 1;
+    for side in 0..16 {
+        triangles.push([rim + side, rim + (side + 1) % 16, cap]);
+    }
+    for x in [-0.3_f32, 0.3] {
+        let at = positions.len() as u32;
+        positions.extend([
+            [x, -0.05, 1.9],
+            [x, 0.05, 1.9],
+            [x, 0.05, 2.1],
+            [x, -0.05, 2.1],
+        ]);
+        triangles.push([at, at + 1, at + 2]);
+        triangles.push([at, at + 2, at + 3]);
+    }
+    let padded = fbx_of("padded", positions, triangles);
+    let project = ModelProject::create(&fresh, "padded", &padded, &[]).unwrap();
+    let (body_files, _, said) = model_edit::rig::rigged_with_head(
+        &project,
+        (&headless, &head),
+        (model_edit::rig::HeadPart::Keep, "padded-head"),
+        (model_edit::rig::Weigher::Own, &root.join("work-padded")),
+    )
+    .unwrap();
+    assert!(said.matched_neck.is_none(), "{said:?}");
+    let body_part = read(&body_files, "padded-body");
+    let pad_points: Vec<[f32; 3]> = (body_part.meshes.iter())
+        .flat_map(|mesh| mesh.positions.iter().copied())
+        .filter(|point| point[0].abs() > 0.25)
+        .collect();
+    let pad_top = pad_points
+        .iter()
+        .map(|point| point[2])
+        .fold(f32::MIN, f32::max);
+    assert_eq!(pad_points.len(), 8, "{pad_points:?}");
+    assert!(pad_top > 1.95, "the pads end at {pad_top}");
+
+    // With the collar's fit off (`fit_neck`), the rig only cuts: a body
+    // keeps its collar as it is, with no band.
+    let mut plain = ModelProject::create(&fresh, "plain", &padded, &[]).unwrap();
+    plain.fit_neck = false;
+    let (body_files, _, _) = model_edit::rig::rigged_with_head(
+        &plain,
+        (&headless, &head),
+        (model_edit::rig::HeadPart::Keep, "plain-head"),
+        (model_edit::rig::Weigher::Own, &root.join("work-plain")),
+    )
+    .unwrap();
+    let widest_at_neck = |model: &asset_odyssey::model::ModelIr| {
+        (model.meshes.iter())
+            .flat_map(|mesh| mesh.positions.iter())
+            .filter(|point| point[2] > 1.75 && point[0].abs() < 0.2)
+            .map(|point| point[0].hypot(point[1]))
+            .fold(0.0_f32, f32::max)
+    };
+    let plain_reach = widest_at_neck(&read(&body_files, "plain-body"));
+    // The tube is scaled from 2.3 m to the body's 2.2 m with its head, so
+    // its 0.12 m collar reaches about 0.115 m.
+    assert!(plain_reach > 0.11, "the plain collar reaches {plain_reach}");
+    // The fitted rig joins the collar to the head's wider ring with a band,
+    // which the plain cut leaves out.
+    let triangles = |model: &asset_odyssey::model::ModelIr| {
+        model
+            .meshes
+            .iter()
+            .map(|mesh| mesh.indices.len() / 3)
+            .sum::<usize>()
+    };
+    let plain_body = read(&body_files, "plain-body");
+    assert!(
+        triangles(&plain_body) < triangles(&body_part),
+        "{} plain, {} fitted",
+        triangles(&plain_body),
+        triangles(&body_part)
     );
 
     remove_test_folder(&root);

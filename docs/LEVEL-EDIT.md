@@ -279,25 +279,31 @@ script, `edit clip walk` plays a clip, `edit clip pause`, `edit clip play`
 and `edit clip at 0.4` stop, start and stand it, and `edit clip off` stops
 it.
 
-A second model can be shown with the first to compare them. The panel's
+More models can be shown with the first to compare them, up to 8 models
+in all. The panel's
 Compare section picks its game, KOTOR 1, KOTOR 2 or Jedi Academy, and
 takes its name. As a name is typed, the section suggests up to 12 models
 of that game whose names hold what is typed. A click on a suggestion, or
-Add, shows the model. The suggestions come from each game's shared data
+Add, adds the model to those shown. The suggestions come from each game's shared data
 and Jedi Academy's archives, read on a separate thread as the viewer
 opens, so a model that only one level holds is not suggested. With File
 picked in place of a game, the section takes the path of an FBX file, and
 Browse chooses one in the system's dialog.
 
-The second model stands beside the first along the X axis (Side by side),
-or at the same origin over it (Overlay). The table then has a column for
-each model and a Ratio column: the second model's width, depth, height
-and counts over the first's. A Ratio of ×0.37 under Depth means the
-second model is 37% as deep as the first. Remove stops showing the second
-model. A model that fails to load leaves what is shown as it was, and the
-panel says why. When both models name a texture of the same name but
+The models stand in a row along the X axis, each beside the one before
+it (Side by side), or all at the same origin (Overlay). The table has a
+column for each model. With two models, a Ratio column gives the second
+model's width, depth, height and counts over the first's. A Ratio of
+×0.37 under Depth means the second model is 37% as deep as the first.
+With more models, each value gives its ratio to the first model's when
+the pointer rests on it. The Compare section lists the models compared
+with the first, each with a Remove button, and Remove all stops showing
+every model but the first. A ninth model is refused until one is
+removed. Every body shown is posed, plays a clip and draws its bones, as
+the first does. A model that fails to load leaves what is shown as it
+was, and the panel says why. When both models name a texture of the same name but
 come from different games or files, each is drawn with its own texture.
-The second model's origin is marked by short cyan lines. For a KOTOR
+Each compared model's origin is marked by short cyan lines. For a KOTOR
 weapon, whose origin is its grip, the mark is named "grip of" and the
 weapon's name. With Overlay, a weapon's handle can then be moved onto the
 compared weapon's grip with the Move origin buttons.

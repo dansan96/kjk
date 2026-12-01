@@ -419,9 +419,10 @@ both in degrees, and its distance in meters. `catalog` counts the models
 of each game that the Compare field can suggest. `message` is the
 viewer's last message.
 
-The viewer takes `compare GAME MODEL [LEVEL]` (shows a second model, in
-the place of one compared before; `compare fbx PATH` for a file),
-`uncompare`, `layout side` or `layout
+The viewer takes `compare GAME MODEL [LEVEL]` (adds a model to those
+shown, up to 8 models in all; `compare fbx PATH` for a file),
+`uncompare NAME` (removes the last compared model of that name),
+`uncompare` (removes every model but the first), `layout side` or `layout
 overlay`, `frame` (the camera frames everything shown), `orbit YAW PITCH
 [DISTANCE]`, `target X Y Z` (the camera turns around that point, in
 meters, without moving its angles or distance), `picker` (closes the

@@ -62,6 +62,9 @@ const STEEPEST: f32 = 1.55;
 /// The gap between two models side by side, as a part of the wider one's
 /// width, and at least this many meters.
 const SIDE_GAP: f32 = 0.5;
+/// The most models the viewer shows at once: the first and 7 compared with
+/// it.
+const MOST_MODELS: usize = 8;
 const MIN_SIDE_GAP: f32 = 0.1;
 /// How many characters of a model's name the panel shows.
 const NAME_SHOWN: usize = 28;
@@ -1042,17 +1045,22 @@ pub fn open(
 
 impl ModelView {
     /// Where the model at `at` in `parts` stands: the first at the origin,
-    /// the second beside it along X with a gap, or at the origin too.
+    /// each other one in a row along X, beside the one before it with a
+    /// gap, or all at the origin (`Layout::Overlay`).
     fn shift(&self, at: usize) -> Vec3 {
-        let (Some(first), Some(part)) = (self.parts.first(), self.parts.get(at)) else {
-            return Vec3::ZERO;
-        };
-        if at == 0 || self.layout == Layout::Overlay {
+        if at == 0 || self.layout == Layout::Overlay || at >= self.parts.len() {
             return Vec3::ZERO;
         }
-        let widest = first.facts.size().x.max(part.facts.size().x);
-        let gap = (widest * SIDE_GAP).max(MIN_SIDE_GAP);
-        Vec3::new(first.facts.max.x - part.facts.min.x + gap, 0.0, 0.0)
+        let mut x = 0.0;
+        for pair in self.parts[..=at].windows(2) {
+            let [before, part] = pair else {
+                continue;
+            };
+            let widest = before.facts.size().x.max(part.facts.size().x);
+            let gap = (widest * SIDE_GAP).max(MIN_SIDE_GAP);
+            x += before.facts.max.x - part.facts.min.x + gap;
+        }
+        Vec3::new(x, 0.0, 0.0)
     }
 
     /// One scene of every model shown, each where `shift` stands it. A
@@ -1136,13 +1144,19 @@ impl ModelView {
         scene
     }
 
-    /// Reads `name` of `game` and shows it beside the first model, in the
-    /// place of any model compared before. A model that does not read
+    /// Reads `name` of `game` and shows it with the models shown, after the
+    /// last of them, up to `MOST_MODELS` in all. A model that does not read
     /// leaves what is shown as it was, and the panel says why.
     fn compare(&mut self, key: &str, name: &str, level: Option<&str>) -> Result<(), String> {
+        if self.parts.len() >= MOST_MODELS {
+            let why = format!(
+                "The viewer shows at most {MOST_MODELS} models. Remove one to add another."
+            );
+            self.message = Some(why.clone());
+            return Err(why);
+        }
         match Part::open(key, name, level) {
             Ok(part) => {
-                self.parts.truncate(1);
                 self.parts.push(part);
                 self.message = None;
                 self.recompose();
@@ -2709,6 +2723,29 @@ impl ModelView {
         }
     }
 
+    /// The compared model at `at` (not the first) taken away.
+    fn remove_part(&mut self, at: usize) -> Result<(), String> {
+        if at == 0 || at >= self.parts.len() {
+            return Err("Only a compared model can be removed.".into());
+        }
+        self.parts.remove(at);
+        self.message = None;
+        self.recompose();
+        Ok(())
+    }
+
+    /// The compared model named `name` taken away: the last of that name,
+    /// by its short name or its whole name.
+    fn uncompare(&mut self, name: &str) -> Result<(), String> {
+        let at = (self.parts.iter().enumerate().skip(1))
+            .rfind(|(_, part)| {
+                part.short().eq_ignore_ascii_case(name) || part.name.eq_ignore_ascii_case(name)
+            })
+            .map(|(at, _)| at)
+            .ok_or(format!("No compared model is named {name}."))?;
+        self.remove_part(at)
+    }
+
     fn set_layout(&mut self, layout: Layout) {
         if self.layout != layout {
             self.layout = layout;
@@ -3596,6 +3633,7 @@ fn command(
         }
         ["compare", key, name, rest @ ..] => view.compare(key, name, rest.first().copied())?,
         ["uncompare"] => view.stop_comparing(),
+        ["uncompare", name] => view.uncompare(name)?,
         ["layout", "side"] => view.set_layout(Layout::SideBySide),
         ["layout", "overlay"] => view.set_layout(Layout::Overlay),
         ["orbit", yaw, pitch, rest @ ..] if rest.len() <= 1 => {
@@ -3788,6 +3826,7 @@ fn window(
     // or `FILE_KEY`), and its name or path.
     let mut picked: Option<(&'static str, String)> = None;
     let mut remove = false;
+    let mut remove_one: Option<usize> = None;
     let mut layout = view.layout;
     // The Adjust section's commands asked for this frame (`adjust_command`).
     let mut asked: Vec<String> = Vec::new();
@@ -3856,7 +3895,7 @@ fn window(
                         let ready = !view.compare_name.trim().is_empty();
                         if ui
                             .add_enabled(ready, egui::Button::new("Add"))
-                            .on_hover_text("Show this model beside the first one.")
+                            .on_hover_text("Show this model with the models shown.")
                             .clicked()
                         {
                             picked = Some((key, view.compare_name.trim().to_string()));
@@ -3879,17 +3918,37 @@ fn window(
                         }
                     }
                     if view.parts.len() > 1 {
+                        for (at, part) in view.parts.iter().enumerate().skip(1) {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .small_button("Remove")
+                                    .on_hover_text("Stop showing this model.")
+                                    .clicked()
+                                {
+                                    remove_one = Some(at);
+                                }
+                                ui.label(part.shown()).on_hover_text(&part.name);
+                                ui.label(egui::RichText::new(part.origin_label()).weak());
+                            });
+                        }
                         ui.horizontal(|ui| {
                             ui.radio_value(&mut layout, Layout::SideBySide, "Side by side");
                             ui.radio_value(&mut layout, Layout::Overlay, "Overlay");
                             if ui
-                                .button("Remove")
-                                .on_hover_text("Stop showing the second model.")
+                                .button("Remove all")
+                                .on_hover_text("Stop showing every model but the first.")
                                 .clicked()
                             {
                                 remove = true;
                             }
                         });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} of at most {MOST_MODELS} models are shown.",
+                                view.parts.len()
+                            ))
+                            .weak(),
+                        );
                     }
                 });
                 if let Some(message) = &view.message {
@@ -3935,6 +3994,10 @@ fn window(
     }
     if remove {
         view.stop_comparing();
+    } else if let Some(at) = remove_one
+        && let Err(why) = view.remove_part(at)
+    {
+        view.message = Some(why);
     }
     view.set_layout(layout);
     for line in asked {
@@ -5030,14 +5093,16 @@ fn hooks_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) 
     );
 }
 
-/// The table of each model's size and counts, and with two models, the
-/// second's against the first's.
+/// The table of each model's size and counts. With two models, the
+/// second's ratio to the first's has a column of its own. With more, each
+/// value shows its ratio to the first's on hover.
 fn facts_table(ui: &mut egui::Ui, view: &ModelView) {
     for (at, part) in view.parts.iter().enumerate() {
         let from = part.origin_label();
         let place = match (at, view.layout) {
             (0, _) => "At the origin",
-            (_, Layout::SideBySide) => "Beside the first, along X",
+            (1, Layout::SideBySide) => "Beside the first, along X",
+            (_, Layout::SideBySide) => "Beside the one before, along X",
             (_, Layout::Overlay) => "At the origin, over the first",
         };
         ui.label(egui::RichText::new(part.shown()).strong())
@@ -5046,6 +5111,7 @@ fn facts_table(ui: &mut egui::Ui, view: &ModelView) {
     }
     let first = &view.parts[0].facts;
     let second = view.parts.get(1).map(|part| &part.facts);
+    let many = view.parts.len() > 2;
     let rows = |facts: &Facts| {
         let size = facts.size();
         [
@@ -5067,7 +5133,11 @@ fn facts_table(ui: &mut egui::Ui, view: &ModelView) {
     ];
     ui.add_space(4.0);
     egui::Grid::new("model facts")
-        .num_columns(if second.is_some() { 4 } else { 2 })
+        .num_columns(match (second, many) {
+            (_, true) => 1 + view.parts.len(),
+            (Some(_), false) => 4,
+            (None, false) => 2,
+        })
         .striped(true)
         .show(ui, |ui| {
             if second.is_some() {
@@ -5075,16 +5145,32 @@ fn facts_table(ui: &mut egui::Ui, view: &ModelView) {
                 for part in &view.parts {
                     ui.strong(part.shown()).on_hover_text(&part.name);
                 }
-                ui.strong("Ratio")
-                    .on_hover_text("The second model's size over the first's.");
+                if !many {
+                    ui.strong("Ratio")
+                        .on_hover_text("The second model's size over the first's.");
+                }
                 ui.end_row();
             }
             let firsts = rows(first);
             let seconds = second.map(rows);
+            let others: Vec<_> = view
+                .parts
+                .iter()
+                .skip(1)
+                .map(|part| rows(&part.facts))
+                .collect();
             for (row, label) in labels.iter().enumerate() {
                 ui.label(*label);
                 ui.label(&firsts[row].1);
-                if let Some(seconds) = &seconds {
+                if many {
+                    // Each other model's value, and its ratio to the first's
+                    // on hover.
+                    for other in &others {
+                        let over = ratio(other[row].0, firsts[row].0).unwrap_or_else(String::new);
+                        ui.label(&other[row].1)
+                            .on_hover_text(format!("{over} of the first model's"));
+                    }
+                } else if let Some(seconds) = &seconds {
                     ui.label(&seconds[row].1);
                     ui.label(ratio(seconds[row].0, firsts[row].0).unwrap_or_else(String::new));
                 }

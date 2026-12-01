@@ -40,6 +40,7 @@ use vfs::Game;
 use vfs::resolver::TextureQuality;
 
 use crate::model_list::{self, Listed};
+use crate::theme;
 use model_edit::project::{Adjustment, ExportSettings, JointFit, ModelProject};
 
 /// How far the camera turns for each pixel the mouse is dragged, radians.
@@ -3349,6 +3350,61 @@ fn command(
     Ok(None)
 }
 
+/// The viewer's top bar: Back to picker, the first model's name, the Agent
+/// link box and Close.
+fn viewer_bar(root: &mut egui::Ui, view: &mut ModelView, quit: &mut bool) {
+    egui::Panel::top("bar")
+        .exact_size(theme::BAR)
+        .frame(theme::bar_frame())
+        .show(root, |ui| {
+            ui.horizontal_centered(|ui| {
+                if ui
+                    .button("← Back to picker")
+                    .on_hover_text("Close the viewer and open the picker.")
+                    .clicked()
+                {
+                    view.to_picker = true;
+                }
+                ui.add_space(12.0);
+                if let Some(part) = view.parts.first() {
+                    ui.label(egui::RichText::new(part.shown()).strong())
+                        .on_hover_text(&part.name);
+                    ui.label(egui::RichText::new(part.origin_label()).color(theme::TEXT_DIM));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Quit")
+                        .on_hover_text("Close the model viewer (Ctrl+Q).")
+                        .clicked()
+                    {
+                        *quit = true;
+                    }
+                    let mut on = view.link.is_some();
+                    if ui
+                        .checkbox(&mut on, "Agent link")
+                        .on_hover_text(
+                            "Let an agent on this computer read the viewer and send it commands.",
+                        )
+                        .changed()
+                    {
+                        view.link = if on {
+                            match crate::agent::WindowLink::open(view.headless) {
+                                Ok(link) => Some(link),
+                                Err(why) => {
+                                    view.message =
+                                        Some(format!("Failed to start agent link: {why}"));
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                    }
+                });
+            });
+        });
+}
+
 /// The agent link's turn: the inbox's commands run, and `live.json`
 /// written with what the viewer shows.
 fn link(mut view: ResMut<ModelView>, mut exit: MessageWriter<AppExit>) {
@@ -3426,12 +3482,14 @@ fn window(
     mut contexts: EguiContexts,
     mut view: ResMut<ModelView>,
     cameras: Query<(&Camera, &GlobalTransform), With<FlyCamera>>,
+    mut exit: MessageWriter<AppExit>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else { return };
     let ctx = ctx.clone();
     let view = &mut *view;
     if !view.fonts_set {
         view.fonts_set = true;
+        crate::theme::apply(&ctx);
         if let Ok(fonts) = ::fonts::system() {
             crate::ui::use_fonts(&ctx, fonts);
         }
@@ -3450,138 +3508,111 @@ fn window(
     let mut layout = view.layout;
     // The Adjust section's commands asked for this frame (`adjust_command`).
     let mut asked: Vec<String> = Vec::new();
+    let mut quit = ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Q));
+    viewer_bar(&mut root, view, &mut quit);
     egui::Panel::right("model")
         .resizable(true)
-        .default_size(340.0)
+        .default_size(360.0)
+        .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(12))
         .show(&mut root, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 facts_table(ui, view);
-                ui.separator();
+                ui.add_space(4.0);
                 textures(ui, view);
-                ui.separator();
-                hold_section(ui, view, &mut asked);
-                ui.separator();
-                fbx_section(ui, view, &mut asked);
-                ui.separator();
+                let pose = if view.first_is_body() {
+                    "Pose"
+                } else {
+                    "In hand"
+                };
+                theme::group(ui, pose, |ui| hold_section(ui, view, &mut asked));
+                theme::group(ui, "FBX", |ui| fbx_section(ui, view, &mut asked));
                 if view.adjustable().is_some() {
-                    adjust_section(ui, view, &mut asked);
-                    ui.separator();
+                    theme::group(ui, "Adjust", |ui| adjust_section(ui, view, &mut asked));
                 }
                 if view
                     .parts
                     .first()
                     .is_some_and(|part| part.project.is_some())
                 {
-                    rig_section(ui, view, &mut asked);
-                    ui.separator();
+                    theme::group(ui, "Rig", |ui| rig_section(ui, view, &mut asked));
                 }
-                ui.strong("Compare");
-                ui.horizontal(|ui| {
-                    for game in [Game::Kotor1, Game::Kotor2, Game::JediAcademy] {
-                        ui.selectable_value(
-                            &mut view.compare_from,
-                            CompareFrom::Game(game),
-                            game_label(game),
-                        );
-                    }
-                    ui.selectable_value(&mut view.compare_from, CompareFrom::File, "File");
-                });
-                let key = match view.compare_from {
-                    CompareFrom::Game(game) => game.key(),
-                    CompareFrom::File => FILE_KEY,
-                };
-                ui.horizontal(|ui| {
-                    let hint = match view.compare_from {
-                        CompareFrom::Game(_) => "Model name",
-                        CompareFrom::File => "Path of an FBX file",
+                theme::group(ui, "Compare", |ui| {
+                    ui.horizontal(|ui| {
+                        for game in [Game::Kotor1, Game::Kotor2, Game::JediAcademy] {
+                            ui.selectable_value(
+                                &mut view.compare_from,
+                                CompareFrom::Game(game),
+                                game_label(game),
+                            );
+                        }
+                        ui.selectable_value(&mut view.compare_from, CompareFrom::File, "File");
+                    });
+                    let key = match view.compare_from {
+                        CompareFrom::Game(game) => game.key(),
+                        CompareFrom::File => FILE_KEY,
                     };
-                    ui.add(
-                        egui::TextEdit::singleline(&mut view.compare_name)
-                            .hint_text(hint)
-                            .desired_width(220.0),
-                    );
-                    if view.compare_from == CompareFrom::File
-                        && ui
-                            .button("Browse")
-                            .on_hover_text("Choose an FBX file.")
+                    ui.horizontal(|ui| {
+                        let hint = match view.compare_from {
+                            CompareFrom::Game(_) => "Model name",
+                            CompareFrom::File => "Path of an FBX file",
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut view.compare_name)
+                                .hint_text(hint)
+                                .desired_width(220.0),
+                        );
+                        if view.compare_from == CompareFrom::File
+                            && ui
+                                .button("Browse")
+                                .on_hover_text("Choose an FBX file.")
+                                .clicked()
+                            && let Some(path) = choose_fbx()
+                        {
+                            picked = Some((key, path));
+                        }
+                        let ready = !view.compare_name.trim().is_empty();
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Add"))
+                            .on_hover_text("Show this model beside the first one.")
                             .clicked()
-                        && let Some(path) = choose_fbx()
+                        {
+                            picked = Some((key, view.compare_name.trim().to_string()));
+                        }
+                    });
+                    // The installed models whose names hold what was typed.
+                    let typed = view.compare_name.trim().to_ascii_lowercase();
+                    if let CompareFrom::Game(game) = view.compare_from
+                        && !typed.is_empty()
                     {
-                        picked = Some((key, path));
-                    }
-                    let ready = !view.compare_name.trim().is_empty();
-                    if ui
-                        .add_enabled(ready, egui::Button::new("Add"))
-                        .on_hover_text("Show this model beside the first one.")
-                        .clicked()
-                    {
-                        picked = Some((key, view.compare_name.trim().to_string()));
-                    }
-                });
-                // The installed models whose names hold what was typed.
-                let typed = view.compare_name.trim().to_ascii_lowercase();
-                if let CompareFrom::Game(game) = view.compare_from
-                    && !typed.is_empty()
-                {
-                    let matches = view.catalog.matching(game, &typed, SUGGESTIONS);
-                    let exact = matches.iter().any(|model| model.name == typed);
-                    if !exact {
-                        for model in matches {
-                            let label = format!("{}   {}", model.name, model.kind.single());
-                            if ui.small_button(label).clicked() {
-                                picked = Some((key, model.name.clone()));
+                        let matches = view.catalog.matching(game, &typed, SUGGESTIONS);
+                        let exact = matches.iter().any(|model| model.name == typed);
+                        if !exact {
+                            for model in matches {
+                                let label = format!("{}   {}", model.name, model.kind.single());
+                                if ui.small_button(label).clicked() {
+                                    picked = Some((key, model.name.clone()));
+                                }
                             }
                         }
                     }
-                }
-                if view.parts.len() > 1 {
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut layout, Layout::SideBySide, "Side by side");
-                        ui.radio_value(&mut layout, Layout::Overlay, "Overlay");
-                        if ui
-                            .button("Remove")
-                            .on_hover_text("Stop showing the second model.")
-                            .clicked()
-                        {
-                            remove = true;
-                        }
-                    });
-                }
+                    if view.parts.len() > 1 {
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut layout, Layout::SideBySide, "Side by side");
+                            ui.radio_value(&mut layout, Layout::Overlay, "Overlay");
+                            if ui
+                                .button("Remove")
+                                .on_hover_text("Stop showing the second model.")
+                                .clicked()
+                            {
+                                remove = true;
+                            }
+                        });
+                    }
+                });
                 if let Some(message) = &view.message {
                     ui.colored_label(ui.visuals().warn_fg_color, message);
                 }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui
-                        .button("Back to picker")
-                        .on_hover_text("Close the viewer and open the picker.")
-                        .clicked()
-                    {
-                        view.to_picker = true;
-                    }
-                    let mut on = view.link.is_some();
-                    if ui
-                        .checkbox(&mut on, "Agent link")
-                        .on_hover_text(
-                            "Let an agent on this computer read the viewer and send it commands.",
-                        )
-                        .changed()
-                    {
-                        view.link = if on {
-                            match crate::agent::WindowLink::open(view.headless) {
-                                Ok(link) => Some(link),
-                                Err(why) => {
-                                    view.message =
-                                        Some(format!("Failed to start agent link: {why}"));
-                                    None
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                    }
-                });
-                ui.separator();
+                ui.add_space(8.0);
                 let fine = view.shown.size().max_element() < FINE_GRID_BELOW;
                 ui.label(
                     egui::RichText::new(if fine {
@@ -3641,6 +3672,9 @@ fn window(
         if let Some(Err(why)) = done {
             view.message = Some(why);
         }
+    }
+    if quit {
+        exit.write(AppExit::Success);
     }
 }
 
@@ -3861,16 +3895,18 @@ fn stance_word(stance: Stance) -> &'static str {
 /// textures beside it, into the folder typed or the default one. Each
 /// control asks for the command an agent would send, into `asked`.
 fn fbx_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
-    ui.strong("FBX");
     let default = view
         .fbx_folder()
         .map_or_else(|why| why, |folder| folder.display().to_string());
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut view.fbx_typed)
-                .hint_text(default)
-                .desired_width(200.0),
-        );
+                .hint_text(theme::short_path(&default))
+                .desired_width(220.0),
+        )
+        .on_hover_text(format!(
+            "The folder the FBX file is written into. Default: {default}"
+        ));
         if ui.button("Browse").clicked()
             && let Some(folder) = rfd::FileDialog::new()
                 .set_title("Write FBX into folder")
@@ -3886,10 +3922,14 @@ fn fbx_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
             egui::TextEdit::singleline(&mut view.blender_typed)
                 .hint_text(found.as_ref().map_or_else(
                     || "Not found: type its program's path".to_string(),
-                    |path| path.display().to_string(),
+                    |path| theme::short_path(&path.display().to_string()),
                 ))
                 .desired_width(170.0),
-        );
+        )
+        .on_hover_text(found.as_ref().map_or_else(
+            || "Blender's program was not found.".to_string(),
+            |path| path.display().to_string(),
+        ));
         if ui.button("Browse").clicked()
             && let Some(program) = rfd::FileDialog::new()
                 .set_title("Blender's program")
@@ -3967,7 +4007,6 @@ fn fbx_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
 /// for the `hold` command an agent would send, into `asked`.
 fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
     let body = view.first_is_body();
-    ui.strong(if body { "Pose" } else { "In hand" });
     let shown = view.hold.map(|(_, stance)| stance);
     ui.horizontal(|ui| {
         for (stance, label, tip) in [
@@ -4052,7 +4091,6 @@ fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>
 /// skeleton (`rig`). Each control asks for the command an agent would send,
 /// into `asked`.
 fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
-    ui.strong("Rig");
     ui.horizontal(|ui| {
         ui.selectable_value(&mut view.rig_game, Game::Kotor1, "KOTOR 1");
         ui.selectable_value(&mut view.rig_game, Game::Kotor2, "KOTOR 2");
@@ -4133,7 +4171,6 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
 /// origin. Each control asks for the command an agent would send, into
 /// `asked`.
 fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
-    ui.strong("Adjust");
     ui.horizontal(|ui| {
         ui.label("Gizmo");
         for (tool, label, tip) in [
@@ -4214,7 +4251,7 @@ fn adjust_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<Strin
                 );
                 let problem = model_edit::project::name_problem(&view.project_typed);
                 if ui
-                    .add_enabled(problem.is_none(), egui::Button::new("Create project"))
+                    .add_enabled(problem.is_none(), theme::primary_button("Create project"))
                     .on_hover_text(
                         "Keep this model and its adjustment as a model project of its own.",
                     )
@@ -4360,7 +4397,7 @@ fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
         return;
     }
     ui.add_space(6.0);
-    ui.strong("Export");
+    theme::section(ui, "Export");
     egui::Grid::new("export names")
         .num_columns(2)
         .show(ui, |ui| {
@@ -4495,7 +4532,7 @@ fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
         "Export"
     };
     if ui
-        .add_enabled(ready, egui::Button::new(label))
+        .add_enabled(ready, theme::primary_button(label))
         .on_hover_text("Write the model, its textures and its maps.")
         .clicked()
     {

@@ -28,6 +28,7 @@ mod recover;
 mod script_edit;
 mod script_view;
 mod state;
+mod theme;
 mod thumbs;
 mod ui;
 
@@ -147,6 +148,7 @@ fn main() -> ExitCode {
                 })),
                 asks_before_closing: false,
                 sound: false,
+                tool_window: Some("kjk model viewer"),
             });
         }
         _ if cli.models => {
@@ -166,6 +168,7 @@ fn main() -> ExitCode {
                 plugins: Some(Box::new(move |app| picker::install(app, headless))),
                 asks_before_closing: false,
                 sound: false,
+                tool_window: Some("kjk level editor"),
             });
         }
         _ => {
@@ -195,6 +198,7 @@ fn main() -> ExitCode {
             plugins: Some(Box::new(move |app| ja_rooms::install(app, rooms))),
             asks_before_closing: false,
             sound: false,
+            tool_window: Some("kjk level editor"),
         });
     }
     let new_map = cli
@@ -226,6 +230,7 @@ fn main() -> ExitCode {
         plugins: Some(Box::new(move |app| ui::install(app, state, headless))),
         asks_before_closing: true,
         sound: true,
+        tool_window: Some("kjk level editor"),
     })
 }
 

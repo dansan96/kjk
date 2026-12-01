@@ -22,6 +22,7 @@ use vfs::Game;
 use kjk_game::scene::FlyControls;
 
 use crate::model_list::{self, Kind, Listed};
+use crate::theme;
 
 /// A module the picker lists.
 struct Module {
@@ -88,11 +89,17 @@ struct Picker {
     project: String,
     /// The name of a new map to make from the picked level.
     new_map: String,
+    /// Whether the New map dialog is open.
+    new_map_open: bool,
     message: Option<String>,
     headless: bool,
     fonts_set: bool,
     /// The agent link, while it is on (`agent::WindowLink`).
     link: Option<crate::agent::WindowLink>,
+    /// Whether the link's commands are running now (`link`). The link is
+    /// taken out of `link` while they run, but it is still on, so a window
+    /// that a command starts gets the link too (`start`).
+    link_running: bool,
 }
 
 /// Adds the picker to the game's app.
@@ -158,9 +165,11 @@ pub fn install(app: &mut App, headless: bool) {
         view_model: false,
         importing: None,
         link: crate::agent::WindowLink::from_env(headless),
+        link_running: false,
         picked: None,
         project: String::new(),
         new_map: String::new(),
+        new_map_open: false,
         message: None,
         headless,
         fonts_set: false,
@@ -386,7 +395,7 @@ fn start(
     let started = me.and_then(|me| {
         let mut start = std::process::Command::new(me);
         start.args(args);
-        match crate::agent::carried(picker.link.is_some()) {
+        match crate::agent::carried(picker.link.is_some() || picker.link_running) {
             Some(name) => start.env(crate::agent::VAR, name),
             None => start.env_remove(crate::agent::VAR),
         };
@@ -503,6 +512,10 @@ fn command(
             Ok(None)
         }
         ["view"] => view_model(picker, exit),
+        ["close"] => {
+            exit.write(AppExit::Success);
+            Ok(None)
+        }
         ["import", rest @ ..] if !rest.is_empty() => import_model(picker, exit, &rest.join(" ")),
         ["model-project", name] => open_model_project(picker, exit, name),
         // Every model of a game, or of the tab's game, as the Models tab
@@ -571,6 +584,7 @@ fn window(
     let picker = &mut *picker;
     if !picker.fonts_set {
         picker.fonts_set = true;
+        crate::theme::apply(&ctx);
         if let Ok(fonts) = ::fonts::system() {
             crate::ui::use_fonts(&ctx, fonts);
         }
@@ -587,9 +601,12 @@ fn window(
     let mut making: Option<(Game, String, String)> = None;
     // A model project clicked in the left panel, to open in the viewer.
     let mut opening_model: Option<String> = None;
+    let mut quit = ctx.input(|input| input.modifiers.command && input.key_pressed(egui::Key::Q));
+    top_bar(&mut root, picker, &mut quit);
     egui::Panel::left("projects")
         .resizable(true)
-        .default_size(320.0)
+        .default_size(300.0)
+        .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(12))
         .show(&mut root, |ui| {
             if picker.showing_models {
                 if let Some(name) = model_project_list(ui, picker) {
@@ -597,11 +614,15 @@ fn window(
                 }
                 return;
             }
-            ui.heading("Projects");
+            theme::section(ui, "Projects");
             if picker.projects.is_empty() {
-                ui.label("No projects yet. Select a level on the right to create one.");
+                ui.label(
+                    egui::RichText::new("No projects yet. Select a level to create one.")
+                        .color(theme::TEXT_DIM),
+                );
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
                 for project in &picker.projects {
                     let game = Game::from_key(&project.game);
                     // The level's name, once the thread has read it.
@@ -614,36 +635,12 @@ fn window(
                         })
                         .and_then(|m| m.name.clone());
                     let under = format!(
-                        "{}   {}{}",
+                        "{}  ·  {}{}",
                         game.map_or(project.game.clone(), |game| game_label(game).to_string()),
                         level.map_or(String::new(), |name| format!("{name}, ")),
                         project.module
                     );
-                    let mut text = egui::text::LayoutJob::default();
-                    text.append(
-                        &project.name,
-                        0.0,
-                        egui::TextFormat {
-                            font_id: egui::FontId::proportional(15.0),
-                            color: ui.visuals().strong_text_color(),
-                            ..Default::default()
-                        },
-                    );
-                    text.append(
-                        &format!("\n{under}"),
-                        0.0,
-                        egui::TextFormat {
-                            font_id: egui::FontId::proportional(12.0),
-                            color: ui.visuals().weak_text_color(),
-                            ..Default::default()
-                        },
-                    );
-                    let row = ui.add(
-                        egui::Button::new(text)
-                            .wrap_mode(egui::TextWrapMode::Wrap)
-                            .min_size(egui::vec2(ui.available_width(), 0.0)),
-                    );
-                    if row.clicked()
+                    if theme::card_row(ui, &project.name, &under).clicked()
                         && let Some(game) = game
                     {
                         opening = Some((game, project.module.clone(), project.name.clone()));
@@ -651,179 +648,99 @@ fn window(
                 }
             });
         });
-    egui::Panel::bottom("open").show(&mut root, |ui| {
-        if picker.showing_models {
-            model_bar(ui, picker);
-            return;
-        }
-        ui.horizontal(|ui| {
-            match &picker.picked {
-                Some((game, module)) => {
-                    ui.label(format!("{} {module}", game_label(*game)));
+    egui::Panel::bottom("open")
+        .exact_size(56.0)
+        .frame(theme::bar_frame())
+        .show(&mut root, |ui| {
+            ui.horizontal_centered(|ui| {
+                if picker.showing_models {
+                    model_bar(ui, picker);
+                } else {
+                    level_bar(ui, picker, &mut opening);
                 }
-                None => {
-                    ui.label("No level selected");
+            });
+        });
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(12))
+        .show(&mut root, |ui| {
+            ui.horizontal(|ui| {
+                for at in 0..picker.games.len() {
+                    let label = game_label(picker.games[at].0);
+                    if theme::chip(ui, picker.tab == at, label).clicked() {
+                        picker.tab = at;
+                    }
                 }
-            }
-            ui.separator();
-            ui.label("Project");
-            ui.add(egui::TextEdit::singleline(&mut picker.project).desired_width(200.0));
-            let ready = picker.picked.is_some() && level_edit::valid_name(&picker.project);
-            if ui.add_enabled(ready, egui::Button::new("Open")).clicked()
-                && let Some((game, module)) = picker.picked.clone()
-            {
-                opening = Some((game, module, picker.project.clone()));
-            }
-            if let Some(message) = &picker.message {
-                ui.separator();
-                ui.label(message);
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("New map");
-            ui.add(
-                egui::TextEdit::singleline(&mut picker.new_map)
-                    .hint_text("my_map")
-                    .desired_width(140.0),
-            );
-            let kotor =
-                (picker.picked.as_ref()).is_some_and(|(game, _)| *game != Game::JediAcademy);
-            let problem = level_edit::map::name_problem(&picker.new_map);
-            let ready = kotor && problem.is_none();
-            // Why Create cannot be pressed yet, said beside it.
-            let why = if !kotor {
-                Some(
-                    "Select a KOTOR 1 or 2 level first (used for initial lighting, fog, and audio)."
-                        .to_string(),
-                )
-            } else if picker.new_map.is_empty() {
-                None
-            } else {
-                problem.map(|problem| format!("Invalid name: {problem}."))
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let hint = if picker.showing_models {
+                        "Search models"
+                    } else {
+                        "Search levels"
+                    };
+                    ui.add(
+                        egui::TextEdit::singleline(&mut picker.search)
+                            .hint_text(hint)
+                            .desired_width(280.0),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            let Some((game, modules)) = picker.games.get(picker.tab) else {
+                ui.label("No supported games found (KOTOR 1, KOTOR 2 or Jedi Academy).");
+                return;
             };
-            let make = ui
-                .add_enabled(ready, egui::Button::new("Create"))
-                .on_hover_text(
-                    "Create a new map from game rooms, inheriting lighting, fog, and audio from \
-                     the selected level.",
-                )
-                .on_disabled_hover_text(
-                    why.clone()
-                        .unwrap_or_else(|| "Enter a map name (1–12 chars: a–z, 0–9, _).".into()),
-                );
-            if let Some(why) = &why {
-                ui.label(
-                    egui::RichText::new(why)
-                        .small()
-                        .color(ui.visuals().warn_fg_color),
-                );
+            if picker.showing_models {
+                let game = *game;
+                model_list(ui, picker, game);
+                return;
             }
-            if make.clicked()
-                && let Some((game, module)) = picker.picked.clone()
-            {
-                let name = picker.new_map.clone();
-                making = Some((game, module, name));
-            }
-            ui.label(
-                egui::RichText::new("1–12 chars: a–z, 0–9, _")
-                    .small()
-                    .weak(),
-            );
-        });
-    });
-    egui::CentralPanel::default().show(&mut root, |ui| {
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut picker.showing_models, false, "Levels");
-            ui.selectable_value(&mut picker.showing_models, true, "Models");
-            ui.separator();
-            for at in 0..picker.games.len() {
-                let label = game_label(picker.games[at].0);
-                ui.selectable_value(&mut picker.tab, at, label);
-            }
-            ui.separator();
-            let hint = if picker.showing_models {
-                "Search models"
-            } else {
-                "Search names and modules"
-            };
-            ui.add(
-                egui::TextEdit::singleline(&mut picker.search)
-                    .hint_text(hint)
-                    .desired_width(260.0),
-            );
-            ui.separator();
-            let mut on = picker.link.is_some();
-            if ui
-                .checkbox(&mut on, "Agent link")
-                .on_hover_text(
-                    "Let an agent on this computer read the picker and send it commands.",
-                )
-                .changed()
-            {
-                picker.link = if on {
-                    match crate::agent::WindowLink::open(picker.headless) {
-                        Ok(link) => Some(link),
-                        Err(why) => {
-                            picker.message = Some(format!("Failed to start agent link: {why}"));
-                            None
+            let game = *game;
+            let search = picker.search.to_ascii_lowercase();
+            let rows: Vec<(&str, &str)> = modules
+                .iter()
+                .map(|m| (m.resref.as_str(), m.name.as_deref().unwrap_or("")))
+                .filter(|(resref, name)| {
+                    search.is_empty()
+                        || resref.contains(&search)
+                        || name.to_ascii_lowercase().contains(&search)
+                })
+                .collect();
+            let mut clicked: Option<(String, bool)> = None;
+            ui.spacing_mut().item_spacing.y = 2.0;
+            egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+                ui,
+                theme::CONTROL,
+                rows.len(),
+                |ui, range| {
+                    for (resref, name) in &rows[range] {
+                        let picked = picker.picked.as_ref() == Some(&(game, resref.to_string()));
+                        let row = if name.is_empty() {
+                            theme::row(ui, picked, resref, "")
+                        } else {
+                            theme::row(ui, picked, name, resref)
+                        };
+                        if row.clicked() {
+                            clicked = Some((resref.to_string(), false));
+                        }
+                        if row.double_clicked() {
+                            clicked = Some((resref.to_string(), true));
                         }
                     }
-                } else {
-                    None
-                };
+                },
+            );
+            if let Some((resref, now)) = clicked {
+                picker.project = project_for(&resref);
+                picker.picked = Some((game, resref.clone()));
+                if now {
+                    opening = Some((game, resref.clone(), project_for(&resref)));
+                }
             }
         });
-        let Some((game, modules)) = picker.games.get(picker.tab) else {
-            ui.label("No supported games found (KOTOR 1, KOTOR 2, or Jedi Academy).");
-            return;
-        };
-        if picker.showing_models {
-            let game = *game;
-            model_list(ui, picker, game);
-            return;
-        }
-        let game = *game;
-        let search = picker.search.to_ascii_lowercase();
-        let rows: Vec<(&str, &str)> = modules
-            .iter()
-            .map(|m| (m.resref.as_str(), m.name.as_deref().unwrap_or("")))
-            .filter(|(resref, name)| {
-                search.is_empty()
-                    || resref.contains(&search)
-                    || name.to_ascii_lowercase().contains(&search)
-            })
-            .collect();
-        let mut clicked: Option<(String, bool)> = None;
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(
-            ui,
-            22.0,
-            rows.len(),
-            |ui, range| {
-                for (resref, name) in &rows[range] {
-                    let picked = picker.picked.as_ref() == Some(&(game, resref.to_string()));
-                    let label = if name.is_empty() {
-                        resref.to_string()
-                    } else {
-                        format!("{name}   ({resref})")
-                    };
-                    let row = ui.selectable_label(picked, label);
-                    if row.clicked() {
-                        clicked = Some((resref.to_string(), false));
-                    }
-                    if row.double_clicked() {
-                        clicked = Some((resref.to_string(), true));
-                    }
-                }
-            },
-        );
-        if let Some((resref, now)) = clicked {
-            picker.project = project_for(&resref);
-            picker.picked = Some((game, resref.clone()));
-            if now {
-                opening = Some((game, resref.clone(), project_for(&resref)));
-            }
-        }
-    });
+    if picker.new_map_open {
+        new_map_dialog(&ctx, picker, &mut making);
+    }
+    if quit {
+        exit.write(AppExit::Success);
+    }
     if picker.view_model {
         let answer = view_model(picker, &mut exit);
         say(picker, answer);
@@ -846,6 +763,181 @@ fn window(
     }
 }
 
+/// The picker's top bar: the editor's name, the Levels and Models tabs, the
+/// Agent link box and Quit.
+fn top_bar(root: &mut egui::Ui, picker: &mut Picker, quit: &mut bool) {
+    egui::Panel::top("bar")
+        .exact_size(theme::BAR)
+        .frame(theme::bar_frame())
+        .show(root, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.label(egui::RichText::new("kjk level editor").strong());
+                ui.add_space(16.0);
+                if theme::tab(ui, !picker.showing_models, "Levels").clicked() {
+                    picker.showing_models = false;
+                }
+                if theme::tab(ui, picker.showing_models, "Models").clicked() {
+                    picker.showing_models = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Quit")
+                        .on_hover_text("Close the level editor (Ctrl+Q).")
+                        .clicked()
+                    {
+                        *quit = true;
+                    }
+                    let mut on = picker.link.is_some();
+                    if ui
+                        .checkbox(&mut on, "Agent link")
+                        .on_hover_text(
+                            "Let an agent on this computer read the picker and send it commands.",
+                        )
+                        .changed()
+                    {
+                        picker.link = if on {
+                            match crate::agent::WindowLink::open(picker.headless) {
+                                Ok(link) => Some(link),
+                                Err(why) => {
+                                    picker.message =
+                                        Some(format!("Failed to start agent link: {why}"));
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                    }
+                });
+            });
+        });
+}
+
+/// The Levels tab's bottom bar: the level selected, the project's name,
+/// New map and Open.
+fn level_bar(ui: &mut egui::Ui, picker: &mut Picker, opening: &mut Option<(Game, String, String)>) {
+    let selected = picker.picked.as_ref().map(|(game, module)| {
+        let name = picker
+            .games
+            .iter()
+            .find(|(g, _)| g == game)
+            .and_then(|(_, modules)| modules.iter().find(|m| &m.resref == module))
+            .and_then(|m| m.name.clone());
+        match name {
+            Some(name) => format!("{name}  ({module})"),
+            None => module.clone(),
+        }
+    });
+    match &selected {
+        Some(level) => ui.label(egui::RichText::new(level).strong()),
+        None => ui.label(egui::RichText::new("No level selected").color(theme::TEXT_DIM)),
+    };
+    if let Some(message) = &picker.message {
+        ui.label(egui::RichText::new(message).color(theme::TEXT_DIM));
+    }
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let ready = picker.picked.is_some() && level_edit::valid_name(&picker.project);
+        if ui
+            .add_enabled(ready, theme::primary_button("Open"))
+            .on_hover_text("Open the level in the editor (double-click a level).")
+            .on_disabled_hover_text("Select a level and enter a project name first.")
+            .clicked()
+            && let Some((game, module)) = picker.picked.clone()
+        {
+            *opening = Some((game, module, picker.project.clone()));
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut picker.project)
+                .hint_text("project_name")
+                .desired_width(180.0),
+        );
+        ui.label(egui::RichText::new("Project").color(theme::TEXT_DIM));
+        ui.add_space(12.0);
+        if ui
+            .button("New map…")
+            .on_hover_text("Create a new map from game rooms.")
+            .clicked()
+        {
+            picker.new_map_open = true;
+        }
+    });
+}
+
+/// The New map dialog: a name for the map, made from the rooms of the
+/// selected KOTOR level's game, with that level's lighting, fog and audio.
+fn new_map_dialog(
+    ctx: &egui::Context,
+    picker: &mut Picker,
+    making: &mut Option<(Game, String, String)>,
+) {
+    let modal = egui::Modal::new(egui::Id::new("new map"))
+        .frame(
+            egui::Frame::new()
+                .fill(theme::RAISED)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .corner_radius(8)
+                .inner_margin(20),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.heading("New map");
+            ui.add_space(4.0);
+            let base = picker
+                .picked
+                .clone()
+                .filter(|(game, _)| *game != Game::JediAcademy);
+            match &base {
+                Some((game, module)) => ui.label(format!(
+                    "The map starts with no rooms. Its lighting, fog and audio start as those \
+                     of {} {module}.",
+                    game_label(*game)
+                )),
+                None => ui.colored_label(
+                    theme::WARN,
+                    "Select a KOTOR 1 or KOTOR 2 level first. The map takes its lighting, fog \
+                     and audio from that level.",
+                ),
+            };
+            ui.add_space(8.0);
+            ui.label("Name");
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut picker.new_map)
+                    .hint_text("my_map")
+                    .desired_width(f32::INFINITY),
+            );
+            let problem = level_edit::map::name_problem(&picker.new_map);
+            match &problem {
+                Some(problem) if !picker.new_map.is_empty() => {
+                    ui.colored_label(theme::ERROR, format!("Invalid name: {problem}."));
+                }
+                _ => {
+                    ui.label(
+                        egui::RichText::new("1 to 12 characters: a–z, 0–9 and _.")
+                            .color(theme::TEXT_DIM),
+                    );
+                }
+            }
+            ui.add_space(12.0);
+            let ready = base.is_some() && problem.is_none();
+            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let create = ui.add_enabled(ready, theme::primary_button("Create"));
+                if (create.clicked() || (enter && ready))
+                    && let Some((game, module)) = base
+                {
+                    *making = Some((game, module, picker.new_map.clone()));
+                    picker.new_map_open = false;
+                }
+                if ui.button("Cancel").clicked() {
+                    picker.new_map_open = false;
+                }
+            });
+        });
+    if modal.should_close() {
+        picker.new_map_open = false;
+    }
+}
+
 /// The models of `models` that a search and a kind leave.
 fn shown<'a>(models: &'a [Listed], search: &str, kind: Option<Kind>) -> Vec<&'a Listed> {
     let search = search.to_ascii_lowercase();
@@ -862,56 +954,44 @@ fn model_list(ui: &mut egui::Ui, picker: &mut Picker, game: Game) {
     let models = picker.models.get(game.key()).unwrap_or(&empty);
     ui.horizontal_wrapped(|ui| {
         let all = shown(&models.listed, &picker.search, None).len();
-        ui.selectable_value(&mut picker.kind, None, format!("All ({all})"));
+        if theme::chip(ui, picker.kind.is_none(), format!("All  {all}")).clicked() {
+            picker.kind = None;
+        }
         for kind in Kind::ALL {
             let count = shown(&models.listed, &picker.search, Some(kind)).len();
-            ui.selectable_value(
-                &mut picker.kind,
-                Some(kind),
-                format!("{} ({count})", kind.plural()),
-            );
+            let label = format!("{}  {count}", kind.plural());
+            if theme::chip(ui, picker.kind == Some(kind), label).clicked() {
+                picker.kind = Some(kind);
+            }
         }
         if !models.done {
-            ui.separator();
+            ui.add_space(8.0);
             ui.spinner();
-            ui.label("Reading models…");
+            ui.label(egui::RichText::new("Reading models…").color(theme::TEXT_DIM));
         }
     });
+    ui.add_space(4.0);
     let rows = shown(&models.listed, &picker.search, picker.kind);
     let mut clicked = None;
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show_rows(ui, 22.0, rows.len(), |ui, range| {
-            // A Jedi Academy model's name is its path, so its column is
-            // wider.
-            let width = if game == Game::JediAcademy {
-                460.0
-            } else {
-                220.0
-            };
+    ui.spacing_mut().item_spacing.y = 2.0;
+    egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+        ui,
+        theme::CONTROL,
+        rows.len(),
+        |ui, range| {
             for model in &rows[range] {
                 let picked = picker.model.as_ref() == Some(&(game, model.name.clone()));
-                ui.horizontal(|ui| {
-                    let row = ui
-                        .allocate_ui(egui::vec2(width, 20.0), |ui| {
-                            ui.set_min_width(width);
-                            ui.selectable_label(picked, &model.name)
-                        })
-                        .inner;
-                    if row.clicked() {
-                        clicked = Some((model.name.clone(), false));
-                    }
-                    if row.double_clicked() {
-                        clicked = Some((model.name.clone(), true));
-                    }
-                    ui.allocate_ui(egui::vec2(90.0, 20.0), |ui| {
-                        ui.set_min_width(90.0);
-                        ui.label(model.kind.single());
-                    });
-                    ui.label(egui::RichText::new(source(model)).weak());
-                });
+                let detail = format!("{}  ·  {}", model.kind.single(), source(model));
+                let row = theme::row(ui, picked, &model.name, &detail);
+                if row.clicked() {
+                    clicked = Some((model.name.clone(), false));
+                }
+                if row.double_clicked() {
+                    clicked = Some((model.name.clone(), true));
+                }
             }
-        });
+        },
+    );
     if let Some((name, now)) = clicked {
         picker.model = Some((game, name));
         picker.view_model |= now;
@@ -960,42 +1040,23 @@ fn import_model(
 /// The model projects, in the left panel while the Models tab is shown:
 /// the one clicked, if any.
 fn model_project_list(ui: &mut egui::Ui, picker: &Picker) -> Option<String> {
-    ui.heading("Model projects");
+    theme::section(ui, "Model projects");
     if picker.model_projects.is_empty() {
         ui.label(
-            "No model projects yet. Import an FBX file, then create a project in the model \
-             viewer.",
+            egui::RichText::new(
+                "No model projects yet. Import an FBX file, then create a project in the \
+                 model viewer.",
+            )
+            .color(theme::TEXT_DIM),
         );
     }
     let mut clicked = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
         for project in &picker.model_projects {
             let source = project.source.rsplit('/').next().unwrap_or(&project.source);
-            let mut text = egui::text::LayoutJob::default();
-            text.append(
-                &project.name,
-                0.0,
-                egui::TextFormat {
-                    font_id: egui::FontId::proportional(15.0),
-                    color: ui.visuals().strong_text_color(),
-                    ..Default::default()
-                },
-            );
-            text.append(
-                &format!("\n{source}, scale ×{:.3}", project.adjust.scale),
-                0.0,
-                egui::TextFormat {
-                    font_id: egui::FontId::proportional(12.0),
-                    color: ui.visuals().weak_text_color(),
-                    ..Default::default()
-                },
-            );
-            let row = ui.add(
-                egui::Button::new(text)
-                    .wrap_mode(egui::TextWrapMode::Wrap)
-                    .min_size(egui::vec2(ui.available_width(), 0.0)),
-            );
-            if row.clicked() {
+            let under = format!("{source}  ·  scale ×{:.3}", project.adjust.scale);
+            if theme::card_row(ui, &project.name, &under).clicked() {
                 clicked = Some(project.name.clone());
             }
         }
@@ -1003,12 +1064,39 @@ fn model_project_list(ui: &mut egui::Ui, picker: &Picker) -> Option<String> {
     clicked
 }
 
-/// The Models tab's bottom bar: Import FBX, the model selected, where it is
-/// from, and Open.
+/// The Models tab's bottom bar: the model selected and where it is from,
+/// then Import FBX and Open.
 fn model_bar(ui: &mut egui::Ui, picker: &mut Picker) {
-    ui.horizontal(|ui| {
+    let found = selected_model(picker);
+    match found {
+        Some((game, model)) => {
+            ui.label(egui::RichText::new(&model.name).strong());
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}  ·  {}  ·  {}",
+                    game_label(game),
+                    model.kind.single(),
+                    source(model)
+                ))
+                .color(theme::TEXT_DIM),
+            );
+        }
+        None => {
+            ui.label(egui::RichText::new("No model selected").color(theme::TEXT_DIM));
+        }
+    }
+    if let Some(message) = &picker.message {
+        ui.label(egui::RichText::new(message).color(theme::TEXT_DIM));
+    }
+    let ready = found.is_some();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let open = ui
+            .add_enabled(ready, theme::primary_button("Open"))
+            .on_hover_text("Open the model in the model viewer (double-click a model).")
+            .on_disabled_hover_text("Select a model first.")
+            .clicked();
         if ui
-            .button("Import FBX")
+            .button("Import FBX…")
             .on_hover_text("Open an FBX model made in another program in the model viewer.")
             .clicked()
         {
@@ -1017,29 +1105,6 @@ fn model_bar(ui: &mut egui::Ui, picker: &mut Picker) {
                 .add_filter("FBX model", &["fbx"])
                 .pick_file()
                 .map(|path| path.display().to_string());
-        }
-        ui.separator();
-        let found = selected_model(picker);
-        let open = ui
-            .add_enabled(found.is_some(), egui::Button::new("Open"))
-            .on_hover_text("Open the model in the model viewer (double-click a row).");
-        let open = open.clicked();
-        ui.separator();
-        match found {
-            Some((game, model)) => {
-                ui.label(format!("{} {}", game_label(game), model.name));
-                ui.separator();
-                ui.label(model.kind.single());
-                ui.separator();
-                ui.label(source(model));
-            }
-            None => {
-                ui.label("No model selected");
-            }
-        }
-        if let Some(message) = &picker.message {
-            ui.separator();
-            ui.label(message);
         }
         picker.view_model |= open;
     });
@@ -1060,11 +1125,13 @@ fn link(mut picker: ResMut<Picker>, mut exit: MessageWriter<AppExit>) {
     let Some(mut link) = picker.link.take() else {
         return;
     };
+    picker.link_running = true;
     link.tick(
         &mut *picker,
         |picker, words, folder| command(picker, &mut exit, words, Some(folder)),
         live,
     );
+    picker.link_running = false;
     picker.link = Some(link);
 }
 

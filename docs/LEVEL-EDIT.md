@@ -2322,13 +2322,18 @@ folder can send the editor commands. The editor saves only on
 
 ## The editor's window
 
-- **The toolbar**, along the top, has the File menu, selects the tool
-  (Select, Move, Rotate, Scale), turns snapping on and sets its steps, and
-  has Undo, Redo, Save, Play and Audit, and the Collision and Nav switches.
-  It also names the project and says when it has changes that are not
-  saved.
+- **The menu bar**, along the top, has the File, Edit, View, Lighting,
+  Markers, Scripts and Conversations menus. Edit has Undo, Redo and Copy
+  context. View has the Collision and Nav overlays and the Items & quests
+  window. On the right, the menu bar names the project and its level, says
+  "Unsaved" when the project has changes that are not saved, and has the
+  Agent link box.
+- **The toolbar**, under the menu bar, selects the tool (Select, Move,
+  Rotate, Scale, Measure), turns snapping on and sets its steps, and has
+  Undo and Redo. On the right it has Save, Audit, the lighting that Play
+  uses, Play here and Play. It also says how far a bake or an audit is.
 - **The File menu** opens another level without starting the editor by
-  hand. "Open…" shows the picker, "Open recent" lists the other
+  hand. "Back to picker" shows the picker, "Open recent" lists the other
   projects, newest first, and "New map..." asks for a name and creates a new map
   whose light, fog and sound are this level's (a new map's own base, for a
   new map). It also saves and quits. A project is opened once in a

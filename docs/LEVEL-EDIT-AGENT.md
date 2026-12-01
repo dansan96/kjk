@@ -374,7 +374,7 @@ level commands `open GAME MODULE [PROJECT]` and `new GAME BASE NAME`.
 also takes `list [GAME]`, which writes `models.json`: every model of that
 game, or of the tab's game, with its `name`, `kind`, `level` and
 `from_mod`, and `done` saying whether the list is whole. Send `list` again
-once `done` is true in `live.json`.
+once `done` is true in `live.json`. `close` closes the picker.
 
 **The model viewer** writes `models`: the model opened first, then the
 model it is compared with, if any. Each has its `game`, `name` and

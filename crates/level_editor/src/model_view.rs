@@ -4805,8 +4805,9 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
     };
     ui.label(
         egui::RichText::new(format!(
-            "The model is bound to the body's skeleton with {weights}. It is scaled to the \
-             body's height, and the arm bones are fitted to its arms first. Metal forearm \
+            "The model is bound to the KOTOR body's or head's skeleton with {weights}. It is \
+             scaled to that model's height, and a body's arm bones are fitted to its arms \
+             first. Metal forearm \
              plates and a metal helmet stay rigid. The rigged model becomes the project's \
              source, and the old source is kept in the project's history. Turn the model to \
              face +Y first, as the KOTOR bodies face."

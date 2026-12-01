@@ -28,7 +28,10 @@
 //!    them. The written skeleton is the KOTOR body's own.
 //!
 //! A body whose head is a model of its own, such as a party member's or
-//! the player's (`p_carthbb`, `pmbbm`), is refused (`separate_head`).
+//! the player's (`p_carthbb`, `pmbbm`), is refused (`separate_head`). A
+//! head model, such as Carth's `p_carthh`, is rigged as a body is, scaled
+//! to the head's height, with no arm to fit (`is_head`). The rigged head is
+//! hung at a body's `headhook` as the game's own heads are.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -72,16 +75,20 @@ pub struct Said {
     pub vertices: usize,
     /// How many joints the creator fitted by hand (`JointFit`).
     pub hand_fitted: usize,
+    /// Whether the KOTOR model rigged on is a head (`is_head`).
+    pub head: bool,
 }
 
 impl Said {
     /// What the rig did, in sentences.
     pub fn text(&self) -> String {
+        let kind = if self.head { "head" } else { "body" };
         let mut said = format!(
-            "Rigged on {}. The model was scaled by {:.3} to the body's height of {:.2} m.",
+            "Rigged on {}. The model was scaled by {:.3} to the {kind}'s height of {:.2} m.",
             self.body, self.scale, self.height
         );
         match self.arms {
+            _ if self.head => {}
             [Some(right), Some(left)] if right < LEAST_TURN && left < LEAST_TURN => said
                 .push_str(" The arms lay along the arm bones already, so no arm bone was turned."),
             [Some(right), Some(left)] => said.push_str(&format!(
@@ -136,6 +143,24 @@ const TIP_SHARE: f32 = 0.066;
 const MOST_BONES: usize = 4;
 /// The node a body with a separate head hangs that head at.
 const HEAD_HOOK: &str = "headhook";
+
+/// Whether `model` is a KOTOR head model, such as Carth's `p_carthh`: a
+/// skin with weight on the head's bone, no `headhook` to hang a head at,
+/// and no arms. The game hangs it at a body's `headhook`.
+pub fn is_head(model: &ModelIr) -> bool {
+    let named =
+        |name: &str| (model.nodes.iter()).position(|node| node.name.eq_ignore_ascii_case(name));
+    let weighted_head = named(HEAD).is_some_and(|head| {
+        (model.meshes.iter().filter_map(|mesh| mesh.skin.as_ref())).any(|skin| {
+            (skin.vertex_joints.iter().zip(&skin.vertex_weights)).any(|(joints, weights)| {
+                (0..4).any(|slot| {
+                    weights[slot] > 0.0 && skin.joints.get(usize::from(joints[slot])) == Some(&head)
+                })
+            })
+        })
+    });
+    weighted_head && named(HEAD_HOOK).is_none() && named(ARMS[0].0).is_none()
+}
 
 /// Why a body with a separate head model is not rigged.
 pub fn separate_head(body: &str) -> String {
@@ -721,6 +746,7 @@ pub fn rigged_files(
     let rig = Rig {
         nodes,
         supermodel: body.supermodel.clone(),
+        animation_root: crate::fbx::animation_root_name(body),
         meshes: rig_meshes,
     };
     let files = crate::fbx::project_files_with(project, Some(&rig))?;
@@ -734,6 +760,7 @@ pub fn rigged_files(
         rigid,
         vertices,
         hand_fitted,
+        head: is_head(body),
     };
     Ok((files, said))
 }

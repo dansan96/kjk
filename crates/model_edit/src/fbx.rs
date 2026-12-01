@@ -313,6 +313,29 @@ pub const NODE_ROLE: &str = "node";
 /// supermodel, the model its animations come from (`s_female02` for K1's
 /// Sith trooper), so a body rigged on it can name the same one.
 pub const SUPERMODEL: &str = "kjk_supermodel";
+/// The custom property on a KOTOR model's own node that names its
+/// animation root, the node from which down the model takes its
+/// supermodel's clip keys: `cutscenedummy` on K1's bodies, `neck_g` on
+/// their heads. A head takes no keys above its neck, as it hangs on a body
+/// that moves already.
+pub const ANIMATION_ROOT: &str = "kjk_animation_root";
+
+/// The name of `model`'s animation root: its highest animated node, where
+/// there is one such node.
+pub fn animation_root_name(model: &ModelIr) -> Option<String> {
+    let tops: Vec<&str> = (model.nodes.iter())
+        .filter(|node| node.animated)
+        .filter(|node| {
+            node.parent
+                .is_none_or(|parent| !model.nodes[parent].animated)
+        })
+        .map(|node| node.name.as_str())
+        .collect();
+    match tops.as_slice() {
+        [top] => Some(top.to_string()),
+        _ => None,
+    }
+}
 /// The custom properties of a mesh's KOTOR settings: its self-illumination
 /// color (three numbers from 0 to 1, as text), its transparency hint, whether
 /// it casts a shadow (1 or 0), and its alpha.
@@ -1174,7 +1197,8 @@ fn model_files(
             });
         }
     }
-    mark_skeleton(&mut scene, model.supermodel.as_deref());
+    let root = animation_root_name(model);
+    mark_skeleton(&mut scene, (model.supermodel.as_deref(), root.as_deref()));
     files.insert(0, (model_file(&model.name), scene.fbx()));
     Ok(files)
 }
@@ -1185,7 +1209,7 @@ fn model_files(
 /// name their hooks, is a hook. Any other empty node that is no bone is
 /// marked as a node of its own, so a skeleton read back keeps it under its
 /// bone. The model's own node names the `supermodel`, if there is one.
-fn mark_skeleton(scene: &mut Scene, supermodel: Option<&str>) {
+fn mark_skeleton(scene: &mut Scene, (supermodel, animation_root): (Option<&str>, Option<&str>)) {
     let mut bones = vec![false; scene.nodes.len()];
     for node in &scene.nodes {
         for &(bone, _) in node.mesh.iter().flat_map(|mesh| &mesh.skin) {
@@ -1214,6 +1238,12 @@ fn mark_skeleton(scene: &mut Scene, supermodel: Option<&str>) {
         root.custom
             .push((SUPERMODEL.to_string(), Custom::Text(supermodel.to_string())));
     }
+    if let (Some(root), Some(animation_root)) = (scene.nodes.first_mut(), animation_root) {
+        root.custom.push((
+            ANIMATION_ROOT.to_string(),
+            Custom::Text(animation_root.to_string()),
+        ));
+    }
 }
 
 /// A model project as FBX, with its textures and maps as PNG files: each
@@ -1237,6 +1267,9 @@ pub struct Rig {
     pub nodes: Vec<RigNode>,
     /// The supermodel the skeleton's clips come from.
     pub supermodel: Option<String>,
+    /// The node from which down the clips' keys are taken
+    /// (`ANIMATION_ROOT`).
+    pub animation_root: Option<String>,
     /// For each mesh of the project's source, in order: its vertices and
     /// normals in the project's space, and the bones that move them, each
     /// an index into `nodes` with its vertices and their weights.
@@ -1384,7 +1417,10 @@ pub fn project_files_with(
         });
     }
     if let Some(rig) = rig {
-        mark_skeleton(&mut scene, rig.supermodel.as_deref());
+        mark_skeleton(
+            &mut scene,
+            (rig.supermodel.as_deref(), rig.animation_root.as_deref()),
+        );
         files.insert(0, (project_file(&project.name), scene.fbx()));
         return Ok(files);
     }

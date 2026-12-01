@@ -55,6 +55,10 @@ pub struct Imported {
     /// The supermodel kjk's FBX export named on a KOTOR model's node
     /// (`fbx::SUPERMODEL`), which a body rigged on it keeps.
     pub supermodel: Option<String>,
+    /// The animation root kjk's FBX export named on a KOTOR model's node
+    /// (`fbx::ANIMATION_ROOT`). The model's nodes are animated from it
+    /// down, and no others.
+    pub animation_root: Option<String>,
 }
 
 /// What the file says about itself.
@@ -340,9 +344,13 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         || "imported".to_string(),
         |stem| stem.to_string_lossy().into_owned(),
     );
+    let animation_root = (scene.nodes.iter())
+        .filter_map(|node| node.element.props.find_prop(fbx::ANIMATION_ROOT))
+        .map(|prop| prop.value_str.as_ref().to_string())
+        .find(|name| !name.is_empty());
     let settings = &scene.settings;
     let creator: &str = scene.metadata.creator.as_ref();
-    Ok(Imported {
+    Ok(animated_from_root(Imported {
         model: ModelIr {
             name: stem.clone(),
             supermodel: None,
@@ -380,7 +388,38 @@ pub fn import(path: &Path) -> Result<Imported, String> {
             .filter_map(|node| node.element.props.find_prop(fbx::SUPERMODEL))
             .map(|prop| prop.value_str.as_ref().to_string())
             .find(|name| !name.is_empty()),
-    })
+        animation_root,
+    }))
+}
+
+/// `imported` with only its animation root and the nodes under it
+/// animated, where the file names a root that is one of its nodes. A head
+/// rigged on a KOTOR head so takes no clip keys above its neck.
+fn animated_from_root(mut imported: Imported) -> Imported {
+    let nodes = &mut imported.model.nodes;
+    let Some(root) = (imported.animation_root.as_ref()).and_then(|name| {
+        nodes
+            .iter()
+            .position(|node| node.name.eq_ignore_ascii_case(name))
+    }) else {
+        return imported;
+    };
+    let under: Vec<bool> = (0..nodes.len())
+        .map(|index| {
+            let mut at = Some(index);
+            while let Some(node) = at {
+                if node == root {
+                    return true;
+                }
+                at = nodes[node].parent;
+            }
+            false
+        })
+        .collect();
+    for (node, under) in nodes.iter_mut().zip(under) {
+        node.animated = under;
+    }
+    imported
 }
 
 /// The triangles of one material's faces of `mesh`, in the model's space.

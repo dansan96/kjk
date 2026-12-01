@@ -398,8 +398,8 @@ original games cannot load it.
 - **Supermodel** is for a body: the model its animations come from, such
   as `s_female02` for K1's Sith trooper. Left empty, the export takes the
   one the source names. kjk's FBX export of a KOTOR body names its
-  supermodel (`kjk_supermodel`), and a body rigged on it in Blender keeps
-  that name.
+  supermodel (`kjk_supermodel`) and the node it takes its clips from
+  (`kjk_animation_root`), and a body rigged on it in Blender keeps both.
 - **KOTOR shine** makes metal shine in the original look, for players
   without PBR. The material's metallic map becomes the color texture's
   alpha, one minus it, and a TXI names the games' `cm_baremetal`
@@ -594,6 +594,19 @@ has 107 such bodies and TSL has 123. The rig refuses them and says why. A
 model with its own head would show two heads on such a body, and it
 would be scaled to the body's height without its head. Bodies with a
 separate head cannot be rigged yet.
+
+A head can be rigged too. Rig it on one of the games' head models, such
+as Carth's head `p_carthh` or a player's head (`pmhc01`). The new head is
+scaled to that head's height, and placed so that its bottom stands where
+the KOTOR head's bottom stands. It is bound to the head's own bones: the
+neck, the head, and the face's bones for the brows, eyes, nose, mouth,
+jaw and tongue, which the talking clips move. There are no arms to fit.
+The rigged head takes the clips' keys from its neck down
+(`kjk_animation_root`), as the games' heads do, since it hangs on a body
+that moves already. To check it, hang it on a body in the Compare section,
+beside the KOTOR head on the same body, and play a talking clip such as
+`tlknorm` or `tlklaugh`. Exported under a head's name, such as
+`p_carthh`, it replaces that head wherever the game hangs it.
 
 After a rig, check the model in the Pose section beside the body it was
 rigged on, with the Bones shown:

@@ -272,7 +272,10 @@ pub fn files(
                 name,
                 &supermodel,
                 &nodes,
-                Some(animation_root(&imported.model)),
+                Some(animation_root(
+                    &imported.model,
+                    imported.animation_root.as_deref(),
+                )),
             )
         }
         None => fmt_odyssey::mdl::written_with_hooks(name, &meshes, &hooks),
@@ -363,7 +366,12 @@ pub fn write(
 /// The node of `model` a body's clips animate from down: the highest
 /// animated node (a bone, or a node over the bones), K1's `cutscenedummy`.
 /// The model's own node where there is no one such node.
-fn animation_root(model: &ModelIr) -> usize {
+fn animation_root(model: &ModelIr, named: Option<&str>) -> usize {
+    if let Some(found) = named
+        .and_then(|name| (model.nodes.iter()).position(|node| node.name.eq_ignore_ascii_case(name)))
+    {
+        return found;
+    }
     let tops: Vec<usize> = (model.nodes.iter().enumerate())
         .filter(|(_, node)| node.animated)
         .filter(|(_, node)| {

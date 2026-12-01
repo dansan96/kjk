@@ -779,6 +779,16 @@ pub struct ModelView {
     guns: BTreeMap<&'static str, Part>,
     /// Whether the bones of each body shown are drawn (`bones on`).
     show_bones: bool,
+    /// The KOTOR clip each body shown plays, by name (`clip NAME`), while
+    /// one does.
+    clip: Option<String>,
+    /// Whether the clip runs (`clip play`), or stands at `clip_time`.
+    clip_playing: bool,
+    /// Where the clip is (seconds from its start).
+    clip_time: f32,
+    /// Each body's clips, by `body_key`, read the first time
+    /// (`kjk_game::viewer::chain_clips`).
+    clips: BTreeMap<String, Vec<std::sync::Arc<asset_odyssey::anim::AnimationIr>>>,
     /// The bones of each body shown, as it is shown now (`bones_of`).
     bones: Vec<Bones>,
     /// What the next click on the model sets, while the viewer waits for
@@ -970,6 +980,10 @@ pub fn open(
         posers: BTreeMap::new(),
         guns: BTreeMap::new(),
         show_bones: false,
+        clip: None,
+        clip_playing: false,
+        clip_time: 0.0,
+        clips: BTreeMap::new(),
         bones: Vec::new(),
         picking: None,
         camera: None,
@@ -1000,6 +1014,9 @@ pub fn open(
         view.scale_typed = view.parts[at].adjust.scale;
     }
     view.load_export();
+    if let Err(why) = view.read_clips() {
+        view.message = Some(format!("Failed to read the clips: {why}"));
+    }
     let scene = view.compose();
     view.bones = bones_of(&scene);
     view.shown = Facts::of(&scene);
@@ -1068,6 +1085,9 @@ impl ModelView {
                 }
                 scene.models.push(placed);
             }
+            if let Some(clip) = self.clip_of(at) {
+                scene.models[first_model].clip = Some(clip);
+            }
             if let Some(Some(locals)) = self.posed.get(at) {
                 let body = &mut scene.models[first_model];
                 for (node, (place, turn)) in body.ir.nodes.iter_mut().zip(locals) {
@@ -1125,6 +1145,9 @@ impl ModelView {
     /// moves it after this one in the same turn keeps its place.
     fn recompose(&mut self) {
         self.markers_stale = true;
+        if let Err(why) = self.read_clips() {
+            self.message = Some(format!("Failed to read the clips: {why}"));
+        }
         if let Err(why) = self.pose_held() {
             self.message = Some(format!("Failed to pose the character: {why}"));
             self.hold = None;
@@ -2280,7 +2303,7 @@ impl ModelView {
             return Vec::new();
         };
         let part = &self.parts[at];
-        if !self.posed.is_empty() {
+        if !self.posed.is_empty() || self.clip.is_some() {
             // The hooks stand where the body has them at rest.
             return Vec::new();
         }
@@ -2390,6 +2413,105 @@ impl ModelView {
         Ok(())
     }
 
+    /// Each body shown has its clips read, the first time it is shown
+    /// (`kjk_game::viewer::chain_clips`): its own and its supermodels'. A
+    /// body from a file reads its supermodels from the Rig section's game.
+    fn read_clips(&mut self) -> Result<(), String> {
+        let mut discovery = None;
+        for at in 0..self.parts.len() {
+            let part = &self.parts[at];
+            let key = body_key(part);
+            let Some(placed) = (part.scene.models.first())
+                .filter(|placed| model_edit::export::is_body(&placed.ir))
+            else {
+                continue;
+            };
+            if self.clips.contains_key(&key) {
+                continue;
+            }
+            let game = match part.from {
+                From::Game(game @ (Game::Kotor1 | Game::Kotor2)) => game,
+                _ => self.rig_game,
+            };
+            let discovery = discovery.get_or_insert_with(kjk_game::discover);
+            let resolver = kjk_game::viewer::resolver(discovery, game, None)?;
+            let clips = kjk_game::viewer::chain_clips(&resolver, &placed.ir)?;
+            self.clips.insert(key, clips);
+        }
+        Ok(())
+    }
+
+    /// The clip the body at `at` plays: the chosen clip, if its chain has
+    /// one of that name. None while a body is posed.
+    fn clip_of(&self, at: usize) -> Option<std::sync::Arc<asset_odyssey::anim::AnimationIr>> {
+        let name = self.clip.as_ref()?;
+        if self.hold.is_some() {
+            return None;
+        }
+        let part = self.parts.get(at)?;
+        (self.clips.get(&body_key(part))?.iter())
+            .find(|clip| clip.name.eq_ignore_ascii_case(name))
+            .cloned()
+    }
+
+    /// The first body's clips, or none.
+    fn first_clips(&self) -> &[std::sync::Arc<asset_odyssey::anim::AnimationIr>] {
+        (self.parts.first())
+            .and_then(|part| self.clips.get(&body_key(part)))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The chosen clip's length (seconds), from the first body that has it.
+    fn clip_length(&self) -> Option<f32> {
+        (0..self.parts.len())
+            .find_map(|at| self.clip_of(at))
+            .map(|clip| clip.length)
+    }
+
+    /// The `clip` command: `clip NAME` plays the KOTOR clip of that name on
+    /// each body shown that has it, in a loop, and lets go of a pose.
+    /// `clip off` stops, `clip pause` and `clip play` stop and start the
+    /// clip where it is, and `clip at SECONDS` stands it at that time.
+    fn clip_command(&mut self, words: &[&str]) -> Result<(), String> {
+        match words {
+            ["off"] => {
+                if self.clip.take().is_some() {
+                    self.recompose_in_place();
+                }
+            }
+            ["play"] => {
+                self.clip.as_ref().ok_or("No clip is chosen.")?;
+                self.clip_playing = true;
+            }
+            ["pause"] => self.clip_playing = false,
+            ["at", seconds] => {
+                let seconds = (seconds.parse::<f32>().ok())
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .ok_or(format!("{seconds} is not a time"))?;
+                let length = self.clip_length().ok_or("No clip is chosen.")?;
+                self.clip_time = seconds.min(length);
+                self.clip_playing = false;
+            }
+            [name] => {
+                let found = (self.first_clips().iter())
+                    .chain(self.clips.values().flatten())
+                    .find(|clip| clip.name.eq_ignore_ascii_case(name))
+                    .map(|clip| clip.name.clone())
+                    .ok_or(format!("No body shown has a clip named {name}."))?;
+                self.clip = Some(found);
+                self.clip_time = 0.0;
+                self.clip_playing = true;
+                if self.hold.take().is_some() {
+                    self.recompose();
+                } else {
+                    self.recompose_in_place();
+                }
+            }
+            _ => return Err("clip: give a clip's name, off, play, pause or at SECONDS".into()),
+        }
+        Ok(())
+    }
+
     /// The `bones` command: `bones on` draws the bones of each body shown,
     /// and `bones off` stops.
     fn bones_command(&mut self, words: &[&str]) -> Result<(), String> {
@@ -2482,6 +2604,7 @@ impl ModelView {
             },
         };
         self.hold = Some((grip, stance));
+        self.clip = None;
         self.message = None;
         self.recompose();
         match self.hold {
@@ -2552,6 +2675,8 @@ pub fn install(app: &mut App, mut view: ModelView, headless: bool) {
                 hook_markers,
                 pick_clicks,
                 joint_clicks,
+                clip_clock,
+                follow_bones,
                 gizmo_keys,
                 drag_model,
                 orbit,
@@ -3170,6 +3295,57 @@ fn pick_clicks(
     }
 }
 
+/// The chosen clip's clock: it runs while the clip plays, and every body's
+/// clip is held at it (`console::AnimationTime`, which the scene's clips
+/// are posed by). With no clip, the scene runs with the clock again.
+fn clip_clock(
+    mut view: ResMut<ModelView>,
+    time: Res<Time>,
+    mut held: ResMut<console::AnimationTime>,
+) {
+    if view.clip.is_none() {
+        if held.0.is_some() {
+            held.0 = None;
+        }
+        return;
+    }
+    if view.clip_playing {
+        let length = view.clip_length().unwrap_or(0.0);
+        let now = view.clip_time + time.delta_secs();
+        view.clip_time = if length > 0.0 { now % length } else { 0.0 };
+    }
+    held.0 = Some(view.clip_time);
+}
+
+/// While a clip plays, each body's bones are read from where the clip has
+/// put its nodes, so the Bones follow the clip.
+fn follow_bones(
+    mut view: ResMut<ModelView>,
+    models: Query<&SceneModel>,
+    globals: Query<&GlobalTransform>,
+) {
+    let playing = view.clip.is_some() && view.hold.is_none();
+    let to_game = game_to_bevy().inverse();
+    for bones in &mut view.bones {
+        bones.live = None;
+        if !playing {
+            continue;
+        }
+        let Some(model) = models.iter().find(|model| model.index == bones.index) else {
+            continue;
+        };
+        bones.live = Some(
+            (model.nodes.iter())
+                .map(|&node| {
+                    globals
+                        .get(node)
+                        .map_or(Vec3::ZERO, |global| to_game * global.translation())
+                })
+                .collect(),
+        );
+    }
+}
+
 /// While the bones are shown: a click (the left button pressed and let go
 /// within `CLICK_MOST` pixels) within `JOINT_NEAR` pixels of a joint of
 /// the first model's bones picks that joint for the gizmo, and a click
@@ -3328,6 +3504,7 @@ fn command(
         }
         ["hold", rest @ ..] => view.hold_command(rest)?,
         ["bones", rest @ ..] => view.bones_command(rest)?,
+        ["clip", rest @ ..] => view.clip_command(rest)?,
         ["rig", rest @ ..] => view.rig_command(rest)?,
         ["joint", rest @ ..] => return view.joint_command(rest),
         ["pick", rest @ ..] => return view.pick_command(rest),
@@ -3659,6 +3836,7 @@ fn window(
         let done = match words.as_slice() {
             ["hold", rest @ ..] => Some(view.hold_command(rest)),
             ["bones", rest @ ..] => Some(view.bones_command(rest)),
+            ["clip", rest @ ..] => Some(view.clip_command(rest)),
             ["rig", rest @ ..] => Some(view.rig_command(rest)),
             ["joint", rest @ ..] => Some(view.joint_command(rest).map(|said| {
                 if let Some(said) = said {
@@ -3777,6 +3955,11 @@ struct Joint {
 struct Bones {
     model: String,
     first: bool,
+    /// The model's index in the scene (`SceneModel::index`).
+    index: usize,
+    /// Each node's place in game space while a clip moves it
+    /// (`follow_bones`), or none.
+    live: Option<Vec<Vec3>>,
     place: Mat4,
     nodes: Vec<asset_odyssey::model::NodeIr>,
     worlds: Vec<Mat4>,
@@ -3787,6 +3970,15 @@ impl Bones {
     /// Each joint where it stands with `fits` (`model_edit::rig::
     /// fitted_worlds`), in game space.
     fn joints(&self, fits: &[JointFit]) -> Vec<Joint> {
+        if let Some(live) = &self.live {
+            return (self.joints.iter())
+                .map(|&(node, parent)| Joint {
+                    name: self.nodes[node].name.clone(),
+                    at: live.get(node).copied().unwrap_or(Vec3::ZERO),
+                    parent,
+                })
+                .collect();
+        }
         let worlds = match fits.is_empty() {
             true => self.worlds.clone(),
             false => model_edit::rig::fitted_worlds(&self.nodes, &self.worlds, fits),
@@ -3873,6 +4065,8 @@ fn bones_of(scene: &LoadedScene) -> Vec<Bones> {
         all.push(Bones {
             model: ir.name.clone(),
             first: index == 0,
+            index,
+            live: None,
             place: kjk_game::scene::placement(placed),
             nodes: ir.nodes.clone(),
             worlds,
@@ -4071,6 +4265,9 @@ fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>
         };
         ui.label(egui::RichText::new(said).weak());
     }
+    if !view.first_clips().is_empty() {
+        clip_controls(ui, view, asked);
+    }
     if !view.bones.is_empty() {
         let mut on = view.show_bones;
         if ui
@@ -4083,6 +4280,53 @@ fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>
             .changed()
         {
             asked.push(format!("bones {}", if on { "on" } else { "off" }));
+        }
+    }
+}
+
+/// The Pose section's clip controls: the first body's KOTOR clips to choose
+/// from, Play and Pause, and the clip's time. Each asks for the `clip`
+/// command an agent would send, into `asked`.
+fn clip_controls(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
+    ui.horizontal(|ui| {
+        ui.label("Clip");
+        let shown = view.clip.clone().unwrap_or_else(|| "None".to_string());
+        egui::ComboBox::from_id_salt("clip")
+            .selected_text(shown)
+            .width(170.0)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(view.clip.is_none(), "None").clicked() {
+                    asked.push("clip off".to_string());
+                }
+                for clip in view.first_clips() {
+                    let chosen = view.clip.as_deref() == Some(clip.name.as_str());
+                    let label = format!("{}   {:.1} s", clip.name, clip.length);
+                    if ui.selectable_label(chosen, label).clicked() && !chosen {
+                        asked.push(format!("clip {}", clip.name));
+                    }
+                }
+            });
+        if view.clip.is_some() {
+            let (label, word) = match view.clip_playing {
+                true => ("Pause", "pause"),
+                false => ("Play", "play"),
+            };
+            if ui.button(label).clicked() {
+                asked.push(format!("clip {word}"));
+            }
+        }
+    });
+    if let Some(length) = view.clip_length().filter(|length| *length > 0.0) {
+        let mut at = view.clip_time;
+        let slider = egui::Slider::new(&mut at, 0.0..=length)
+            .suffix(" s")
+            .max_decimals(2);
+        if ui
+            .add(slider)
+            .on_hover_text("Stand the clip at this time.")
+            .changed()
+        {
+            asked.push(format!("clip at {at:.3}"));
         }
     }
 }
@@ -4887,6 +5131,15 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "gizmo": { "tool": GizmoTool::word(view.gizmo_tool), "snap": view.snapping },
             "undo": view.undo.len(),
             "exporting": view.exporting.is_some(),
+            "clip": {
+                "name": view.clip,
+                "playing": view.clip_playing,
+                "at": view.clip_time,
+                "length": view.clip_length(),
+                "clips": view.first_clips().iter()
+                    .map(|clip| serde_json::json!({"name": clip.name, "length": clip.length}))
+                    .collect::<Vec<_>>(),
+            },
             "rig": {
                 "running": view.rigging.is_some(),
                 "game": view.rig_game.key(),

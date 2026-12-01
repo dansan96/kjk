@@ -3415,6 +3415,33 @@ pub fn clip(
     Ok(None)
 }
 
+/// Every clip `model` can play, for the model viewer's Clip list: its own
+/// clips, then each supermodel's down its chain (`next_supermodel`). The
+/// first clip of each name is kept, as `clip` finds it. Sorted by name.
+pub fn chain_clips(resolver: &Resolver, model: &ModelIr) -> Result<Vec<Arc<AnimationIr>>, String> {
+    let mut cache = BTreeMap::new();
+    let mut clips: Vec<Arc<AnimationIr>> = Vec::new();
+    let add = |from: &ModelIr, clips: &mut Vec<Arc<AnimationIr>>| {
+        for animation in &from.animations {
+            if !clips.iter().any(|known| known.name == animation.name) {
+                clips.push(Arc::new(animation.clone()));
+            }
+        }
+    };
+    add(model, &mut clips);
+    let mut seen = vec![model.name.to_ascii_lowercase()];
+    let mut next = next_supermodel(model, &mut seen);
+    while let Some(name) = next {
+        let Some(parent) = read_into(&mut cache, resolver, &name)? else {
+            break;
+        };
+        add(parent, &mut clips);
+        next = next_supermodel(parent, &mut seen);
+    }
+    clips.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(clips)
+}
+
 const REST_TURN_TOLERANCE_DEGREES: f32 = 20.0;
 
 /// A clip keys absolute turns, so it only suits a body that rests as its

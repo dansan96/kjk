@@ -403,7 +403,11 @@ bodies are posed. `bones` says whether the bones are drawn (`shown`), and
 lists each body shown (`models`): its `model` name, whether it is the
 first model (`first`), and its `joints`. Each joint has its `name`, its
 place (`at`, in meters, as it is shown now) and the joint it hangs from
-(`parent`). The first model's joints stand where their fits put them.
+(`parent`). The first model's joints stand where their fits put them,
+and every body's joints stand where a clip puts them while it plays.
+`clip` gives the chosen clip's `name`, whether it is `playing`, where it
+is (`at`, seconds) and its `length`, and lists the first body's `clips`,
+each with its `name` and `length`.
 `bones` also names the picked joint (`joint`), and lists the project's
 fits (`fits`), each with its `joint`, its `turn` (a quaternion, x y z w),
 its `offset` (meters) and its `scale`. `rig` says whether a rig is
@@ -522,6 +526,12 @@ weight. While a body is posed, `pick` is refused and `hooks` is empty.
 `bones on` draws the bones of each body shown, and `bones off` hides
 them. The first model's bones are yellow, a compared model's cyan, and
 they follow the pose.
+
+`clip NAME` plays the KOTOR clip of that name in a loop, on every body
+shown that has it (its own clips and its supermodels'). It lets go of a
+pose, and `hold` stops the clip. `clip pause` and `clip play` stop and
+start it where it is, `clip at SECONDS` stands it at that time, and `clip
+off` stops it. The bones follow the clip.
 
 `rig [k1|tsl] BODY [own]` binds the first model, a model project's, to the
 skeleton of the KOTOR body `BODY`, such as `rig k1 n_sithsoldier`. The

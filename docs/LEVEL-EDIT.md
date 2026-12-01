@@ -256,6 +256,23 @@ model's bones are yellow, and a compared model's bones are cyan. The
 bones follow the pose. In a script, `edit bones on` and `edit bones off`
 show and hide them.
 
+The Clip list plays one of a body's own KOTOR clips, such as `walk`,
+`run`, `pause1` or `die`, in a loop. The list holds the first body's
+clips: its own, and those of its supermodels, which is where a KOTOR body
+gets its clips. A body from a file reads its supermodels from the game
+chosen in the Rig section. Every body shown that has a clip of that name
+plays it at the same time, so a new body and the KOTOR body it was rigged
+on move side by side. Pause stops the clip where it is, and Play starts it
+again. The slider stands the clip at a time. Choosing a clip lets go of
+a pose, and choosing a pose stops the clip. The bones follow the clip,
+and the hooks are not marked while it plays. In play, kjk moves a
+humanoid with Jedi Academy's animations, and uses its KOTOR clips for its
+fingers, for scripted animations and in conversations. A creature that is
+not a humanoid, such as a droid, plays its KOTOR clips all the time. In a
+script, `edit clip walk` plays a clip, `edit clip pause`, `edit clip play`
+and `edit clip at 0.4` stop, start and stand it, and `edit clip off` stops
+it.
+
 A second model can be shown with the first to compare them. The panel's
 Compare section picks its game, KOTOR 1, KOTOR 2 or Jedi Academy, and
 takes its name. As a name is typed, the section suggests up to 12 models

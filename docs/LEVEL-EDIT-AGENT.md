@@ -391,6 +391,7 @@ w), and the point of the file's model, in meters, that is its `origin`.
 The sizes and boxes are of the model as adjusted. `hooks` lists a model
 from a file's hooks, each with its `name` and its `point` as the model is
 shown.
+Each model in `models` gives the body it hangs on (`hung_on`), or null.
 `layout` is `side` or `overlay`. `grips` lists each compared game
 model's origin, with its `name` (`grip of` and the model's name for a
 KOTOR weapon, `origin of` for any other) and where it is shown (`at`, in
@@ -421,7 +422,11 @@ viewer's last message.
 
 The viewer takes `compare GAME MODEL [LEVEL]` (adds a model to those
 shown, up to 8 models in all; `compare fbx PATH` for a file),
-`uncompare NAME` (removes the last compared model of that name),
+`uncompare NAME` (removes the last compared model of that name, or the
+model of that number in the list, the first as 1),
+`hang MODEL on BODY` (hangs a model at a body's `headhook`, as the game
+hangs a head; each named by its number in the list or by its name, the
+last of that name), `unhang MODEL` (stands it on its own again),
 `uncompare` (removes every model but the first), `layout side` or `layout
 overlay`, `frame` (the camera frames everything shown), `orbit YAW PITCH
 [DISTANCE]`, `target X Y Z` (the camera turns around that point, in

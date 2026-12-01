@@ -299,7 +299,21 @@ With more models, each value gives its ratio to the first model's when
 the pointer rests on it. The Compare section lists the models compared
 with the first, each with a Remove button, and Remove all stops showing
 every model but the first. A ninth model is refused until one is
-removed. Every body shown is posed, plays a clip and draws its bones, as
+removed. Each model is numbered in the list, the first as 1.
+
+A head can be hung on a body, as the game hangs a head on a body with a
+separate head model, such as Carth's head `p_carthh` on his body
+`p_carthbb`. The Compare section has a "Hang ... on" choice for each model
+that is no body, with every body shown that has a `headhook` node. A hung
+head stands at that body's `headhook`, leaves the row, and its place in
+the list says "On the headhook of" and the body's name. It follows the
+body's pose and motion, and it plays the body's clip on its own neck and
+face. So bodies and heads can be tried on each other: Carth's body with
+Carth's head beside a new armor with a new head, or the new armor with
+Carth's own head. A model from a file can be hung too, so a new head is
+fitted on a game body, and its Adjust section still moves it, at the
+`headhook`. A model with its own head, such as K1's Sith trooper, has a
+`headhook` too, so a head hung on it shows on top of its own. Every body shown is posed, plays a clip and draws its bones, as
 the first does. A model that fails to load leaves what is shown as it
 was, and the panel says why. When both models name a texture of the same name but
 come from different games or files, each is drawn with its own texture.

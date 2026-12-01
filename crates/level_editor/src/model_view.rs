@@ -333,6 +333,9 @@ struct Part {
     /// A model from a file: its hooks, each a name and a point of the model
     /// as read, so it moves with the model as the adjustment changes.
     hooks: Vec<(String, Vec3)>,
+    /// The body this model hangs on, as a head hangs at its body's
+    /// `headhook` (an index into `ModelView::parts`), while it hangs.
+    hung_on: Option<usize>,
 }
 
 impl Part {
@@ -418,6 +421,7 @@ impl Part {
             texture_files: Vec::new(),
             project: None,
             hooks: Vec::new(),
+            hung_on: None,
         })
     }
 
@@ -462,6 +466,7 @@ impl Part {
             hooks: (imported.hooks.iter())
                 .map(|(name, point)| (name.clone(), Vec3::from_array(*point)))
                 .collect(),
+            hung_on: None,
         })
     }
 
@@ -1048,11 +1053,19 @@ impl ModelView {
     /// each other one in a row along X, beside the one before it with a
     /// gap, or all at the origin (`Layout::Overlay`).
     fn shift(&self, at: usize) -> Vec3 {
+        if let Some(body) = self.hung_body(at) {
+            return self.shift(body) + self.headhook_world(body).w_axis.truncate();
+        }
         if at == 0 || self.layout == Layout::Overlay || at >= self.parts.len() {
             return Vec3::ZERO;
         }
+        // The models in the row: every one up to `at` that hangs on none.
+        let row: Vec<&Part> = (self.parts[..=at].iter().enumerate())
+            .filter(|(index, _)| self.hung_body(*index).is_none())
+            .map(|(_, part)| part)
+            .collect();
         let mut x = 0.0;
-        for pair in self.parts[..=at].windows(2) {
+        for pair in row.windows(2) {
             let [before, part] = pair else {
                 continue;
             };
@@ -1061,6 +1074,109 @@ impl ModelView {
             x += before.facts.max.x - part.facts.min.x + gap;
         }
         Vec3::new(x, 0.0, 0.0)
+    }
+
+    /// The body the model at `at` hangs on, while it hangs on one that is
+    /// shown and has a `headhook`.
+    fn hung_body(&self, at: usize) -> Option<usize> {
+        let body = self.parts.get(at)?.hung_on?;
+        (body != at && self.headhook_of(body).is_some()).then_some(body)
+    }
+
+    /// The `headhook` node of the body at `at`, if it has one.
+    fn headhook_of(&self, at: usize) -> Option<usize> {
+        let placed = self.parts.get(at)?.scene.models.first()?;
+        placed.ir.node_index(asset_odyssey::hooks::HEAD_HOOK)
+    }
+
+    /// Where the body at `at` has its `headhook` at rest, in its own space.
+    fn headhook_world(&self, at: usize) -> Mat4 {
+        let node = self.headhook_of(at);
+        (self.parts.get(at))
+            .and_then(|part| part.scene.models.first())
+            .zip(node)
+            .map_or(Mat4::IDENTITY, |(placed, node)| {
+                to_mat4(&placed.ir.nodes[node].world)
+            })
+    }
+
+    /// The order the parts are composed in: each in its place, but a model
+    /// that hangs on a body after the body, so the scene spawns the body's
+    /// nodes before the model hangs on one of them.
+    fn compose_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.parts.len())
+            .filter(|&at| self.hung_body(at).is_none())
+            .collect();
+        for at in 0..self.parts.len() {
+            if let Some(body) = self.hung_body(at) {
+                let after = order
+                    .iter()
+                    .position(|&known| known == body)
+                    .map_or(order.len(), |i| i + 1);
+                order.insert(after, at);
+            }
+        }
+        order
+    }
+
+    /// The model shown that `word` names: its number in the list of models
+    /// shown (1 for the first), else the last of that name.
+    fn find_part(&self, word: &str) -> Result<usize, String> {
+        if let Ok(number) = word.parse::<usize>() {
+            return (1..=self.parts.len())
+                .contains(&number)
+                .then(|| number - 1)
+                .ok_or(format!("No model is number {number}."));
+        }
+        (self.parts.iter().enumerate())
+            .rfind(|(_, part)| {
+                part.short().eq_ignore_ascii_case(word) || part.name.eq_ignore_ascii_case(word)
+            })
+            .map(|(at, _)| at)
+            .ok_or(format!("No model shown is named {word}."))
+    }
+
+    /// The `hang` command: `hang MODEL on BODY` hangs the model at the
+    /// body's `headhook`, as the game hangs a head, and `unhang MODEL`
+    /// stands it on its own again. Each names a model shown by its number in
+    /// the list (1 for the first), or by its name, the last of that name.
+    fn hang_command(&mut self, words: &[&str]) -> Result<(), String> {
+        let find = |name: &str| self.find_part(name);
+        match words {
+            [model, "on", body] => {
+                let (model, body) = (find(model)?, find(body)?);
+                if model == body {
+                    return Err("A model cannot hang on itself.".into());
+                }
+                if self.headhook_of(body).is_none() {
+                    return Err(format!(
+                        "{} has no headhook, so no head hangs on it.",
+                        self.parts[body].short()
+                    ));
+                }
+                if self.hung_body(body).is_some() {
+                    return Err(format!(
+                        "{} hangs on a body itself.",
+                        self.parts[body].short()
+                    ));
+                }
+                // Whatever hangs on the model stands on its own again.
+                for part in &mut self.parts {
+                    if part.hung_on == Some(model) {
+                        part.hung_on = None;
+                    }
+                }
+                self.parts[model].hung_on = Some(body);
+            }
+            [model] => {
+                let model = find(model)?;
+                self.parts[model].hung_on = None;
+            }
+            _ => return Err("hang: give MODEL on BODY".into()),
+        }
+        self.message = None;
+        self.recompose();
+        Ok(())
     }
 
     /// One scene of every model shown, each where `shift` stands it. A
@@ -1077,9 +1193,12 @@ impl ModelView {
             ..LoadedScene::default()
         };
         let mut owners: BTreeMap<String, String> = BTreeMap::new();
-        for (at, part) in self.parts.iter().enumerate() {
+        let mut firsts: Vec<Option<usize>> = vec![None; self.parts.len()];
+        for at in self.compose_order() {
+            let part = &self.parts[at];
             let shift = self.shift(at);
             let first_model = scene.models.len();
+            firsts[at] = Some(first_model);
             let mut renamed: BTreeMap<String, String> = BTreeMap::new();
             for (name, texture) in &part.scene.textures {
                 let owner = format!("{}:{}", part.key(), part.name);
@@ -1140,6 +1259,33 @@ impl ModelView {
             }));
             scene.missing.extend(part.scene.missing.iter().cloned());
             scene.ambient = part.scene.ambient;
+        }
+        // Each hung model at its body's headhook, as the game hangs a head:
+        // under the body's node, so it follows the body's pose, and with
+        // the body's clip on its own neck and face.
+        for at in 0..self.parts.len() {
+            let (Some(body), Some(head_first)) = (self.hung_body(at), firsts[at]) else {
+                continue;
+            };
+            let (Some(body_first), Some(node)) = (firsts[body], self.headhook_of(body)) else {
+                continue;
+            };
+            let rest = Mat4::from_translation(self.shift(body)) * self.headhook_world(body);
+            let clip = self.clip_of(body);
+            let count = self.parts[at].scene.models.len();
+            for placed in &mut scene.models[head_first..head_first + count] {
+                if placed.hook.is_some() {
+                    continue;
+                }
+                let own = placed.attach.as_ref().map_or(Mat4::IDENTITY, to_mat4);
+                placed.hook = Some((body_first, node));
+                placed.hook_local = (own != Mat4::IDENTITY).then(|| game_matrix(own));
+                placed.offset = [0.0; 3];
+                placed.attach = Some(game_matrix(rest * own));
+                if clip.is_some() {
+                    placed.clip = clip.clone();
+                }
+            }
         }
         scene
     }
@@ -1244,7 +1390,7 @@ impl ModelView {
         let to_part = match &self.held {
             Some(_) if at != 0 => return Err("the model is not shown".into()),
             Some((_, hand)) => hand.inverse(),
-            None => Mat4::from_translation(-self.shift(at)),
+            None => self.part_frame(at).inverse(),
         };
         let (from, way) = (
             to_part.transform_point3(from),
@@ -1614,9 +1760,12 @@ impl ModelView {
     /// scene's space: the hand that holds it, or where it stands beside the
     /// other model.
     fn part_frame(&self, at: usize) -> Mat4 {
-        match &self.held {
-            Some((_, hand)) => *hand,
-            None => Mat4::from_translation(self.shift(at)),
+        match (&self.held, self.hung_body(at)) {
+            (Some((_, hand)), _) => *hand,
+            (None, Some(body)) => {
+                Mat4::from_translation(self.shift(body)) * self.headhook_world(body)
+            }
+            (None, None) => Mat4::from_translation(self.shift(at)),
         }
     }
 
@@ -2424,9 +2573,12 @@ impl ModelView {
     /// Whether the first model shown is a body the viewer poses itself
     /// (`is_posable`), in the place of the character that holds a model.
     fn first_is_body(&self) -> bool {
-        (self.parts.first())
-            .and_then(|part| part.scene.models.first())
-            .is_some_and(|placed| is_posable(&placed.ir))
+        let posable = |at: usize| {
+            (self.parts.get(at))
+                .and_then(|part| part.scene.models.first())
+                .is_some_and(|placed| is_posable(&placed.ir))
+        };
+        posable(0) || self.hung_body(0).is_some_and(posable)
     }
 
     /// K1's gun for `grip`, read the first time.
@@ -2719,6 +2871,7 @@ impl ModelView {
         self.message = None;
         if self.parts.len() > 1 {
             self.parts.truncate(1);
+            self.parts[0].hung_on = None;
             self.recompose();
         }
     }
@@ -2729,6 +2882,13 @@ impl ModelView {
             return Err("Only a compared model can be removed.".into());
         }
         self.parts.remove(at);
+        for part in &mut self.parts {
+            part.hung_on = match part.hung_on {
+                Some(body) if body == at => None,
+                Some(body) if body > at => Some(body - 1),
+                other => other,
+            };
+        }
         self.message = None;
         self.recompose();
         Ok(())
@@ -2737,12 +2897,7 @@ impl ModelView {
     /// The compared model named `name` taken away: the last of that name,
     /// by its short name or its whole name.
     fn uncompare(&mut self, name: &str) -> Result<(), String> {
-        let at = (self.parts.iter().enumerate().skip(1))
-            .rfind(|(_, part)| {
-                part.short().eq_ignore_ascii_case(name) || part.name.eq_ignore_ascii_case(name)
-            })
-            .map(|(at, _)| at)
-            .ok_or(format!("No compared model is named {name}."))?;
+        let at = self.find_part(name)?;
         self.remove_part(at)
     }
 
@@ -3261,9 +3416,11 @@ fn drag_model(view: Res<ModelView>, mut roots: Query<(&Name, &mut Transform), Wi
     let part = &view.parts[at];
     // A model the hand holds hangs under the hand's node: its place is in
     // the hand's space already.
-    let outer = match &view.held {
-        Some(_) => Mat4::IDENTITY,
-        None => Mat4::from_translation(view.shift(at)),
+    // A hung model hangs under its body's node: its place is in that node's
+    // space already.
+    let outer = match (&view.held, view.hung_body(at)) {
+        (Some(_), _) | (None, Some(_)) => Mat4::IDENTITY,
+        (None, None) => Mat4::from_translation(view.shift(at)),
     };
     let placed =
         Transform::from_matrix(outer * Mat4::from_translation(drag.offset) * drag.now.matrix());
@@ -3649,6 +3806,8 @@ fn command(
         ["hold", rest @ ..] => view.hold_command(rest)?,
         ["bones", rest @ ..] => view.bones_command(rest)?,
         ["clip", rest @ ..] => view.clip_command(rest)?,
+        ["hang", rest @ ..] => view.hang_command(rest)?,
+        ["unhang", model] => view.hang_command(&[model])?,
         ["rig", rest @ ..] => view.rig_command(rest)?,
         ["joint", rest @ ..] => return view.joint_command(rest),
         ["pick", rest @ ..] => return view.pick_command(rest),
@@ -3931,6 +4090,7 @@ fn window(
                                 ui.label(egui::RichText::new(part.origin_label()).weak());
                             });
                         }
+                        hang_controls(ui, view, &mut asked);
                         ui.horizontal(|ui| {
                             ui.radio_value(&mut layout, Layout::SideBySide, "Side by side");
                             ui.radio_value(&mut layout, Layout::Overlay, "Overlay");
@@ -4006,6 +4166,8 @@ fn window(
             ["hold", rest @ ..] => Some(view.hold_command(rest)),
             ["bones", rest @ ..] => Some(view.bones_command(rest)),
             ["clip", rest @ ..] => Some(view.clip_command(rest)),
+            ["hang", rest @ ..] => Some(view.hang_command(rest)),
+            ["unhang", model] => Some(view.hang_command(&[model])),
             ["rig", rest @ ..] => Some(view.rig_command(rest)),
             ["joint", rest @ ..] => Some(view.joint_command(rest).map(|said| {
                 if let Some(said) = said {
@@ -4186,7 +4348,9 @@ fn bones_of(scene: &LoadedScene) -> Vec<Bones> {
     let mut all = Vec::new();
     for (index, placed) in scene.models.iter().enumerate() {
         let ir = &placed.ir;
-        if placed.hook.is_some() {
+        // A model on a hand (a gun) has no bones to draw. A hung head
+        // stands at its body's headhook (`attach`).
+        if placed.hook.is_some() && placed.attach.is_none() {
             continue;
         }
         let mut bone = vec![false; ir.nodes.len()];
@@ -4236,7 +4400,10 @@ fn bones_of(scene: &LoadedScene) -> Vec<Bones> {
             first: index == 0,
             index,
             live: None,
-            place: kjk_game::scene::placement(placed),
+            place: match placed.hook {
+                Some(_) => placed.attach.as_ref().map_or(Mat4::IDENTITY, to_mat4),
+                None => kjk_game::scene::placement(placed),
+            },
             nodes: ir.nodes.clone(),
             worlds,
             joints,
@@ -4458,6 +4625,43 @@ fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>
         {
             asked.push(format!("bones {}", if on { "on" } else { "off" }));
         }
+    }
+}
+
+/// Each model that is no body with a headhook, with a choice of the bodies
+/// shown to hang it on, as the game hangs a head. Each change asks for the
+/// `hang` or `unhang` command an agent would send, into `asked`.
+fn hang_controls(ui: &mut egui::Ui, view: &ModelView, asked: &mut Vec<String>) {
+    let bodies: Vec<usize> = (0..view.parts.len())
+        .filter(|&at| view.headhook_of(at).is_some())
+        .collect();
+    if bodies.is_empty() {
+        return;
+    }
+    for (at, part) in view.parts.iter().enumerate() {
+        if view.headhook_of(at).is_some() {
+            continue;
+        }
+        ui.horizontal(|ui| {
+            ui.label(format!("Hang {} on", part.shown()))
+                .on_hover_text("Hang this model at a body's headhook, as the game hangs a head.");
+            let hung = view.hung_body(at);
+            let shown = hung.map_or_else(|| "None".to_string(), |body| view.parts[body].shown());
+            egui::ComboBox::from_id_salt(("hang", at))
+                .selected_text(shown)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(hung.is_none(), "None").clicked() && hung.is_some() {
+                        asked.push(format!("unhang {}", at + 1));
+                    }
+                    for &body in &bodies {
+                        let chosen = hung == Some(body);
+                        let label = format!("{} ({})", view.parts[body].shown(), body + 1);
+                        if ui.selectable_label(chosen, label).clicked() && !chosen {
+                            asked.push(format!("hang {} on {}", at + 1, body + 1));
+                        }
+                    }
+                });
+        });
     }
 }
 
@@ -5099,13 +5303,21 @@ fn hooks_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) 
 fn facts_table(ui: &mut egui::Ui, view: &ModelView) {
     for (at, part) in view.parts.iter().enumerate() {
         let from = part.origin_label();
+        let on = view.hung_body(at).map(|body| {
+            format!(
+                "On the headhook of {} ({})",
+                view.parts[body].shown(),
+                body + 1
+            )
+        });
         let place = match (at, view.layout) {
+            _ if on.is_some() => on.as_deref().unwrap_or(""),
             (0, _) => "At the origin",
             (1, Layout::SideBySide) => "Beside the first, along X",
             (_, Layout::SideBySide) => "Beside the one before, along X",
             (_, Layout::Overlay) => "At the origin, over the first",
         };
-        ui.label(egui::RichText::new(part.shown()).strong())
+        ui.label(egui::RichText::new(format!("{} ({})", part.shown(), at + 1)).strong())
             .on_hover_text(&part.name);
         ui.label(egui::RichText::new(format!("{from}. {place}.")).weak());
     }
@@ -5313,6 +5525,7 @@ fn facts(view: &ModelView) -> serde_json::Value {
             "game": part.key(),
             "name": part.name,
             "level": part.level,
+            "hung_on": view.hung_body(at).map(|body| view.parts[body].name.clone()),
             "project": part.project.as_ref().map(|project| serde_json::json!({
                 "name": project.name,
                 "folder": project.folder,

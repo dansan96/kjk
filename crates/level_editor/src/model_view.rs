@@ -87,6 +87,9 @@ const UNDO_MOST: usize = 100;
 /// The farthest the cursor may move between the left button going down and
 /// coming up, in pixels, for a click rather than a drag (`pick_clicks`).
 const CLICK_MOST: f32 = 4.0;
+/// How far Next frame moves a KOTOR clip (seconds): a frame at 30 frames a
+/// second, as the games' clips are keyed.
+const CLIP_FRAME_S: f32 = 1.0 / 30.0;
 /// How near a click must be to a joint to pick it (logical pixels).
 const JOINT_NEAR: f32 = 10.0;
 /// Hits along a pick's ray closer together than this, meters, are one
@@ -782,8 +785,16 @@ pub struct ModelView {
     /// The KOTOR clip each body shown plays, by name (`clip NAME`), while
     /// one does.
     clip: Option<String>,
-    /// Whether the clip runs (`clip play`), or stands at `clip_time`.
+    /// Whether the clip, or a posed body's motion, runs (`clip play`), or
+    /// stands at `clip_time`.
     clip_playing: bool,
+    /// Each posed body's motion over time (`Holder::motion`): the scene's
+    /// model it moves (`SceneModel::index`) and its frames, each node in
+    /// its parent's space, `held_pose::FRAME_MS` apart.
+    motion: Vec<(usize, Frames)>,
+    /// The frames of each posed part, by its place in `parts`, until the
+    /// scene is composed and they are matched to its models.
+    motion_frames: Vec<Option<Frames>>,
     /// Where the clip is (seconds from its start).
     clip_time: f32,
     /// Each body's clips, by `body_key`, read the first time
@@ -849,6 +860,9 @@ pub struct ModelView {
     rig_typed: String,
     rig_game: Game,
 }
+
+/// A body's motion: its frames, each node in its parent's space.
+type Frames = Vec<Vec<(Vec3, Quat)>>;
 
 /// What a change left behind, for `undo`: the model's adjustment before it,
 /// or the project's joint fits before it.
@@ -982,6 +996,8 @@ pub fn open(
         show_bones: false,
         clip: None,
         clip_playing: false,
+        motion: Vec::new(),
+        motion_frames: Vec::new(),
         clip_time: 0.0,
         clips: BTreeMap::new(),
         bones: Vec::new(),
@@ -1155,9 +1171,43 @@ impl ModelView {
         }
         let scene = self.compose();
         self.bones = bones_of(&scene);
+        self.motion = self.motion_targets(&scene);
         self.shown = Facts::of(&scene);
         self.orbit = self.framing();
         self.pending = Some(scene);
+    }
+
+    /// Each posed part's frames matched to the model of `scene` it moves:
+    /// the first model of that part's name that hangs from no other.
+    fn motion_targets(&self, scene: &LoadedScene) -> Vec<(usize, Frames)> {
+        let mut taken = Vec::new();
+        let mut targets = Vec::new();
+        for (at, frames) in self.motion_frames.iter().enumerate() {
+            let (Some(frames), Some(part)) = (frames, self.parts.get(at)) else {
+                continue;
+            };
+            let Some(name) = part.scene.models.first().map(|placed| &placed.ir.name) else {
+                continue;
+            };
+            let found = (scene.models.iter().enumerate()).position(|(index, placed)| {
+                placed.hook.is_none() && placed.ir.name == *name && !taken.contains(&index)
+            });
+            if let Some(index) = found {
+                taken.push(index);
+                targets.push((index, frames.clone()));
+            }
+        }
+        targets
+    }
+
+    /// How long the clip, or the posed bodies' motion, runs before it
+    /// starts again (seconds). None while neither runs.
+    fn motion_length(&self) -> Option<f32> {
+        if self.clip.is_some() {
+            return self.clip_length();
+        }
+        let frames = self.motion.iter().map(|(_, frames)| frames.len()).max()?;
+        Some(frames as f32 * kjk_game::held_pose::FRAME_MS as f32 / 1000.0)
     }
 
     /// The point of the model from a file that a ray through the view hits,
@@ -2338,6 +2388,7 @@ impl ModelView {
     fn pose_held(&mut self) -> Result<(), String> {
         self.held = None;
         self.posed.clear();
+        self.motion_frames.clear();
         let Some(hold) = self.hold else {
             return Ok(());
         };
@@ -2387,6 +2438,7 @@ impl ModelView {
             .clone();
         let mut discovery = None;
         let mut posed = Vec::new();
+        let mut motion = Vec::new();
         for at in 0..self.parts.len() {
             let part = &self.parts[at];
             let Some(body) = (part.scene.models.first())
@@ -2394,6 +2446,7 @@ impl ModelView {
                 .map(|placed| placed.ir.clone())
             else {
                 posed.push(None);
+                motion.push(None);
                 continue;
             };
             let game = match part.from {
@@ -2407,9 +2460,12 @@ impl ModelView {
                 self.posers.insert(key.clone(), poser);
             }
             let poser = self.posers.get(&key).ok_or("no poser")?;
-            posed.push(Some(poser.posed((&gun, Mat4::IDENTITY), (grip, stance))?));
+            let frames = poser.motion((&gun, Mat4::IDENTITY), (grip, stance))?;
+            posed.push(frames.first().cloned());
+            motion.push(Some(frames));
         }
         self.posed = posed;
+        self.motion_frames = motion;
         Ok(())
     }
 
@@ -2480,15 +2536,26 @@ impl ModelView {
                 }
             }
             ["play"] => {
-                self.clip.as_ref().ok_or("No clip is chosen.")?;
+                self.motion_length().ok_or("No clip or motion is shown.")?;
                 self.clip_playing = true;
             }
             ["pause"] => self.clip_playing = false,
+            ["next"] => {
+                let length = self.motion_length().ok_or("No clip or motion is shown.")?;
+                let step = match self.clip {
+                    Some(_) => CLIP_FRAME_S,
+                    None => kjk_game::held_pose::FRAME_MS as f32 / 1000.0,
+                };
+                // To the start of the next frame, from wherever it stands.
+                let next = ((self.clip_time / step + 1e-3).floor() + 1.0) * step;
+                self.clip_time = if next >= length - 1e-4 { 0.0 } else { next };
+                self.clip_playing = false;
+            }
             ["at", seconds] => {
                 let seconds = (seconds.parse::<f32>().ok())
                     .filter(|value| value.is_finite() && *value >= 0.0)
                     .ok_or(format!("{seconds} is not a time"))?;
-                let length = self.clip_length().ok_or("No clip is chosen.")?;
+                let length = self.motion_length().ok_or("No clip or motion is shown.")?;
                 self.clip_time = seconds.min(length);
                 self.clip_playing = false;
             }
@@ -2507,7 +2574,11 @@ impl ModelView {
                     self.recompose_in_place();
                 }
             }
-            _ => return Err("clip: give a clip's name, off, play, pause or at SECONDS".into()),
+            _ => {
+                return Err(
+                    "clip: give a clip's name, off, play, pause, next or at SECONDS".into(),
+                );
+            }
         }
         Ok(())
     }
@@ -2579,7 +2650,7 @@ impl ModelView {
             [stance, rest @ ..] if rest.len() <= 1 => (*stance, rest.first().copied()),
             _ => {
                 return Err(
-                    "hold: give off, ready, aimed, firing or walking, then rifle or pistol".into(),
+                    "hold: give off, ready, aimed, firing, walking or running, then rifle or pistol".into(),
                 );
             }
         };
@@ -2588,9 +2659,10 @@ impl ModelView {
             "aimed" => Stance::Aimed,
             "firing" => Stance::Shot,
             "walking" => Stance::Walking,
+            "running" => Stance::Running,
             other => {
                 return Err(format!(
-                    "hold {other}: give off, ready, aimed, firing or walking"
+                    "hold {other}: give off, ready, aimed, firing, walking or running"
                 ));
             }
         };
@@ -2605,6 +2677,8 @@ impl ModelView {
         };
         self.hold = Some((grip, stance));
         self.clip = None;
+        self.clip_time = 0.0;
+        self.clip_playing = true;
         self.message = None;
         self.recompose();
         match self.hold {
@@ -2676,6 +2750,7 @@ pub fn install(app: &mut App, mut view: ModelView, headless: bool) {
                 pick_clicks,
                 joint_clicks,
                 clip_clock,
+                play_motion,
                 follow_bones,
                 gizmo_keys,
                 drag_model,
@@ -3303,18 +3378,48 @@ fn clip_clock(
     time: Res<Time>,
     mut held: ResMut<console::AnimationTime>,
 ) {
-    if view.clip.is_none() {
+    let Some(length) = view.motion_length() else {
         if held.0.is_some() {
             held.0 = None;
         }
         return;
-    }
+    };
     if view.clip_playing {
-        let length = view.clip_length().unwrap_or(0.0);
         let now = view.clip_time + time.delta_secs();
         view.clip_time = if length > 0.0 { now % length } else { 0.0 };
     }
-    held.0 = Some(view.clip_time);
+    let clip = view.clip.is_some().then_some(view.clip_time);
+    if held.0 != clip {
+        held.0 = clip;
+    }
+}
+
+/// Each posed body moved to its motion's frame at the clock's time, on its
+/// node entities, without building the scene again.
+fn play_motion(
+    view: Res<ModelView>,
+    models: Query<&SceneModel>,
+    mut transforms: Query<&mut Transform>,
+) {
+    if view.motion.is_empty() || view.hold.is_none() {
+        return;
+    }
+    let step = kjk_game::held_pose::FRAME_MS as f32 / 1000.0;
+    for (index, frames) in &view.motion {
+        if frames.is_empty() {
+            continue;
+        }
+        let frame = &frames[(view.clip_time / step) as usize % frames.len()];
+        let Some(model) = models.iter().find(|model| model.index == *index) else {
+            continue;
+        };
+        for (&node, &(place, turn)) in model.nodes.iter().zip(frame) {
+            if let Ok(mut transform) = transforms.get_mut(node) {
+                transform.translation = place;
+                transform.rotation = turn;
+            }
+        }
+    }
 }
 
 /// While a clip plays, each body's bones are read from where the clip has
@@ -3324,7 +3429,8 @@ fn follow_bones(
     models: Query<&SceneModel>,
     globals: Query<&GlobalTransform>,
 ) {
-    let playing = view.clip.is_some() && view.hold.is_none();
+    let playing = (view.clip.is_some() && view.hold.is_none())
+        || (view.hold.is_some() && !view.motion.is_empty());
     let to_game = game_to_bevy().inverse();
     for bones in &mut view.bones {
         bones.live = None;
@@ -4082,6 +4188,7 @@ fn stance_word(stance: Stance) -> &'static str {
         Stance::Aimed => "aimed",
         Stance::Shot => "firing",
         Stance::Walking => "walking",
+        Stance::Running => "running",
     }
 }
 
@@ -4223,7 +4330,12 @@ fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>
             (
                 Some(Stance::Walking),
                 "Walking",
-                "The character walks with the gun held ready, one foot forward.",
+                "The character walks with the gun held ready.",
+            ),
+            (
+                Some(Stance::Running),
+                "Running",
+                "The character runs with the gun held ready.",
             ),
         ] {
             if ui
@@ -4267,6 +4379,8 @@ fn hold_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>
     }
     if !view.first_clips().is_empty() {
         clip_controls(ui, view, asked);
+    } else if view.hold.is_some() && !view.motion.is_empty() {
+        motion_controls(ui, view, asked);
     }
     if !view.bones.is_empty() {
         let mut on = view.show_bones;
@@ -4306,26 +4420,49 @@ fn clip_controls(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String
                     }
                 }
             });
-        if view.clip.is_some() {
-            let (label, word) = match view.clip_playing {
-                true => ("Pause", "pause"),
-                false => ("Play", "play"),
-            };
-            if ui.button(label).clicked() {
-                asked.push(format!("clip {word}"));
-            }
+    });
+    motion_controls(ui, view, asked);
+}
+
+/// Play or Pause, and the time slider, for the clip or the posed bodies'
+/// motion. Each asks for the `clip` command an agent would send, into
+/// `asked`.
+fn motion_controls(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>) {
+    if view.clip.is_none() && view.motion.is_empty() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        let (label, word, tip) = match view.clip_playing {
+            true => ("Pause", "pause", "Stop the motion where it is."),
+            false => (
+                "Play",
+                "play",
+                "Play the motion from where it is, in a loop.",
+            ),
+        };
+        if ui.button(label).on_hover_text(tip).clicked() {
+            asked.push(format!("clip {word}"));
+        }
+        if ui
+            .button("Next frame")
+            .on_hover_text("Stop the motion and show its next frame.")
+            .clicked()
+        {
+            asked.push("clip next".to_string());
         }
     });
-    if let Some(length) = view.clip_length().filter(|length| *length > 0.0) {
+    if let Some(length) = view.motion_length().filter(|length| *length > 0.0) {
         let mut at = view.clip_time;
         let slider = egui::Slider::new(&mut at, 0.0..=length)
             .suffix(" s")
             .max_decimals(2);
-        if ui
+        let response = ui
             .add(slider)
-            .on_hover_text("Stand the clip at this time.")
-            .changed()
-        {
+            .on_hover_text("Stand the motion at this time.");
+        // Only a change the user makes: the slider also reports one when it
+        // rounds the running time, which would stop the motion each frame.
+        let by_hand = response.dragged() || response.clicked() || response.has_focus();
+        if response.changed() && by_hand {
             asked.push(format!("clip at {at:.3}"));
         }
     }
@@ -5135,7 +5272,7 @@ fn facts(view: &ModelView) -> serde_json::Value {
                 "name": view.clip,
                 "playing": view.clip_playing,
                 "at": view.clip_time,
-                "length": view.clip_length(),
+                "length": view.motion_length(),
                 "clips": view.first_clips().iter()
                     .map(|clip| serde_json::json!({"name": clip.name, "length": clip.length}))
                     .collect::<Vec<_>>(),

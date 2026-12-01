@@ -15,8 +15,8 @@
 //! The probes of the aim pose (`aim_pose_probes`) and of the firing motion
 //! (`recoil::probes`) pose their bodies with the same parts. A walk is
 //! posed as one moment of JA's walk (`Stance::Walking`), as the walking
-//! probe poses it. Breathing and the ease of a raise over time are not
-//! posed here.
+//! probe poses it. `Holder::motion` gives the motion over time: a whole
+//! stride, the raise of the gun, a shot's kick.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -373,6 +373,9 @@ pub enum Stance {
     /// It walks with the gun held ready: one moment of JA's walk
     /// (`BOTH_WALK1`), the left foot forward.
     Walking,
+    /// It runs with the gun held ready: one moment of JA's run
+    /// (`BOTH_RUN1`).
+    Running,
 }
 
 /// A KOTOR body that holds guns, with JA's skeleton that poses it.
@@ -472,13 +475,10 @@ impl Holder {
         let shape = GunShape::of(&placed_model(gun, place))
             .ok_or("the model has no triangles for a hand to hold")?;
         let (wield, blaster) = grip.wield();
-        let lowered = matches!(stance, Stance::Ready | Stance::Walking);
+        let lowered = stance.lowered();
         let release = if lowered { 0 } else { NEVER };
         let (ready, ..) = self::gun(wield);
-        let legs = match stance {
-            Stance::Walking => Anim::BOTH_WALK1,
-            _ => Anim::BOTH_STAND1,
-        };
+        let legs = stance.legs();
         let ja = &self.ja;
         let step = |now| -> Result<Step, String> {
             Ok(Step {
@@ -488,7 +488,7 @@ impl Holder {
             })
         };
         let end = match stance {
-            Stance::Walking => AIM_FROM + WALK_MS,
+            Stance::Walking | Stance::Running => AIM_FROM + WALK_MS,
             _ => AIM_FROM + SETTLE_MS,
         };
         let pose = run(ja, (wield, true, 0..=end), step, |figure, now| {
@@ -563,6 +563,157 @@ impl Holder {
                 }
             })
             .collect())
+    }
+}
+
+/// How far apart the frames of a motion are (sim ms): every fourth step.
+pub const FRAME_MS: u64 = 32;
+/// How long a body stands ready in its motion (sim ms).
+const READY_MS: u64 = 2000;
+/// How long before the aim is pressed an aimed motion begins, and how long
+/// it holds the aim after the raise (sim ms).
+const RAISE_LEAD_MS: u64 = 200;
+const RAISE_HOLD_MS: u64 = 400;
+/// How long a firing motion runs after its shot (sim ms).
+const SHOT_MS: u64 = 700;
+
+impl Stance {
+    /// Whether the gun is held low, at the hip.
+    fn lowered(self) -> bool {
+        matches!(self, Stance::Ready | Stance::Walking | Stance::Running)
+    }
+
+    /// What the legs play.
+    fn legs(self) -> Anim {
+        match self {
+            Stance::Walking => Anim::BOTH_WALK1,
+            Stance::Running => Anim::BOTH_RUN1,
+            _ => Anim::BOTH_STAND1,
+        }
+    }
+}
+
+impl Holder {
+    /// The body's motion over time, holding `gun` as `grip` and `stance`
+    /// say, as play moves it: each frame `FRAME_MS` apart, each node in its
+    /// parent's space, as `posed` gives one. The frames run once through:
+    /// - a walk or a run: one stride of the legs' clip, which loops;
+    /// - standing ready: `READY_MS` of standing;
+    /// - aiming: the raise from the hip, from `RAISE_LEAD_MS` before the
+    ///   aim is pressed, then `RAISE_HOLD_MS` of holding it;
+    /// - firing: a shot and its kick, `SHOT_MS` from the shot.
+    pub fn motion(
+        &self,
+        (gun, place): (&ModelIr, Mat4),
+        (grip, stance): (Grip, Stance),
+    ) -> Result<Vec<Vec<Place>>, String> {
+        let shape = GunShape::of(&placed_model(gun, place))
+            .ok_or("the model has no triangles for a hand to hold")?;
+        let (wield, blaster) = grip.wield();
+        let lowered = stance.lowered();
+        let release = if lowered { 0 } else { NEVER };
+        let (ready, ..) = self::gun(wield);
+        let legs = stance.legs();
+        let ja = &self.ja;
+        let settled = AIM_FROM + SETTLE_MS;
+        let (from, to) = match stance {
+            Stance::Walking | Stance::Running => {
+                let sequence =
+                    (ja.rig.sequences.get(legs.name())).ok_or(format!("no {}", legs.name()))?;
+                let fps = u64::try_from(sequence.frames_per_second.max(1)).unwrap_or(20);
+                let frames = u64::try_from(sequence.frame_count.max(1)).unwrap_or(1);
+                let cycle = (frames * 1000 / fps).max(FRAME_MS);
+                (settled, settled + cycle - FRAME_MS)
+            }
+            Stance::Ready => (settled, settled + READY_MS),
+            Stance::Aimed => (AIM_FROM - RAISE_LEAD_MS, settled + RAISE_HOLD_MS),
+            Stance::Shot => (settled, settled + SHOT_MS),
+        };
+        let step = |now| -> Result<Step, String> {
+            Ok(Step {
+                legs: ja.part(legs, 0, true)?,
+                torso: ja.part(ready, 0, true)?,
+                shooting: aimed(now, AIM_FROM, release),
+            })
+        };
+        let kept: Vec<(u64, Vec<asset_ja::g2::Local>, f32)> =
+            run(ja, (wield, true, 0..=to), step, |figure, now| {
+                (now >= from && (now - from).is_multiple_of(FRAME_MS))
+                    .then(|| (now, figure.pose(now as f64), figure.raise_share(now as f64)))
+            })?
+            .into_iter()
+            .flatten()
+            .collect();
+        let (_, last, _) = kept.last().ok_or("no pose")?;
+        // The gun aims at a point ahead of where its muzzle stands in JA's
+        // last pose alone, the same for every frame.
+        let (right, forward) = (Vec3::X, Vec3::Y);
+        let mut off = Eased::default();
+        let still =
+            self.body
+                .retargeter
+                .pose(last, Vec3::ZERO, (&[], &[], &[]), (&mut off, 0.0), 0.0);
+        let (at, turn) = globals(&self.body, &still, &[])[self.hand];
+        let target = at + turn * shape.muzzle + forward * AHEAD;
+        let handling = crate::weapons::handling(blaster);
+        let support = (wield == Wield::Rifle)
+            .then_some(handling.support)
+            .flatten();
+        let rest = &self.body.rest;
+        // One ease for the whole motion, as play keeps one.
+        let mut off = Eased::default();
+        let mut frames = Vec::with_capacity(kept.len());
+        for (now, pose, share) in &kept {
+            let since_shot = (stance == Stance::Shot).then(|| (now - from) as f64);
+            let raise = match stance {
+                Stance::Aimed => *share,
+                _ if lowered => 0.0,
+                _ => 1.0,
+            };
+            let firing = Firing {
+                wield: Some(wield),
+                blasters: [Some(blaster), None],
+                shots: Shots {
+                    last: [since_shot.map(|_| 0.0), None],
+                    before: [None; 2],
+                },
+                streak: Streak::default(),
+                raise,
+                looked_through: false,
+                alive: true,
+            };
+            let (push, turned) = match since_shot {
+                Some(since) => (
+                    crate::recoil::push(&firing, 0, since),
+                    crate::recoil::turns(&firing, since),
+                ),
+                None => (Push::default(), Vec::new()),
+            };
+            let aims = [aim(Side::Right, &shape, (target, raise), push, support)];
+            let globals = held_globals(
+                &self.body,
+                pose,
+                &aims,
+                (&mut off, *now as f32),
+                (&turned, right),
+            );
+            frames.push(
+                (0..globals.len())
+                    .map(|node| {
+                        let (at, turn) = globals[node];
+                        match rest[node].0 {
+                            Some(parent) => {
+                                let (p_at, p_turn) = globals[parent];
+                                let back = p_turn.inverse();
+                                (back * (at - p_at), (back * turn).normalize())
+                            }
+                            None => (at, turn),
+                        }
+                    })
+                    .collect(),
+            );
+        }
+        Ok(frames)
     }
 }
 

@@ -222,7 +222,8 @@ That code needs Jedi Academy installed, as play does.
 - **Aimed** shows him aiming, the gun raised before his eyes and its
   stock at his cheek.
 - **Firing** shows him at the moment a shot's kick is at its peak.
-- **Walking** shows him in the middle of a step, the gun held ready.
+- **Walking** shows him walking, the gun held ready.
+- **Running** shows him running, the gun held ready.
 - **Rifle** holds the gun in both hands, the left hand under the barrel.
   **Pistol** holds it in the right hand alone. A model at least 0.45 m
   long is held as a rifle at first, and a shorter one as a pistol.
@@ -230,8 +231,7 @@ That code needs Jedi Academy installed, as play does.
 The camera then turns around his right hand, 1.6 m from it. The model's
 hooks are marked where they are in his hand. A change in the Adjust
 section poses him again at once. While he holds the model, a compared
-model is not shown. A walk is shown as one moment of the stride, and
-breathing and the gun's motion over time are not shown. In a script,
+model is not shown. Breathing is not shown. In a script,
 `edit hold ready`, `edit hold aimed`, `edit hold firing` and `edit hold
 walking` pose him, with `rifle` or `pistol` after it for the grip,
 and `edit hold off` lets go. `dump` gives the stance, the grip and where
@@ -241,7 +241,12 @@ When the first model is a body, the section is called Pose instead. A
 body here is a model with bones, a mesh bound to them, and a right hand
 node (`rhand`), such as K1's Sith trooper or a body rigged on it in
 Blender. Carth is then not shown. The body itself is posed by the game's
-own code, with the same Off, Ready, Aimed and Firing buttons. It holds
+own code, with the same Off, Ready, Aimed, Firing, Walking and Running
+buttons. Each body moves as play moves it, in a loop: a walk or a run
+takes a whole stride, Ready stands for 2 seconds, Aimed raises the gun
+from the hip and holds it, and Firing shows a shot and its kick. Play,
+Pause, Next frame and the slider work on the motion as on a clip. A
+motion's frames are 32 milliseconds apart. It holds
 K1's blaster rifle (`w_blstrrfl_001`) or blaster pistol
 (`w_blstrpstl_001`), as Rifle or Pistol says. A compared body is posed
 the same way beside it, so a new body and the KOTOR body it was rigged on
@@ -262,8 +267,9 @@ clips: its own, and those of its supermodels, which is where a KOTOR body
 gets its clips. A body from a file reads its supermodels from the game
 chosen in the Rig section. Every body shown that has a clip of that name
 plays it at the same time, so a new body and the KOTOR body it was rigged
-on move side by side. Pause stops the clip where it is, and Play starts it
-again. The slider stands the clip at a time. Choosing a clip lets go of
+on move side by side. Play plays the clip in a loop from where it is, and
+Pause stops it there. Next frame stops it and shows its next frame, a
+thirtieth of a second on. The slider stands the clip at a time. Choosing a clip lets go of
 a pose, and choosing a pose stops the clip. The bones follow the clip,
 and the hooks are not marked while it plays. In play, kjk moves a
 humanoid with Jedi Academy's animations, and uses its KOTOR clips for its

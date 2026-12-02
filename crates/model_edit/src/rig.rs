@@ -1607,6 +1607,8 @@ fn rigged_at(
         nodes,
         supermodel: body.supermodel.clone(),
         animation_root: crate::fbx::animation_root_name(body),
+        animation_scale: body.animation_scale,
+        takes: Vec::new(),
         meshes: rig_meshes,
     };
     let said = Said {
@@ -2262,12 +2264,16 @@ fn cut_at_neck(
         nodes: body_nodes,
         supermodel: body.supermodel.clone(),
         animation_root: crate::fbx::animation_root_name(body),
+        animation_scale: body.animation_scale,
+        takes: Vec::new(),
         meshes: body_meshes,
     };
     let head_rig = Rig {
         nodes: head_nodes,
         supermodel: head.supermodel.clone(),
         animation_root: crate::fbx::animation_root_name(head),
+        animation_scale: head.animation_scale,
+        takes: Vec::new(),
         meshes: head_meshes,
     };
     Ok((body_rig, head_rig, (body_count, head_count)))

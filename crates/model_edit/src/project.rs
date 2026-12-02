@@ -125,6 +125,11 @@ pub struct ModelProject {
     /// the model is carried onto them. Kept as `keep_joints` in
     /// `model.toml`.
     pub keep_joints: bool,
+    /// The game the project's body is for, by its key (`k1` or `tsl`), where
+    /// kjk knows it: the game of the body its last rig used. The export
+    /// compares the body's own clips with its supermodel's in this game
+    /// (`export::files_with_inherited`). Kept as `game` in `model.toml`.
+    pub game: Option<String>,
     /// Whether a rig with the game's head kept fits the body's collar to
     /// the head's neck: bends it in and closes what is left with a band
     /// (`rig::conform_neck`, `rig::bridge_neck`). Off, the body is only cut
@@ -214,6 +219,7 @@ impl ModelProject {
             fits: Vec::new(),
             keep_joints: false,
             fit_neck: true,
+            game: None,
         };
         let saved = made
             .map_err(|error| format!("{}: {error}", folder.display()))
@@ -391,6 +397,7 @@ impl ModelProject {
                 self.adjust = before.adjust;
                 self.fits = before.fits;
                 self.keep_joints = before.keep_joints;
+                self.game = before.game;
                 self.fit_neck = before.fit_neck;
                 self.save()?;
                 Ok(format!(
@@ -556,6 +563,13 @@ impl ModelProject {
                     folder.join(PROJECT_FILE).display()
                 ))?,
             },
+            game: match document.get("game") {
+                None => None,
+                Some(item) => Some(item.as_str().map(str::to_string).ok_or(format!(
+                    "{}: game must be text, such as \"k1\"",
+                    folder.join(PROJECT_FILE).display()
+                ))?),
+            },
         })
     }
 
@@ -621,6 +635,9 @@ impl ModelProject {
         document["source"] = toml_edit::value(self.source.as_str());
         if self.keep_joints {
             document["keep_joints"] = toml_edit::value(true);
+        }
+        if let Some(game) = &self.game {
+            document["game"] = toml_edit::value(game.as_str());
         }
         if !self.fit_neck {
             document["fit_neck"] = toml_edit::value(false);

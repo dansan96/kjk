@@ -470,7 +470,11 @@ muzzle` after its grip is the origin. A model project is exported with
 `export name MODEL TEXTURE`, `export size full|PIXELS`, `export shine
 on|off`, `export supermodel NAME|source` (a body's supermodel, or the one
 its source names) and `export also NAME...` (more names the model is exported
-under) set the export. `export also variants` fills in the games' models
+under) set the export. A body's own clips, read from its FBX file, are
+written into the exported model, where the game plays each one instead of
+the supermodel's clip of the same name. A clip that moves the body as the
+supermodel's clip of its name does is left out, and the export's message
+says how many clips it wrote and how many it left out. `export also variants` fills in the games' models
 of the same name with other digits at its end, and says which. It needs
 the games' model lists, which take about 20 seconds to read after the
 viewer opens. `export also none` clears the names. `export suggest
@@ -485,7 +489,13 @@ gives the project's export settings, with `also`.
 
 `export fbx clips on` makes `export fbx` and `blender open` write a KOTOR
 body's clips into the FBX file as animations, one for each clip, and
-`export fbx clips off` leaves them out.
+`export fbx clips off` leaves them out. Reading a body from FBX reads its
+animations back as clips, named as the animations are (without a
+`Armature|` in front). They head the `clip` entry's `clips` in
+`live.json`, and `clip NAME` plays one. An agent working in Blender
+through Blender's own MCP server exports with `bake_anim=True` and
+`bake_anim_use_all_actions=True`, then opens the file in the viewer, or
+takes it into a project with `blender import`.
 `export fbx [FOLDER]` writes the first model as FBX with its textures as
 PNG files, into FOLDER or the default folder (`docs/LEVEL-EDIT.md`,
 "Exporting to FBX"). It works for a game's model of KOTOR 1, KOTOR 2 or

@@ -457,9 +457,21 @@ impl Part {
         if imported.model.supermodel.is_none() {
             imported.model.supermodel = imported.supermodel.clone();
         }
+        // A body (a model with a skinned mesh) is drawn as the game draws a
+        // creature's body. Its texture's alpha masks an env map and is
+        // never drawn see-through (`material::worn_surface`). A file keeps
+        // no TXI to say what the alpha is for, and KOTOR's body textures
+        // keep their env-map mask there, which showed the world through
+        // the body.
+        let worn = (imported.model.meshes.iter())
+            .any(|mesh| mesh.skin.is_some())
+            .then_some(kjk_game::viewer::WornEnvMap(None));
         let scene = LoadedScene {
             name: path.to_string(),
-            models: vec![Placed::at(imported.model, [0.0; 3])],
+            models: vec![Placed {
+                envmap: worn,
+                ..Placed::at(imported.model, [0.0; 3])
+            }],
             textures: imported.textures,
             missing: imported.missing,
             ..LoadedScene::default()
@@ -600,12 +612,50 @@ const MOD_VERSION: &str = "1";
 /// this one does not bring is removed, so a name taken out of the variants
 /// leaves no model behind. Into a level project, the files go into its
 /// folder.
+///
+/// A body's own clips are compared with the clips of its supermodel chain,
+/// read from the game the body is for (the project's, else its file's),
+/// or, where neither says, from each of K1 and TSL that has the
+/// supermodel. A clip that moves the body as the supermodel's clip of its
+/// name does, in each of them, is left out
+/// (`model_edit::export::body_clips`). Where no game can be read, or none
+/// has the supermodel, every clip of the body's own is written, and the
+/// message says why.
 fn run_export(
     project: &ModelProject,
     settings: &ExportSettings,
     to: &ExportTo,
 ) -> Result<String, String> {
-    let files = model_edit::export::files(project, settings)?;
+    // The supermodel is read from the game the body is for, or, where that
+    // is not known, from each of the two games that has it.
+    let inherited = |supermodel: &str, game: Option<&str>| -> model_edit::export::Inherited {
+        let discovery = kjk_game::discover();
+        let (mut chains, mut problems) = (Vec::new(), Vec::new());
+        let games = match game.and_then(Game::from_key) {
+            Some(game @ (Game::Kotor1 | Game::Kotor2)) => vec![game],
+            _ => vec![Game::Kotor1, Game::Kotor2],
+        };
+        for game in games {
+            let read = kjk_game::viewer::resolver(&discovery, game, None).and_then(|resolver| {
+                match kjk_game::viewer::model(&resolver, supermodel)? {
+                    Some(model) => kjk_game::viewer::chain_clips(&resolver, &model).map(Some),
+                    None => Ok(None),
+                }
+            });
+            match read {
+                Ok(Some(chain)) => chains.push(chain),
+                Ok(None) => {}
+                Err(why) => problems.push(format!("{}: {why}", game.key())),
+            }
+        }
+        match (chains.is_empty(), problems.is_empty()) {
+            (false, _) => Ok(chains),
+            (true, true) => Err(format!("no game has the supermodel {supermodel}")),
+            (true, false) => Err(problems.join("; ")),
+        }
+    };
+    let (files, clips) = model_edit::export::files_with_inherited(project, settings, &inherited)?;
+    let clips = clips_said(&clips);
     match to {
         ExportTo::Mod(folder) => {
             let folder = std::path::PathBuf::from(folder);
@@ -629,7 +679,7 @@ fn run_export(
                 count => format!(" It removed {count} files the last export brought."),
             };
             Ok(format!(
-                "Exported {} files and the mod's file list into {}.{removed}",
+                "Exported {} files and the mod's file list into {}.{removed}{clips}",
                 written.len(),
                 into.display()
             ))
@@ -657,11 +707,44 @@ fn run_export(
                 count => format!(" It removed {count} files the last export brought."),
             };
             Ok(format!(
-                "Exported {} files into {}.{removed}",
+                "Exported {} files into {}.{removed}{clips}",
                 written.len(),
                 folder.display()
             ))
         }
+    }
+}
+
+/// What an export says of a body's own clips: how many it wrote, and how
+/// many it left out because they move the body as its supermodel's do.
+/// Nothing for a model with no clips of its own.
+fn clips_said(clips: &model_edit::export::ClipsWritten) -> String {
+    let count = |count: usize| match count {
+        1 => "1 clip".to_string(),
+        count => format!("{count} clips"),
+    };
+    if let Some(why) = &clips.unread
+        && !clips.written.is_empty()
+    {
+        return format!(
+            " It wrote all {} of the body's own, because the supermodel's clips could not be              read to leave out the ones that match ({why}).",
+            count(clips.written.len())
+        );
+    }
+    match (clips.written.len(), clips.same.len()) {
+        (0, 0) => String::new(),
+        (written, 0) => format!(" It wrote the body's {} of its own.", count(written)),
+        (0, same) => format!(
+            " It left out the body's {} of its own, because they move the body as the \
+             supermodel's clips of the same names do.",
+            count(same)
+        ),
+        (written, same) => format!(
+            " It wrote {} of the body's own. It left out {}, because they move the body as the \
+             supermodel's clips of the same names do.",
+            count(written),
+            count(same)
+        ),
     }
 }
 
@@ -2425,6 +2508,9 @@ impl ModelView {
                     )?);
                 }
                 let mut project = project;
+                // The body is for the game its skeleton came from, so the
+                // export compares its clips with that game's supermodel.
+                project.game = Some(game.key().to_string());
                 let history = model_edit::rig::take(&mut project, &files, &folder.join("out"))?;
                 Ok(format!("{said} The old source is kept in {history}."))
             },
@@ -2502,7 +2588,8 @@ impl ModelView {
                 let textures = part.scene.textures.clone();
                 Box::new(move || model_edit::fbx::ja_files(&model, &textures))
             }
-            (From::Game(_), _) => {
+            (From::Game(game), _) => {
+                let game = game.key();
                 let model = (part.scene.models.first())
                     .ok_or("the model has nothing to write")?
                     .ir
@@ -2516,7 +2603,7 @@ impl ModelView {
                 };
                 Box::new(move || {
                     let takes = model_edit::fbx::takes_of(&model, &clips);
-                    model_edit::fbx::game_files_with_takes(&model, &textures, &takes)
+                    model_edit::fbx::game_files_with_takes(&model, &textures, (&takes, game))
                 })
             }
         };
@@ -3965,10 +4052,18 @@ impl ModelView {
                 }
             })
             .collect();
+        // The body's own clips and animation scale go with it, or saving a
+        // mesh edit would lose a clip brought in from Blender.
+        let clips: Vec<std::sync::Arc<asset_odyssey::anim::AnimationIr>> =
+            (source.model.animations.iter().cloned())
+                .map(std::sync::Arc::new)
+                .collect();
         let rig = Rig {
             nodes,
             supermodel: source.supermodel.clone(),
             animation_root: source.animation_root.clone(),
+            animation_scale: source.model.animation_scale,
+            takes: model_edit::fbx::takes_of(&source.model, &clips),
             meshes,
         };
         // The edited model is written in its own space: the adjustment stays
@@ -6396,15 +6491,22 @@ fn fbx_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
         && !view.first_clips().is_empty();
     let mut clips = view.fbx_clips;
     if ui
-        .add_enabled(body_clips, egui::Checkbox::new(&mut clips, "With the body's clips"))
+        .add_enabled(
+            body_clips,
+            egui::Checkbox::new(&mut clips, "With the body's clips"),
+        )
         .on_hover_text(format!(
-            "Write the body's {} KOTOR clips into the FBX file as animations, so Blender can              start from the game's own motion. Each clip becomes one action in Blender.",
+            "Write the body's {} KOTOR clips into the FBX file as animations, so Blender can \
+             start from the game's own motion. Each clip becomes one action in Blender.",
             view.first_clips().len()
         ))
         .on_disabled_hover_text("Only a KOTOR body shown from the games has clips to write.")
         .changed()
     {
-        asked.push(format!("export fbx clips {}", if clips { "on" } else { "off" }));
+        asked.push(format!(
+            "export fbx clips {}",
+            if clips { "on" } else { "off" }
+        ));
     }
     let found = view.blender();
     ui.horizontal(|ui| {
@@ -7147,7 +7249,8 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 format!(
-                    "A model project named {} already exists. Choose another name, or open that                      project from the picker to rig it again.",
+                    "A model project named {} already exists. Choose another name, or open that \
+                     project from the picker to rig it again.",
                     view.project_typed.trim()
                 ),
             );
@@ -7167,17 +7270,25 @@ fn rig_section(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
                 .hint_text("Body, such as n_sithsoldier")
                 .desired_width(160.0),
         );
-        let has_project = view.parts.first().is_some_and(|part| part.project.is_some());
+        let has_project = view
+            .parts
+            .first()
+            .is_some_and(|part| part.project.is_some());
         let name_ok = has_project
             || (model_edit::project::name_problem(&view.project_typed).is_none()
                 && !project_taken(&view.project_typed));
         let ready = !view.rig_typed.trim().is_empty() && view.exporting.is_none() && name_ok;
-        let label = if has_project { "Rig" } else { "Create project and rig" };
+        let label = if has_project {
+            "Rig"
+        } else {
+            "Create project and rig"
+        };
         if ui
             .add_enabled(ready, theme::primary_button(label))
             .on_hover_text("Bind the model to this body's skeleton.")
             .on_disabled_hover_text(
-                "Enter a body, and a project name: lowercase letters, digits, hyphens and                  underscores.",
+                "Enter a body, and a project name: lowercase letters, digits, hyphens and \
+                 underscores.",
             )
             .clicked()
         {
@@ -7557,6 +7668,39 @@ fn export_part(ui: &mut egui::Ui, view: &mut ModelView, asked: &mut Vec<String>)
         }
     });
     export_suggestions(ui, view, ExportField::Supermodel, asked);
+    // A body's own clips, such as ones made in Blender, go into the model.
+    let own_clips: Vec<String> = (view.adjustable())
+        .and_then(|at| view.parts[at].scene.models.first())
+        .filter(|placed| model_edit::export::is_body(&placed.ir))
+        .into_iter()
+        .flat_map(|placed| placed.ir.animations.iter())
+        .map(|clip| clip.name.clone())
+        .collect();
+    if !own_clips.is_empty() {
+        let names = if own_clips.len() > 4 {
+            format!(
+                "{} and {} more",
+                own_clips[..3].join(", "),
+                own_clips.len() - 3
+            )
+        } else {
+            own_clips.join(", ")
+        };
+        let said = match own_clips.len() {
+            1 => format!(
+                "This body has a clip of its own, {names}. The export writes it into the model \
+                 if it moves the body differently from the supermodel's clip of the same name. \
+                 The game then plays it instead of the supermodel's."
+            ),
+            count => format!(
+                "This body has {count} clips of its own: {names}. The export writes each one \
+                 that moves the body differently from the supermodel's clip of the same name, \
+                 and leaves out the others. The game plays a written clip instead of the \
+                 supermodel's."
+            ),
+        };
+        ui.label(egui::RichText::new(said).weak());
+    }
     ui.horizontal(|ui| {
         label(ui, "Texture size");
         egui::ComboBox::from_id_salt("export size")
@@ -8065,6 +8209,9 @@ fn file_facts(
             for missing in &part.facts.missing {
                 ui.colored_label(ui.visuals().warn_fg_color, format!("Missing: {missing}"));
             }
+            for note in &source.notes {
+                ui.colored_label(ui.visuals().warn_fg_color, note);
+            }
         });
 }
 
@@ -8111,6 +8258,7 @@ fn facts(view: &ModelView) -> serde_json::Value {
                 "creator": source.creator,
                 "unit_meters": source.unit_meters,
                 "up": source.up,
+                "notes": source.notes,
                 "materials": materials.iter().map(|material| serde_json::json!({
                     "name": material.name,
                     "drawn": material.drawn,

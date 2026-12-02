@@ -337,6 +337,16 @@ pub const SUPERMODEL: &str = "kjk_supermodel";
 /// their heads. A head takes no keys above its neck, as it hangs on a body
 /// that moves already.
 pub const ANIMATION_ROOT: &str = "kjk_animation_root";
+/// The custom property on a KOTOR model's own node that gives its
+/// animation scale, where it is not 1: the game multiplies each clip's
+/// place keys by it (1.06 on K1's Sith trooper). The clips written into
+/// the file have it in their places already, and a clip read back is
+/// divided by it again (`read_clips`).
+pub const ANIMATION_SCALE: &str = "kjk_animation_scale";
+/// The custom property on a KOTOR model's own node that names the game it
+/// comes from, by its key (`k1` or `tsl`). Two games can have a supermodel
+/// of one name with other clips, as K1's and TSL's `s_female02` do.
+pub const GAME: &str = "kjk_game";
 
 /// The name of `model`'s animation root: its highest animated node, where
 /// there is one such node.
@@ -463,13 +473,46 @@ pub struct TakeTrack {
     pub turns: Vec<(f32, [f32; 4])>,
 }
 
+/// FBX's time mode of 30 frames a second (`eFrames30`).
+const TIME_MODE_30: i32 = 6;
+
 /// FBX counts time in ticks, this many to the second.
 const TICKS_PER_SECOND: f64 = 46_186_158_000.0;
 
+/// `seconds` as FBX's ticks. A time within a thousandth of a frame of a
+/// whole frame, at 30 frames a second, is put on that frame. KOTOR keeps
+/// its key times as 32-bit numbers, so a key on frame 22 reads as frame
+/// 21.99999, and Blender, which bakes whole frames, would stop a frame
+/// short of a clip that ends there.
+fn ticks(seconds: f32) -> i64 {
+    let frames = f64::from(seconds) * 30.0;
+    let whole = frames.round();
+    let frames = if (frames - whole).abs() < 1e-3 {
+        whole
+    } else {
+        frames
+    };
+    (frames / 30.0 * TICKS_PER_SECOND).round() as i64
+}
+
 /// The takes of `clips` on `model`, a KOTOR body (`clip.bind`): for each
-/// clip, each node the clip moves, with its place (its rest place plus the
-/// clip's offset, times the model's animation scale) and its turn at each
-/// key, as the game poses it.
+/// clip, each animated node of the model (`NodeIr::animated`), keyed on
+/// every frame at 30 frames a second and at every time any node of the
+/// clip has a key, with its place and turn in its parent's space as the
+/// game poses it then (`AnimationIr::local`: the
+/// rest place plus the clip's offset times the model's animation scale,
+/// and the turn blended as the game blends it).
+///
+/// Every node is keyed at every one of these times, for three reasons.
+/// FBX keeps turns as angles about X, Y and Z, and a reader that blends
+/// those angles between two keys (as ufbx does) takes another path than
+/// the game's, as much as half a turn off when an angle passes a quarter
+/// turn. Blender blends a fast turn between two keys at another pace than
+/// the game, 6 degrees apart where `whirlwind` spins half a turn in 7
+/// frames, so a clip brought back unchanged would no longer match the
+/// game's. And Blender poses a bone an action does not key as it stood
+/// when the file was exported, so a node the clip leaves at rest is keyed
+/// at rest, or it would carry another clip's pose into this one.
 pub fn takes_of(
     model: &ModelIr,
     clips: &[std::sync::Arc<asset_odyssey::anim::AnimationIr>],
@@ -478,17 +521,31 @@ pub fn takes_of(
     (clips.iter())
         .map(|clip| {
             let bound = clip.bind(model);
-            let tracks = (bound.iter().enumerate())
-                .filter_map(|(node, track)| {
-                    let keys = clip.tracks.get((*track)?)?;
-                    let rest = model.nodes[node].translation;
-                    Some(TakeTrack {
-                        node: model.nodes[node].name.clone(),
-                        places: (keys.positions.iter())
-                            .map(|(at, key)| (*at, [0, 1, 2].map(|i| rest[i] + scale * key[i])))
-                            .collect(),
-                        turns: keys.orientations.clone(),
-                    })
+            let length = clip.length.max(0.0);
+            let mut times: Vec<f32> = (clip.tracks.iter())
+                .flat_map(|track| {
+                    (track.positions.iter().map(|(at, _)| *at))
+                        .chain(track.orientations.iter().map(|(at, _)| *at))
+                })
+                .chain([0.0, length])
+                .chain((0..=(length * 30.0 + 1e-3) as u32).map(|frame| frame as f32 / 30.0))
+                .filter(|at| at.is_finite())
+                .map(|at| at.clamp(0.0, length))
+                .collect();
+            times.sort_by(f32::total_cmp);
+            times.dedup_by(|later, earlier| (*later - *earlier).abs() < 1e-4);
+            let tracks = (model.nodes.iter().enumerate().skip(1))
+                .filter(|(_, node)| node.animated)
+                .map(|(n, node)| {
+                    let rest = (node.translation, node.rotation);
+                    let posed: Vec<(f32, Pose)> = (times.iter())
+                        .map(|&at| (at, clip.local(bound[n], rest, scale, at)))
+                        .collect();
+                    TakeTrack {
+                        node: node.name.clone(),
+                        places: posed.iter().map(|(at, (place, _))| (*at, *place)).collect(),
+                        turns: posed.iter().map(|(at, (_, turn))| (*at, *turn)).collect(),
+                    }
                 })
                 .collect();
             Take {
@@ -499,6 +556,9 @@ pub fn takes_of(
         })
         .collect()
 }
+
+/// A node's place and turn (x y z w) in its parent's space.
+type Pose = ([f32; 3], [f32; 4]);
 
 /// Euler angles in degrees, as `euler_degrees` gives them, for each of
 /// `turns`, each angle moved by whole turns to lie within half a turn of
@@ -902,7 +962,7 @@ impl Scene {
         for take in &self.takes {
             let stack = id();
             let layer = id();
-            let stop = (f64::from(take.length) * TICKS_PER_SECOND) as i64;
+            let stop = ticks(take.length);
             objects.push(
                 Record::new(
                     "AnimationStack",
@@ -992,9 +1052,7 @@ impl Scene {
                             property_name.into(),
                         ],
                     ));
-                    let times: Vec<i64> = (keys.iter())
-                        .map(|(at, _)| (f64::from(*at) * TICKS_PER_SECOND) as i64)
-                        .collect();
+                    let times: Vec<i64> = (keys.iter()).map(|(at, _)| ticks(*at)).collect();
                     for (axis, channel) in ["d|X", "d|Y", "d|Z"].iter().enumerate() {
                         let curve = id();
                         let values: Vec<f32> =
@@ -1064,6 +1122,11 @@ impl Scene {
                 axis("OriginalUpAxisSign", 1),
                 scale("UnitScaleFactor"),
                 scale("OriginalUnitScaleFactor"),
+                // 30 frames a second, as KOTOR keys its clips. Blender plays
+                // and bakes the file at this rate, so each key of a clip
+                // falls on a whole frame and none is lost.
+                setting("TimeMode", "enum", "", Value::I32(TIME_MODE_30)),
+                setting("CustomFrameRate", "double", "Number", Value::F64(30.0)),
             ]));
         let documents = Record::new("Documents", Vec::new())
             .with(one("Count", 1))
@@ -1294,17 +1357,18 @@ pub fn game_files(
     model: &ModelIr,
     textures: &BTreeMap<String, TextureIr>,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    model_files(model, textures, (Rows::BottomFirst, &[]))
+    model_files(model, textures, (Rows::BottomFirst, &[], None))
 }
 
 /// `game_files`, with `takes` written into the FBX file as its animations
-/// (`takes_of` makes them of a body's KOTOR clips).
+/// (`takes_of` makes them of a body's KOTOR clips), and `game`, the key of
+/// the game the model is from (`k1` or `tsl`), on its own node (`GAME`).
 pub fn game_files_with_takes(
     model: &ModelIr,
     textures: &BTreeMap<String, TextureIr>,
-    takes: &[Take],
+    (takes, game): (&[Take], &str),
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    model_files(model, textures, (Rows::BottomFirst, takes))
+    model_files(model, textures, (Rows::BottomFirst, takes, Some(game)))
 }
 
 /// A model of Jedi Academy as FBX (a GLM in its base pose, or an MD3), as
@@ -1344,7 +1408,7 @@ pub fn ja_files(
         mesh.skinned = false;
         mesh.skin = None;
     }
-    model_files(&kept, textures, (Rows::TopFirst, &[]))
+    model_files(&kept, textures, (Rows::TopFirst, &[], None))
 }
 
 /// Which row of a game's texture comes first as the viewer keeps it: the
@@ -1361,7 +1425,7 @@ enum Rows {
 fn model_files(
     model: &ModelIr,
     textures: &BTreeMap<String, TextureIr>,
-    (rows, takes): (Rows, &[Take]),
+    (rows, takes, game): (Rows, &[Take], Option<&str>),
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut scene = Scene {
         takes: takes.to_vec(),
@@ -1450,8 +1514,27 @@ fn model_files(
     }
     let root = animation_root_name(model);
     mark_skeleton(&mut scene, (model.supermodel.as_deref(), root.as_deref()));
+    mark_animation_scale(&mut scene, model.animation_scale);
+    if let (Some(node), Some(game)) = (scene.nodes.first_mut(), game) {
+        node.custom
+            .push((GAME.to_string(), Custom::Text(game.to_string())));
+    }
     files.insert(0, (model_file(&model.name), scene.fbx()));
     Ok(files)
+}
+
+/// The model's own node of `scene` (the first) given the animation scale
+/// `scale` (`ANIMATION_SCALE`), where it is a number above 0 other than 1.
+fn mark_animation_scale(scene: &mut Scene, scale: f32) {
+    if let Some(node) = scene.nodes.first_mut()
+        && scale > 0.0
+        && (scale - 1.0).abs() > 1e-6
+    {
+        node.custom.push((
+            ANIMATION_SCALE.to_string(),
+            Custom::Number(f64::from(scale)),
+        ));
+    }
 }
 
 /// The nodes of `scene` marked as a skeleton's. The nodes that move a
@@ -1521,6 +1604,14 @@ pub struct Rig {
     /// The node from which down the clips' keys are taken
     /// (`ANIMATION_ROOT`).
     pub animation_root: Option<String>,
+    /// The animation scale of the game's body the skeleton comes from
+    /// (`ANIMATION_SCALE`): 1.06 for K1's Sith trooper. The game multiplies
+    /// each clip's place keys by it. A scale of 0, as `Rig::default()` has
+    /// it, counts as 1.
+    pub animation_scale: f32,
+    /// The body's own clips, as animations of the file (`takes_of`): a
+    /// body's mesh edits, saved as its new source, keep the clips it had.
+    pub takes: Vec<Take>,
     /// For each mesh of the project's source, in order: its vertices and
     /// normals in the project's space, and the bones that move them, each
     /// an index into `nodes` with its vertices and their weights.
@@ -1754,6 +1845,8 @@ pub fn project_files_with(
             &mut scene,
             (rig.supermodel.as_deref(), rig.animation_root.as_deref()),
         );
+        mark_animation_scale(&mut scene, rig.animation_scale);
+        scene.takes = rig.takes.clone();
         files.insert(0, (project_file(&project.name), scene.fbx()));
         return Ok(files);
     }
@@ -1918,6 +2011,115 @@ mod tests {
             (turn.to_degrees() - 45.0).abs() < 0.5,
             "{}",
             turn.to_degrees()
+        );
+    }
+
+    /// A take read back by kjk's own import (`crate::import`) is a clip of
+    /// the bone it moves. The take is `takes_read_back_as_animation`'s, under
+    /// a bone `hip` turned a quarter about X at rest, so a wrong space
+    /// shows. At 1 s the bone's place is 0.5 m off its rest place along its
+    /// parent's Z, and its turn is a quarter about Z. The take comes twice,
+    /// as Blender writes an action: once for the triangle's object, which
+    /// moves no bone, and once for the armature. The armature's is read,
+    /// with no note. A third take, `Lift`, differs only in its capital, and
+    /// reads as the same clip with a note that says so.
+    #[test]
+    fn takes_read_back_as_clips() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let node =
+            |name: &str, parent: Option<usize>, translation: [f32; 3], rotation: [f32; 4]| Node {
+                name: name.to_string(),
+                parent,
+                translation,
+                rotation,
+                mesh: None,
+                custom: Vec::new(),
+                bone: parent.is_some(),
+            };
+        let scene = Scene {
+            nodes: vec![
+                node("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0]),
+                node("hip", Some(0), [0.0, 0.0, 1.0], [half, 0.0, 0.0, half]),
+                node("bone", Some(1), [0.0, 0.0, 0.5], [0.0, 0.0, 0.0, 1.0]),
+                // A triangle the bone moves, so the file is a body.
+                Node {
+                    mesh: Some(Mesh {
+                        positions: vec![[0.0, 0.0, 1.5], [0.1, 0.0, 1.5], [0.0, 0.1, 1.5]],
+                        normals: vec![[0.0, 0.0, 1.0]; 3],
+                        uv: vec![[0.0, 0.0]; 3],
+                        uv2: Vec::new(),
+                        triangles: vec![[0, 1, 2]],
+                        material: 0,
+                        skin: vec![(2, vec![(0, 1.0), (1, 1.0), (2, 1.0)])],
+                    }),
+                    ..node("skin", Some(0), [0.0; 3], [0.0, 0.0, 0.0, 1.0])
+                },
+            ],
+            materials: vec![Material {
+                name: "skin".to_string(),
+                color: [1.0; 3],
+                maps: Vec::new(),
+            }],
+            takes: vec![
+                Take {
+                    name: "skin|lift".to_string(),
+                    length: 1.0,
+                    tracks: vec![TakeTrack {
+                        node: "skin".to_string(),
+                        places: vec![(0.0, [0.0; 3]), (1.0, [0.0; 3])],
+                        turns: Vec::new(),
+                    }],
+                },
+                Take {
+                    name: "Armature|lift".to_string(),
+                    length: 1.0,
+                    tracks: vec![TakeTrack {
+                        node: "bone".to_string(),
+                        places: vec![(0.0, [0.0, 0.0, 0.5]), (1.0, [0.0, 0.0, 1.0])],
+                        turns: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, half, half])],
+                    }],
+                },
+                Take {
+                    name: "Armature|Lift".to_string(),
+                    length: 1.0,
+                    tracks: vec![TakeTrack {
+                        node: "skin".to_string(),
+                        places: vec![(0.0, [0.0; 3]), (1.0, [0.0; 3])],
+                        turns: Vec::new(),
+                    }],
+                },
+            ],
+        };
+        let path = std::env::temp_dir().join(format!("kjk-takes-{}.fbx", std::process::id()));
+        std::fs::write(&path, scene.fbx()).unwrap();
+        let imported = crate::import(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let names: Vec<&str> = (imported.model.animations.iter())
+            .map(|clip| clip.name.as_str())
+            .collect();
+        assert_eq!(names, ["lift"]);
+        assert_eq!(
+            imported.source.notes.len(),
+            1,
+            "{:?}",
+            imported.source.notes
+        );
+        assert!(imported.source.notes[0].contains("lift and Lift"));
+        let clip = &imported.model.animations[0];
+        assert!((clip.length - 1.0).abs() < 1e-3);
+        let track = (clip.tracks.iter())
+            .find(|track| track.node == "bone")
+            .expect("the bone is keyed");
+        let (at, place) = *track.positions.last().unwrap();
+        assert!((at - 1.0).abs() < 1e-3);
+        assert!(
+            place[0].abs() < 1e-3 && place[1].abs() < 1e-3 && (place[2] - 0.5).abs() < 1e-3,
+            "{place:?}"
+        );
+        let (_, turn) = *track.orientations.last().unwrap();
+        assert!(
+            (turn[2] - half).abs() < 1e-3 && (turn[3] - half).abs() < 1e-3,
+            "{turn:?}"
         );
     }
 }

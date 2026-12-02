@@ -1562,6 +1562,32 @@ pub struct WrittenSkin {
     pub vertex_weights: Vec<[f32; 4]>,
 }
 
+/// One of a model's own clips, as `written_tree_with_clips` writes it: its
+/// name (fewer than 32 characters), its length and the time it blends in
+/// from the clip before it (seconds), its events (each a time in seconds
+/// and a name of fewer than 32 characters, such as `hit` or
+/// `snd_footstep`), and the keys of each node it moves.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WrittenClip {
+    pub name: String,
+    pub length: f32,
+    pub transition: f32,
+    pub events: Vec<(f32, String)>,
+    pub tracks: Vec<WrittenTrack>,
+}
+
+/// The keys of one node in a clip: the node (an index into the node list),
+/// and at each key's time in seconds its place as an offset from its rest
+/// place, and its turn (a quaternion, x y z w), both in its parent's space,
+/// as the games read a clip (`asset_odyssey::anim`). A node with no place
+/// keys keeps its rest place, and one with no turn keys its rest turn.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WrittenTrack {
+    pub node: usize,
+    pub positions: Vec<(f32, [f32; 3])>,
+    pub orientations: Vec<(f32, [f32; 4])>,
+}
+
 /// A K1 model file and its MDX of the node tree `nodes`, the first its root
 /// named `name`, with no controller and no animation, and `supermodel` as
 /// its supermodel ("null" for none): the model its animations come from.
@@ -1596,6 +1622,40 @@ pub fn written_tree(
     nodes: &[WrittenNode],
     animation_root: Option<usize>,
 ) -> Result<(Vec<u8>, Vec<u8>), FormatError> {
+    written_tree_with_clips(name, supermodel, nodes, animation_root, (1.0, &[]))
+}
+
+/// `written_tree`, with `animation_scale` in the model's header (the game
+/// multiplies each clip's place keys by it, its own and its supermodel's)
+/// and `clips` as the model's own animations. The games
+/// look for a clip in the model first, then down its supermodels, so a
+/// clip here of the same name as a supermodel's takes its place.
+///
+/// Layout, after the lists of children: each clip's header (its geometry
+/// header of 80 bytes, the animation type, then its length, transition,
+/// root name and events), its events (36 bytes each), then a copy of the
+/// model's node tree in the same order and with the same names. A node the
+/// clip moves has a controller for its place keys (3 columns) and one for
+/// its turn keys (4 columns, x y z w), and its data: the place keys' times
+/// and values, then the turn keys'. Last comes the list of the clips.
+///
+/// Refused, besides as `written_tree` refuses, when a clip's name or an
+/// event's does not fit, when a track names no node, when a key is not a
+/// number, when a node has two tracks in one clip, or when a node's keys are
+/// more than its data can number (a
+/// controller counts its rows and finds its data with 16 bits).
+pub fn written_tree_with_clips(
+    name: &str,
+    supermodel: &str,
+    nodes: &[WrittenNode],
+    animation_root: Option<usize>,
+    (animation_scale, clips): (f32, &[WrittenClip]),
+) -> Result<(Vec<u8>, Vec<u8>), FormatError> {
+    if !(animation_scale.is_finite() && animation_scale > 0.0) {
+        return Err(unsupported(format!(
+            "{name}: its animation scale {animation_scale} is not one"
+        )));
+    }
     const GEOMETRY: usize = 80;
     const MODEL: usize = 116;
     const MESH: usize = 332;
@@ -1692,6 +1752,54 @@ pub fn written_tree(
                 return Err(unsupported(format!(
                     "{}: its skin names no node",
                     mesh.name
+                )));
+            }
+        }
+    }
+    for clip in clips {
+        if clip.name.is_empty() || clip.name.len() >= 32 || !clip.name.is_ascii() {
+            return Err(unsupported(format!(
+                "{:?} does not fit a clip's name",
+                clip.name
+            )));
+        }
+        if !(clip.length.is_finite() && clip.transition.is_finite()) {
+            return Err(unsupported(format!(
+                "{}: its length is not a number",
+                clip.name
+            )));
+        }
+        for (at, event) in &clip.events {
+            if !at.is_finite() || event.len() >= 32 || !event.is_ascii() {
+                return Err(unsupported(format!(
+                    "{}: its event {event:?} does not fit",
+                    clip.name
+                )));
+            }
+        }
+        for (at, track) in clip.tracks.iter().enumerate() {
+            if track.node >= nodes.len() {
+                return Err(unsupported(format!("{}: a track names no node", clip.name)));
+            }
+            // The reader takes a node's controllers one after the other, so
+            // two tracks of one node would read back out of time order.
+            if clip.tracks[..at]
+                .iter()
+                .any(|before| before.node == track.node)
+            {
+                return Err(unsupported(format!(
+                    "{}: {} has two tracks",
+                    clip.name, nodes[track.node].name
+                )));
+            }
+            let places = (track.positions.iter())
+                .flat_map(|(at, place)| std::iter::once(at).chain(place.iter()));
+            let turns = (track.orientations.iter())
+                .flat_map(|(at, turn)| std::iter::once(at).chain(turn.iter()));
+            if !places.chain(turns).all(|value| value.is_finite()) {
+                return Err(unsupported(format!(
+                    "{}: a key of {} is not a number",
+                    clip.name, nodes[track.node].name
                 )));
             }
         }
@@ -1999,6 +2107,149 @@ pub fn written_tree(
         put_u32(&mut data, at + 52, children.len() as u32);
     }
 
+    // The clips: each its header and events, then its copy of the node
+    // tree, each node with its keys.
+    let mut clip_offsets = Vec::with_capacity(clips.len());
+    for clip in clips {
+        const CLIP: usize = GEOMETRY + 56;
+        let clip_at = data.len();
+        clip_offsets.push(clip_at as u32);
+        data.resize(clip_at + CLIP, 0);
+        put_text(&mut data, clip_at + 8, 32, &clip.name);
+        put_u32(&mut data, clip_at + 44, nodes.len() as u32);
+        // The geometry header's type: an animation.
+        data[clip_at + 76] = 5;
+        put_f32(&mut data, clip_at + 80, clip.length);
+        put_f32(&mut data, clip_at + 84, clip.transition);
+        put_text(&mut data, clip_at + 88, 32, name);
+        if !clip.events.is_empty() {
+            let events_at = data.len();
+            for (at, event) in &clip.events {
+                let record = data.len();
+                data.resize(record + 36, 0);
+                put_f32(&mut data, record, *at);
+                put_text(&mut data, record + 4, 32, event);
+            }
+            put_u32(&mut data, clip_at + 120, events_at as u32);
+            put_u32(&mut data, clip_at + 124, clip.events.len() as u32);
+            put_u32(&mut data, clip_at + 128, clip.events.len() as u32);
+        }
+        let mut clip_headers = vec![0usize; nodes.len()];
+        for &index in &order {
+            let node = &nodes[index];
+            let number = place_in_order[index] as u16;
+            let at = data.len();
+            data.resize(at + NODE_HEADER, 0);
+            put_u16(&mut data, at, FLAG_HEADER);
+            put_u16(&mut data, at + 2, number);
+            put_u16(&mut data, at + 4, number);
+            put_u32(&mut data, at + 8, clip_at as u32);
+            put_u32(
+                &mut data,
+                at + 12,
+                node.parent.map_or(0, |parent| clip_headers[parent]) as u32,
+            );
+            for (axis, value) in node.position.iter().enumerate() {
+                put_f32(&mut data, at + 16 + axis * 4, *value);
+            }
+            let [x, y, z, w] = unit_quaternion(node.orientation);
+            for (k, value) in [w, x, y, z].iter().enumerate() {
+                put_f32(&mut data, at + 28 + k * 4, *value);
+            }
+            clip_headers[index] = at;
+            // The node's keys, place keys first. Each controller is its
+            // kind, its rows, where its times and its values start in the
+            // node's data, and its columns.
+            let mut controllers: Vec<(u32, usize, usize, usize, u8)> = Vec::new();
+            let mut floats: Vec<f32> = Vec::new();
+            for track in clip.tracks.iter().filter(|track| track.node == index) {
+                if !track.positions.is_empty() {
+                    let times = floats.len();
+                    floats.extend(track.positions.iter().map(|(at, _)| *at));
+                    let values = floats.len();
+                    floats.extend(track.positions.iter().flat_map(|(_, place)| *place));
+                    controllers.push((
+                        CONTROLLER_POSITION,
+                        track.positions.len(),
+                        times,
+                        values,
+                        3,
+                    ));
+                }
+                if !track.orientations.is_empty() {
+                    let times = floats.len();
+                    floats.extend(track.orientations.iter().map(|(at, _)| *at));
+                    let values = floats.len();
+                    floats.extend(
+                        (track.orientations.iter()).flat_map(|(_, turn)| unit_quaternion(*turn)),
+                    );
+                    controllers.push((
+                        CONTROLLER_ORIENTATION,
+                        track.orientations.len(),
+                        times,
+                        values,
+                        4,
+                    ));
+                }
+            }
+            if controllers.is_empty() {
+                continue;
+            }
+            // A controller finds its times and its values with 16 bits.
+            if floats.len() > usize::from(u16::MAX) {
+                return Err(unsupported(format!(
+                    "{}: {} has more keys than a node can hold",
+                    clip.name, node.name
+                )));
+            }
+            let keys_at = data.len();
+            for (kind, rows, times, values, columns) in &controllers {
+                let key = data.len();
+                data.resize(key + 16, 0);
+                put_u32(&mut data, key, *kind);
+                put_u16(&mut data, key + 4, u16::MAX);
+                put_u16(&mut data, key + 6, *rows as u16);
+                put_u16(&mut data, key + 8, *times as u16);
+                put_u16(&mut data, key + 10, *values as u16);
+                data[key + 12] = *columns;
+            }
+            let floats_at = data.len();
+            for value in &floats {
+                data.extend_from_slice(&value.to_bits().to_le_bytes());
+            }
+            put_u32(&mut data, at + 56, keys_at as u32);
+            put_u32(&mut data, at + 60, controllers.len() as u32);
+            put_u32(&mut data, at + 64, controllers.len() as u32);
+            put_u32(&mut data, at + 68, floats_at as u32);
+            put_u32(&mut data, at + 72, floats.len() as u32);
+            put_u32(&mut data, at + 76, floats.len() as u32);
+        }
+        for &index in &order {
+            let children = &children_of[index];
+            if children.is_empty() {
+                continue;
+            }
+            let children_at = data.len();
+            for &child in children {
+                data.extend_from_slice(&(clip_headers[child] as u32).to_le_bytes());
+            }
+            let at = clip_headers[index];
+            put_u32(&mut data, at + 44, children_at as u32);
+            put_u32(&mut data, at + 48, children.len() as u32);
+            put_u32(&mut data, at + 52, children.len() as u32);
+        }
+        put_u32(&mut data, clip_at + 40, clip_headers[0] as u32);
+    }
+    if !clip_offsets.is_empty() {
+        let list_at = data.len();
+        for offset in &clip_offsets {
+            data.extend_from_slice(&offset.to_le_bytes());
+        }
+        put_u32(&mut data, GEOMETRY + 8, list_at as u32);
+        put_u32(&mut data, GEOMETRY + 12, clip_offsets.len() as u32);
+        put_u32(&mut data, GEOMETRY + 16, clip_offsets.len() as u32);
+    }
+
     // The geometry header: K1's mark, the name, the root and the count of
     // nodes, and the model type; then the model header.
     put_u32(&mut data, 0, 4_273_776);
@@ -2013,7 +2264,7 @@ pub fn written_tree(
         put_f32(&mut data, model + 36 + axis * 4, high[axis]);
     }
     put_f32(&mut data, model + 48, radius);
-    put_f32(&mut data, model + 52, 1.0);
+    put_f32(&mut data, model + 52, animation_scale);
     put_text(&mut data, model + 56, 32, supermodel);
     if let Some(root) = animation_root {
         put_u32(&mut data, model + 88, header_at[root] as u32);
@@ -2069,4 +2320,121 @@ fn rotate(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
         v[1] + w * t[1] + (z * t[0] - x * t[2]),
         v[2] + w * t[2] + (x * t[1] - y * t[0]),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A model with a clip reads back as `Model::parse` reads a game's: the
+    /// clip's name, length, transition and events, and in its copy of the
+    /// node tree, the keys of the one bone it moves, a place controller of
+    /// 3 columns and a turn controller of 4. The other nodes have none.
+    #[test]
+    fn clips_read_back() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let node = |name: &str, parent: Option<usize>, position: [f32; 3]| WrittenNode {
+            name: name.to_string(),
+            parent,
+            position,
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            ..WrittenNode::default()
+        };
+        let nodes = vec![
+            node("c_test", None, [0.0; 3]),
+            node("hip", Some(0), [0.0, 0.0, 1.0]),
+            node("arm", Some(1), [0.2, 0.0, 0.5]),
+        ];
+        let clip = WrittenClip {
+            name: "wave".to_string(),
+            length: 2.0,
+            transition: 0.25,
+            events: vec![(1.0, "snd_footstep".to_string())],
+            tracks: vec![WrittenTrack {
+                node: 2,
+                positions: vec![(0.0, [0.0; 3]), (2.0, [0.0, 0.0, 0.1])],
+                orientations: vec![
+                    (0.0, [0.0, 0.0, 0.0, 1.0]),
+                    (1.0, [half, 0.0, 0.0, half]),
+                    (2.0, [0.0, 0.0, 0.0, 1.0]),
+                ],
+            }],
+        };
+        let (mdl, mdx) =
+            written_tree_with_clips("c_test", "s_test", &nodes, Some(1), (1.06, &[clip]))
+                .expect("the model is written");
+        let model = Model::parse(&mdl, &mdx).expect("the model is read");
+        assert_eq!(model.animations.len(), 1);
+        assert_eq!(model.animation_scale, 1.06);
+        let read = &model.animations[0];
+        assert_eq!(read.name, "wave");
+        assert_eq!((read.length, read.transition), (2.0, 0.25));
+        assert_eq!(read.events, vec![(1.0, "snd_footstep".to_string())]);
+        assert_eq!(read.root.name, "c_test");
+        let hip = &read.root.children[0];
+        assert_eq!(hip.name, "hip");
+        assert!(hip.controllers.is_empty());
+        let arm = &hip.children[0];
+        assert_eq!(arm.name, "arm");
+        let place = (arm.controllers.iter())
+            .find(|controller| controller.kind == CONTROLLER_POSITION)
+            .expect("the place keys");
+        assert_eq!(place.columns, 3);
+        assert_eq!(place.times, vec![0.0, 2.0]);
+        assert_eq!(place.values, vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.1]);
+        let turn = (arm.controllers.iter())
+            .find(|controller| controller.kind == CONTROLLER_ORIENTATION)
+            .expect("the turn keys");
+        assert_eq!(turn.columns, 4);
+        assert_eq!(turn.times, vec![0.0, 1.0, 2.0]);
+        assert!((turn.values[4] - half).abs() < 1e-6 && (turn.values[7] - half).abs() < 1e-6);
+        // The model's own tree is as `written_tree` writes it.
+        assert_eq!(model.root.children[0].children[0].name, "arm");
+    }
+
+    /// A clip with two tracks on one node is refused, as they would read
+    /// back as one controller's keys out of time order.
+    #[test]
+    fn two_tracks_on_one_node_are_refused() {
+        let nodes = vec![
+            WrittenNode {
+                name: "c_test".to_string(),
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                ..WrittenNode::default()
+            },
+            WrittenNode {
+                name: "hip".to_string(),
+                parent: Some(0),
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                ..WrittenNode::default()
+            },
+        ];
+        let track = |at: f32| WrittenTrack {
+            node: 1,
+            positions: vec![(at, [0.0; 3])],
+            orientations: Vec::new(),
+        };
+        let clip = WrittenClip {
+            name: "walk".to_string(),
+            length: 1.0,
+            tracks: vec![track(0.0), track(0.5)],
+            ..WrittenClip::default()
+        };
+        assert!(written_tree_with_clips("c_test", "null", &nodes, None, (1.0, &[clip])).is_err());
+    }
+
+    /// A clip's name of 32 characters does not fit and is refused.
+    #[test]
+    fn long_clip_names_are_refused() {
+        let nodes = vec![WrittenNode {
+            name: "c_test".to_string(),
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            ..WrittenNode::default()
+        }];
+        let clip = WrittenClip {
+            name: "a".repeat(32),
+            ..WrittenClip::default()
+        };
+        assert!(written_tree_with_clips("c_test", "null", &nodes, None, (1.0, &[clip])).is_err());
+    }
 }

@@ -364,6 +364,29 @@ script, `edit clip walk` plays a clip, `edit clip pause`, `edit clip play`
 and `edit clip at 0.4` stop, start and stand it, and `edit clip off` stops
 it.
 
+A body from an FBX file brings its own clips: each animation in the file,
+such as each action Blender exports, is a clip of its name, listed before
+its supermodels' clips. A clip of the same name as a supermodel's takes
+its place. So a clip made or changed in Blender plays in the viewer as the
+game would play it. kjk reads each bone's place and turn at every key of
+the animation, in its parent's space. A bone that stays at rest the whole
+clip is left out of it. Blender puts the armature's name in front of each
+action's name (`Armature|wave`), and kjk leaves that out. A clip's name has
+no capitals, so two actions whose names differ only in capitals, such as
+`Wave` and `wave`, are read as one clip. kjk keeps the one that moves more
+bones, and the file section of the Model tab says so. Saving mesh edits
+keeps the body's own clips. Export from
+Blender with **Bake Animation** and **All Actions** ticked, so each action
+is written. kjk takes the body's rest pose from its skin, which always keeps it, so
+the frame Blender stands on when it exports does not move the rest pose.
+It does matter for a bone that an action does not key. Blender poses such
+a bone as it stood when the file was exported, and writes that pose into
+the action. kjk's own FBX keys every bone in every clip, so its clips are
+safe. In a new action, key every bone the clip should hold at rest, or
+clear the pose (Pose, Clear Transform, All) with no action active before
+exporting. A model project takes the clips in with Blender's file
+(Import changes), as part of its source.
+
 More models can be shown with the first to compare them, up to 8 models
 in all. Add a model…, beside the Outliner's heading, opens a window that picks its game, KOTOR 1, KOTOR 2 or Jedi Academy, and
 takes its name. As a name is typed, it suggests up to 12 models
@@ -548,6 +571,45 @@ such a body by its bones' names, as it poses the game's own bodies. Exported as
 `n_sithsoldier`, a body rigged on K1's Sith trooper replaces every Sith
 trooper of K1.
 
+A body's own clips, the ones its FBX file brings ("The model viewer"),
+are written into the exported model as well. The game looks for a clip in
+the body first and in its supermodel second. So a clip of the body's own
+plays instead of the supermodel's clip of the same name, and a clip of a
+new name is added to the ones the body can play. A body with a wave made
+in Blender keeps all its supermodel's clips and gains the wave. The Export
+section says how many clips of its own the body has and names them.
+
+The export leaves out each clip of the body's own that moves the body as
+the supermodel's clip of the same name does. The body then plays the
+supermodel's clip, as before. A clip counts as the same when its length is
+within half a frame (1/48 of a second) of the other's, and each bone stays
+within 5 mm and 1 degree of where the other clip puts it, at every key of
+either clip. The clips compared are the ones the exported body would
+play from its supermodel. A clip the source body had of its own is
+written, because the exported body names only the supermodel. K1's Sith
+trooper has 2 such clips of its own, `pause1` and `pause2`, which replace
+`s_female02`'s. A Sith trooper brought back from Blender with all 267 of
+its clips, of which the creator changed `bow` and added `wave`, writes 4
+clips: `bow`, `wave`, `pause1` and `pause2`. It leaves out the other 264. A
+written clip takes the supermodel's events (such as an attack's `hit`) and
+its blend-in time, because FBX keeps neither. The events' times are
+stretched to the new clip's length. When the export is done, its message
+says how many clips it wrote and how many it left out. The supermodel's
+clips are read from the game the body is for, because two games can have
+a supermodel of one name with other clips. K1's and TSL's `s_female02`
+differ in 55 clips. A rigged project is for the game its skeleton came
+from, and its `model.toml` keeps it (`game`). kjk's FBX export of a game
+body names its game (`kjk_game`), and Blender keeps that. Where neither
+says, the supermodel is read from each of KOTOR 1 and KOTOR 2 that has it,
+and a clip is left out only when it matches in each of them. Where no game
+can be read, or none has the supermodel, every clip of the body's own is
+written, and the message says why. The
+keys are adjusted as the body is: a scale scales every bone's place keys,
+and a turn turns the keys of the bones directly under the body's own node.
+A clip's name must have 1 to 31 letters, digits or signs, without accents.
+The export refuses a body whose clip has a longer name, so the action must
+be renamed in Blender.
+
 The files are the model (`MODEL.mdl` and `MODEL.mdx`) with its hooks, the
 color texture as a PNG (`TEXTURE.png`), and the material's normal,
 roughness and metallic maps beside it (`TEXTURE_normal.png` and so on) for
@@ -581,12 +643,17 @@ drawing, and the panel then says what it wrote.
     of texture places, its lightmap's, is kept as a second UV map.
 - **A KOTOR body's clips** are written too when **With the body's clips**
   is ticked. Each clip, the body's own and its supermodels', becomes an
-  FBX animation, which Blender reads as an action of its own: 266 actions
-  for K1's Sith trooper. Each bone's keys are its place and turn in its
-  parent's space, as the game poses it, with linear keys between them. So
-  a creator starts from the game's own motion. Blender starts each action
-  at frame 1, and plays the file at 24 frames a second. The FBX file of a
-  body with all its clips is large, about 25 MB for the Sith trooper.
+  FBX animation, which Blender reads as an action of its own: 267 actions
+  for K1's Sith trooper. The file asks for 30 frames a second, as KOTOR
+  keys its clips. Every bone is keyed on every frame, with its place and
+  turn in its parent's space as the game poses it then. So a creator
+  starts from the game's own motion, and Blender has nothing to blend on
+  its own. A clip opened in Blender and exported again unchanged stays
+  within 3.5 mm and 0.72 degrees of the game's. A bone the clip leaves at
+  rest is keyed at rest. Without those keys, Blender would pose it as it
+  stood when the file was exported, which may be another clip's pose.
+  Blender starts each action at frame 1. The FBX file of a
+  body with all its clips is large, about 120 MB for the Sith trooper.
 - **A model project** is written as the viewer shows it, with its scale,
   turn and origin in its vertices. In Blender the model stands at the
   origin the game holds it by. Its meshes hang under one empty object

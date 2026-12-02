@@ -59,6 +59,9 @@ pub struct Imported {
     /// (`fbx::ANIMATION_ROOT`). The model's nodes are animated from it
     /// down, and no others.
     pub animation_root: Option<String>,
+    /// The game kjk's FBX export named on a KOTOR model's node
+    /// (`fbx::GAME`), by its key (`k1` or `tsl`).
+    pub game: Option<String>,
 }
 
 /// What the file says about itself.
@@ -71,6 +74,9 @@ pub struct Source {
     /// its up axis, before ufbx converted them.
     pub unit_meters: f64,
     pub up: &'static str,
+    /// What the import left out of the file or changed, each said for the
+    /// creator, such as two actions read as one clip (`read_clips`).
+    pub notes: Vec<String>,
 }
 
 /// One material of the model, with every texture map it names.
@@ -162,8 +168,25 @@ pub fn import(path: &Path) -> Result<Imported, String> {
     // file with a skeleton, after the model's own node, each under the
     // nearest of them above it. A bone Blender adds at the end of a chain (named
     // `_end`) moves nothing and is left out.
+    //
+    // Each bone stands where the skin binds it (its bind pose), not where
+    // the file's scene puts it: Blender writes its bones as they are posed
+    // at the frame it exports from, and only the skin keeps their rest. A
+    // node with no bind keeps its place under its parent as the file has it.
     let mut skeleton: Vec<(u32, NodeIr)> = Vec::new();
     let mut worlds: Vec<ufbx::Matrix> = vec![identity_matrix()];
+    let mut file_worlds: Vec<ufbx::Matrix> = vec![identity_matrix()];
+    let mut bind_worlds: HashMap<u32, ufbx::Matrix> = HashMap::new();
+    for pose in scene.poses.iter().filter(|pose| pose.is_bind_pose) {
+        for bone in pose.bone_poses.iter() {
+            bind_worlds.insert(bone.bone_node.element.typed_id, bone.bone_to_world);
+        }
+    }
+    for cluster in scene.skin_clusters.iter() {
+        if let Some(bone) = cluster.bone_node.as_ref() {
+            bind_worlds.insert(bone.element.typed_id, cluster.bind_to_world);
+        }
+    }
     let binds: std::collections::HashSet<u32> = (scene.skin_clusters.iter())
         .filter_map(|cluster| cluster.bone_node.as_ref().map(|bone| bone.element.typed_id))
         .collect();
@@ -205,7 +228,14 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         // Without its scale: Blender's FBX export scales an armature 100
         // times (its centimeters), which would shrink every bone's place in
         // its parent. The places stay in meters, as the model's are.
-        let world = without_scale(&node.node_to_world);
+        let file_world = without_scale(&node.node_to_world);
+        let world = match bind_worlds.get(&node.element.typed_id) {
+            Some(bind) => without_scale(bind),
+            None => ufbx::matrix_mul(
+                &worlds[parent],
+                &ufbx::matrix_mul(&ufbx::matrix_invert(&file_worlds[parent]), &file_world),
+            ),
+        };
         let local = ufbx::matrix_to_transform(&ufbx::matrix_mul(
             &ufbx::matrix_invert(&worlds[parent]),
             &world,
@@ -223,6 +253,7 @@ pub fn import(path: &Path) -> Result<Imported, String> {
             },
         ));
         worlds.push(world);
+        file_worlds.push(file_world);
     }
     let bone_of = |id: u32| {
         skeleton
@@ -242,7 +273,8 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         };
         let Some(mesh) = node.mesh.as_ref() else {
             if text(fbx::ROLE).as_deref() == Some(fbx::HOOK_ROLE) {
-                let place = &node.node_to_world;
+                let place =
+                    bone_of(node.element.typed_id).map_or(&node.node_to_world, |at| &worlds[at]);
                 let name: &str = node.element.name.as_ref();
                 hooks.push((
                     name.to_string(),
@@ -350,6 +382,14 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         .find(|name| !name.is_empty());
     let settings = &scene.settings;
     let creator: &str = scene.metadata.creator.as_ref();
+    // The animation scale kjk's export wrote for a KOTOR body, 1 for any
+    // other file.
+    let animation_scale = (scene.nodes.iter())
+        .filter_map(|node| node.element.props.find_prop(fbx::ANIMATION_SCALE))
+        .map(|prop| prop.value_vec4.x as f32)
+        .find(|scale| scale.is_finite() && *scale > 0.0)
+        .unwrap_or(1.0);
+    let (animations, notes) = read_clips(&scene, &skeleton, animation_scale);
     Ok(animated_from_root(Imported {
         model: ModelIr {
             name: stem.clone(),
@@ -367,8 +407,8 @@ pub fn import(path: &Path) -> Result<Imported, String> {
             meshes,
             lights: Vec::new(),
             emitters: Vec::new(),
-            animations: Vec::new(),
-            animation_scale: 1.0,
+            animations,
+            animation_scale,
             affected_by_fog: true,
             refusals: Vec::new(),
             folded: Vec::new(),
@@ -379,6 +419,7 @@ pub fn import(path: &Path) -> Result<Imported, String> {
             creator: creator.to_string(),
             unit_meters: settings.original_unit_meters,
             up: original_up(settings),
+            notes,
         },
         materials,
         missing,
@@ -389,8 +430,206 @@ pub fn import(path: &Path) -> Result<Imported, String> {
             .map(|prop| prop.value_str.as_ref().to_string())
             .find(|name| !name.is_empty()),
         animation_root,
+        game: (scene.nodes.iter())
+            .filter_map(|node| node.element.props.find_prop(fbx::GAME))
+            .map(|prop| prop.value_str.as_ref().to_string())
+            .find(|key| !key.is_empty()),
     }))
 }
+
+/// The file's animations as KOTOR clips: each animation stack, such as a
+/// Blender action, a clip of its name (lowercased, and without the
+/// `Armature|` Blender puts in front) and its length. The clip keys each
+/// bone of `skeleton` (the import's nodes, after the model's own) that
+/// moves in it, at each time any of the stack's curves has a key: its
+/// place as an offset from its rest place, and its turn, in its parent's
+/// space, as kjk poses a body (`AnimationIr::local`). A bone that stays at
+/// rest the whole clip has no keys. A file with no skeleton has no clips.
+/// The place offsets are divided by `animation_scale`, the body's, as the
+/// game multiplies them by it.
+///
+/// A bone the stack does not animate stays at rest, wherever the file's
+/// scene stands it. Blender writes each action once for each object it
+/// exports, each a stack of its own (`Armature|walk`, `rhand|walk`). Of the
+/// stacks of one name, the clip is read from the one that animates the
+/// most nodes of the skeleton.
+///
+/// Also a note for each two actions whose names differ only in capitals,
+/// such as `Wave` and `wave`: a clip's name has none, so only one of them
+/// is kept.
+fn read_clips(
+    scene: &ufbx::Scene,
+    skeleton: &[(u32, NodeIr)],
+    animation_scale: f32,
+) -> (Vec<asset_odyssey::anim::AnimationIr>, Vec<String>) {
+    use asset_odyssey::anim::{AnimationIr, NodeTrack};
+    if skeleton.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    // Each clip's name as the file writes it, without Blender's object in
+    // front, to tell two actions apart from one action written twice.
+    let mut written_as: HashMap<String, String> = HashMap::new();
+    let mut notes = Vec::new();
+    let at_in_scene: HashMap<u32, usize> = (scene.nodes.iter().enumerate())
+        .map(|(at, node)| (node.element.typed_id, at))
+        .collect();
+    let mut clips: Vec<(usize, asset_odyssey::anim::AnimationIr)> = Vec::new();
+    for stack in scene.anim_stacks.iter() {
+        // The nodes the stack's curves move.
+        let moved: std::collections::HashSet<u32> = (stack.layers.iter())
+            .flat_map(|layer| layer.anim_props.iter())
+            .map(|prop| prop.element.element_id)
+            .collect();
+        let moved_here: Vec<bool> = (skeleton.iter())
+            .map(|(id, _)| {
+                (at_in_scene.get(id))
+                    .is_some_and(|&at| moved.contains(&scene.nodes[at].element.element_id))
+            })
+            .collect();
+        let (begin, end) = (stack.time_begin, stack.time_end.max(stack.time_begin));
+        // Every key time of the stack's curves, within its span.
+        let mut times: Vec<f64> = (stack.layers.iter())
+            .flat_map(|layer| layer.anim_values.iter())
+            .flat_map(|value| value.curves.iter().flatten())
+            .flat_map(|curve| curve.keyframes.iter().map(|key| key.time))
+            .filter(|time| *time >= begin - 1e-6 && *time <= end + 1e-6)
+            .collect();
+        times.push(begin);
+        times.sort_by(f64::total_cmp);
+        times.dedup_by(|b, a| (*b - *a).abs() < 1e-4);
+        // Each bone's place and turn at each time.
+        let mut keys: Vec<Vec<BoneKey>> = vec![Vec::new(); skeleton.len()];
+        for &time in &times {
+            // Each node's place in the file's space at this time, from its
+            // parents' down (`posed_world`): only the nodes the skeleton
+            // needs are posed. Posing the whole scene, meshes and all, took
+            // 10 minutes for a body with 267 clips.
+            let mut posed: Vec<Option<ufbx::Matrix>> = vec![None; scene.nodes.len()];
+            let mut worlds: Vec<ufbx::Matrix> = vec![identity_matrix()];
+            for (k, (id, node)) in skeleton.iter().enumerate() {
+                let world = (at_in_scene.get(id)).map_or_else(identity_matrix, |&at| {
+                    without_scale(&posed_world(scene, &stack.anim, time, at, &mut posed))
+                });
+                worlds.push(world);
+                if !moved_here[k] {
+                    keys[k].push(((time - begin) as f32, node.translation, node.rotation));
+                    continue;
+                }
+                let parent = node.parent.unwrap_or(0);
+                let local = ufbx::matrix_to_transform(&ufbx::matrix_mul(
+                    &ufbx::matrix_invert(&worlds[parent.min(worlds.len() - 1)]),
+                    &world,
+                ));
+                let (p, q) = (local.translation, local.rotation);
+                keys[k].push((
+                    (time - begin) as f32,
+                    [p.x as f32, p.y as f32, p.z as f32],
+                    [q.x as f32, q.y as f32, q.z as f32, q.w as f32],
+                ));
+            }
+        }
+        let tracks = (skeleton.iter().zip(keys))
+            .filter(|((_, node), _)| node.animated)
+            .filter_map(|((_, node), keys)| {
+                let rest = node.translation;
+                let turn = node.rotation;
+                let moves = keys.iter().any(|(_, place, quat)| {
+                    let off = (0..3)
+                        .map(|i| (place[i] - rest[i]).abs())
+                        .fold(0.0_f32, f32::max);
+                    let dot: f32 = (0..4).map(|i| quat[i] * turn[i]).sum();
+                    off > 1e-5 || dot.abs() < 1.0 - 1e-6
+                });
+                moves.then(|| NodeTrack {
+                    node: node.name.clone(),
+                    positions: (keys.iter())
+                        .map(|(at, place, _)| {
+                            (
+                                *at,
+                                [0, 1, 2].map(|i| (place[i] - rest[i]) / animation_scale),
+                            )
+                        })
+                        .collect(),
+                    orientations: keys.iter().map(|(at, _, quat)| (*at, *quat)).collect(),
+                })
+            })
+            .collect();
+        let name: &str = stack.element.name.as_ref();
+        let as_written = name.rsplit('|').next().unwrap_or(name).trim().to_string();
+        let name = as_written.to_ascii_lowercase();
+        match written_as.get(&name) {
+            Some(before) if *before != as_written => {
+                let note = format!(
+                    "The actions {before} and {as_written} are read as one clip, {name}, as a \
+                     clip's name has no capitals. The one that moves more bones is kept. Rename \
+                     one of them in Blender to keep both."
+                );
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+            Some(_) => {}
+            None => {
+                written_as.insert(name.clone(), as_written.clone());
+            }
+        }
+        let animates = moved_here.iter().filter(|moved| **moved).count();
+        if let Some(at) = clips.iter().position(|(_, clip)| clip.name == name) {
+            if clips[at].0 >= animates {
+                continue;
+            }
+            clips.remove(at);
+        }
+        clips.push((
+            animates,
+            AnimationIr {
+                name,
+                length: (end - begin) as f32,
+                transition: CLIP_TRANSITION,
+                root: None,
+                tracks,
+                settings: Vec::new(),
+                events: Vec::new(),
+            },
+        ));
+    }
+    (clips.into_iter().map(|(_, clip)| clip).collect(), notes)
+}
+
+/// Node `at` of `scene` (its index in `scene.nodes`) in the file's space,
+/// as `anim` poses it at `time`: its parent's place times its own place in
+/// its parent's (`ufbx::evaluate_transform`). Each node posed is kept in
+/// `posed`, so a parent is posed once for all its children.
+fn posed_world(
+    scene: &ufbx::Scene,
+    anim: &ufbx::Anim,
+    time: f64,
+    at: usize,
+    posed: &mut [Option<ufbx::Matrix>],
+) -> ufbx::Matrix {
+    if let Some(known) = posed[at] {
+        return known;
+    }
+    let node = &scene.nodes[at];
+    let local = ufbx::transform_to_matrix(&ufbx::evaluate_transform(anim, node, time));
+    let world = match node.parent.as_ref() {
+        Some(parent) => {
+            let above = posed_world(scene, anim, time, parent.element.typed_id as usize, posed);
+            ufbx::matrix_mul(&above, &local)
+        }
+        None => local,
+    };
+    posed[at] = Some(world);
+    world
+}
+
+/// A bone's key read from a file: its time (seconds from the clip's
+/// start), its place and its turn in its parent's space.
+type BoneKey = (f32, [f32; 3], [f32; 4]);
+
+/// How long a clip read from a file blends in from the clip before it
+/// (seconds), as most of the games' clips do.
+const CLIP_TRANSITION: f32 = 0.25;
 
 /// `imported` with only its animation root and the nodes under it
 /// animated, where the file names a root that is one of its nodes. A head

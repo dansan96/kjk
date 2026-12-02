@@ -10,6 +10,7 @@
 //! kjk's drawing (`import`). A mesh with more vertices than a KOTOR mesh
 //! can number (65,535) is cut into several meshes.
 
+use asset_odyssey::anim::AnimationIr;
 use asset_odyssey::model::ModelIr;
 use fmt_odyssey::mdl::{WrittenHook, WrittenMesh};
 
@@ -183,7 +184,8 @@ pub(crate) fn png(image: &image::DynamicImage) -> Result<Vec<u8>, String> {
 /// Every file `project` exports as `settings` say, by its file name:
 ///
 /// - `MODEL.mdl` and `MODEL.mdx`: the model as the viewer shows it, with
-///   its hooks (`meshes`, `hooks`). The same again for each name of
+///   its hooks (`meshes`, `hooks`). A body also has its own clips, the
+///   ones its file brings (`body_clips`). The same again for each name of
 ///   `settings.also`, in its order, each file naming its own model.
 /// - `TEXTURE.png`: each color texture, at most `settings.size` pixels
 ///   along its longest side. A model of several textures names them
@@ -200,6 +202,29 @@ pub fn files(
     project: &crate::project::ModelProject,
     settings: &crate::project::ExportSettings,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
+    files_with_inherited(project, settings, &|_, _| Ok(Vec::new())).map(|(files, _)| files)
+}
+
+/// The clips a body plays from its supermodel, in each game that has the
+/// supermodel: for each, the supermodel's clips and those of the
+/// supermodels under it (`kjk_game::viewer::chain_clips`). Or why none
+/// could be read.
+pub type Inherited = Result<Vec<Vec<std::sync::Arc<AnimationIr>>>, String>;
+
+/// An export's files, each its name and bytes.
+pub type Files = Vec<(String, Vec<u8>)>;
+
+/// `files`, for a body whose supermodel chains `inherited` reads, given the
+/// supermodel's name and the game the body is for, where it is known: the
+/// project's (`ModelProject::game`), else the one its file names
+/// (`Imported::game`). A clip of the body's own that moves it as the
+/// inherited clip of its name does is left out (`body_clips`). Also which
+/// clips were written and which were left out.
+pub fn files_with_inherited(
+    project: &crate::project::ModelProject,
+    settings: &crate::project::ExportSettings,
+    inherited: &dyn Fn(&str, Option<&str>) -> Inherited,
+) -> Result<(Files, ClipsWritten), String> {
     if let Some(problem) = resref_problem(&settings.model) {
         return Err(format!(
             "Invalid model name {:?}: {problem}.",
@@ -264,11 +289,30 @@ pub fn files(
         )?),
         false => None,
     };
+    // A body's own clips, such as one made in Blender. The game plays one
+    // of them before its supermodel's clip of the same name.
+    let (clips, said) = match body && !imported.model.animations.is_empty() {
+        true => {
+            let (chains, unread) = match supermodel.as_str() {
+                "null" => (Vec::new(), None),
+                named => {
+                    match inherited(named, project.game.as_deref().or(imported.game.as_deref())) {
+                        Ok(chains) => (chains, None),
+                        Err(why) => (Vec::new(), Some(why)),
+                    }
+                }
+            };
+            let (clips, mut said) = body_clips(&imported.model, &project.adjust, &chains)?;
+            said.unread = unread;
+            (clips, said)
+        }
+        false => (Vec::new(), ClipsWritten::default()),
+    };
     let written = |name: &str| match &body_nodes {
         Some(nodes) => {
             let mut nodes = nodes.clone();
             nodes[0].name = name.to_string();
-            fmt_odyssey::mdl::written_tree(
+            fmt_odyssey::mdl::written_tree_with_clips(
                 name,
                 &supermodel,
                 &nodes,
@@ -276,6 +320,14 @@ pub fn files(
                     &imported.model,
                     imported.animation_root.as_deref(),
                 )),
+                // The game multiplies every clip's place keys by the
+                // model's animation scale: the source body's (1.06 on K1's
+                // Sith trooper), times the project's scale, as the bones'
+                // rest places are scaled.
+                (
+                    imported.model.animation_scale * project.adjust.scale,
+                    &clips,
+                ),
             )
         }
         None => fmt_odyssey::mdl::written_with_hooks(name, &meshes, &hooks),
@@ -344,7 +396,7 @@ pub fn files(
             }
         }
     }
-    Ok(out)
+    Ok((out, said))
 }
 
 /// Writes `files` into `folder`, making it if it is not there. The paths of
@@ -571,6 +623,196 @@ pub fn body_nodes(
     Ok(nodes)
 }
 
+/// The clips of `model` (a body's own, read from its file) as
+/// `fmt_odyssey::mdl::written_tree_with_clips` writes them, keyed on the
+/// nodes `body_nodes` lists (a node keeps its number in the model). The
+/// keys of a node under the model's own node are turned by the
+/// adjustment's turn, as its rest place and turn are. The place keys are
+/// not scaled here: the exported model's animation scale holds the
+/// adjustment's scale (`files`), and the game multiplies them by it. A key of the model's own node is left out, as kjk
+/// moves no model's own node by a clip.
+///
+/// `inherited` are the clips the body plays from its supermodels, one list
+/// for each game that has the supermodel (`Inherited`). A clip of the body
+/// that moves it as the inherited clip of its name does (`same_motion`), in
+/// every one of those games, is left out, so the body plays the
+/// supermodel's. A body from FBX does not say which game it is for, and a
+/// clip the same as K1's but not as TSL's must still be written. A
+/// clip brought back unchanged from Blender is one, and so is every clip
+/// of a KOTOR body exported to FBX with its clips and read back. A clip
+/// that is written and has no events or blend-in time of its own takes
+/// the inherited clip's: FBX keeps neither, so a changed attack keeps its
+/// `hit`. The events' times are stretched to the clip's length.
+///
+/// Refused when a clip's name does not fit a KOTOR clip's: 1 to 31
+/// characters of plain text.
+pub fn body_clips(
+    model: &ModelIr,
+    adjust: &Adjustment,
+    inherited: &[Vec<std::sync::Arc<AnimationIr>>],
+) -> Result<(Vec<fmt_odyssey::mdl::WrittenClip>, ClipsWritten), String> {
+    use fmt_odyssey::mdl::{WrittenClip, WrittenTrack};
+    let mut clips = Vec::with_capacity(model.animations.len());
+    let mut said = ClipsWritten::default();
+    for clip in &model.animations {
+        let others: Vec<Option<&std::sync::Arc<AnimationIr>>> = (inherited.iter())
+            .map(|chain| (chain.iter()).find(|other| other.name.eq_ignore_ascii_case(&clip.name)))
+            .collect();
+        let other = others.iter().flatten().next().copied();
+        let same = !others.is_empty()
+            && (others.iter())
+                .all(|other| other.is_some_and(|other| same_motion(model, clip, other)));
+        if same {
+            said.same.push(clip.name.clone());
+            continue;
+        }
+        if clip.name.is_empty() || clip.name.len() > 31 || !clip.name.is_ascii() {
+            return Err(format!(
+                "The clip {:?} cannot be exported. A clip's name has 1 to 31 letters, digits or signs, without accents.",
+                clip.name
+            ));
+        }
+        let tracks = (clip.tracks.iter())
+            .filter_map(|track| {
+                let node = model.node_index(&track.node).filter(|&node| node > 0)?;
+                let parent = model.nodes[node].parent.filter(|&parent| parent < node);
+                let top = parent.unwrap_or(0) == 0;
+                let place = |key: [f32; 3]| if top { adjust.turned(key) } else { key };
+                let turn = |key: [f32; 4]| {
+                    if top {
+                        quaternion_product(adjust.turn, key)
+                    } else {
+                        key
+                    }
+                };
+                Some(WrittenTrack {
+                    node,
+                    positions: (track.positions.iter())
+                        .map(|(at, key)| (*at, place(*key)))
+                        .collect(),
+                    orientations: (track.orientations.iter())
+                        .map(|(at, key)| (*at, turn(*key)))
+                        .collect(),
+                })
+            })
+            .collect();
+        // What FBX does not keep, from the inherited clip of the name.
+        let stretch = other
+            .filter(|other| other.length > 0.0)
+            .map_or(1.0, |other| clip.length / other.length);
+        let events = match other {
+            Some(other) if clip.events.is_empty() => (other.events.iter())
+                .map(|(at, event)| (at * stretch, event.clone()))
+                .collect(),
+            _ => clip.events.clone(),
+        };
+        let transition = match other {
+            Some(other) if clip.events.is_empty() => other.transition,
+            _ => clip.transition,
+        };
+        said.written.push(clip.name.clone());
+        clips.push(WrittenClip {
+            name: clip.name.clone(),
+            length: clip.length,
+            transition,
+            events,
+            tracks,
+        });
+    }
+    Ok((clips, said))
+}
+
+/// Which of a body's own clips an export wrote (`body_clips`), by name, and
+/// which it left out because they move the body as its supermodel's clips
+/// of the same names do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClipsWritten {
+    pub written: Vec<String>,
+    pub same: Vec<String>,
+    /// Why the supermodel's clips could not be read, where they could not.
+    /// Every clip of the body's own is written then.
+    pub unread: Option<String>,
+}
+
+/// How far apart two clips pose `model` (`AnimationIr::local`), at every
+/// key time of either clip: the largest gap
+/// between a node's places, in meters, and between its turns, in degrees,
+/// over the bones the clips can move: the model's animated nodes that a
+/// skin binds (all its animated nodes, for a model with no skin). A hook
+/// or a dummy is left out, as a clip read from FBX keys no node but a bone
+/// (`read_clips`): the game's death clips move a body's `lightsaberhook`,
+/// which no clip brought back from Blender does. Each clip's place keys
+/// are scaled by the model's animation scale, as the game plays them.
+pub fn motion_gap(model: &ModelIr, a: &AnimationIr, b: &AnimationIr) -> (f32, f32) {
+    let length = a.length.min(b.length).max(0.0);
+    let mut times: Vec<f32> = (a.tracks.iter().chain(&b.tracks))
+        .flat_map(|track| {
+            (track.positions.iter().map(|(at, _)| *at))
+                .chain(track.orientations.iter().map(|(at, _)| *at))
+        })
+        .chain([0.0, length])
+        .filter(|at| at.is_finite())
+        .map(|at| at.clamp(0.0, length))
+        .collect();
+    times.sort_by(f32::total_cmp);
+    times.dedup_by(|later, earlier| (*later - *earlier).abs() < 1e-5);
+    // Not halfway between keys: a clip from Blender is keyed on every frame,
+    // so a change shows at a key. Between keys, a clip keyed more often
+    // blends a fast turn along the same path at another pace, as much as 7
+    // degrees apart for a thumb that turns half a turn in two frames.
+    let (bound_a, bound_b) = (a.bind(model), b.bind(model));
+    let scale = model.animation_scale;
+    let skinned: std::collections::HashSet<usize> = (model.meshes.iter())
+        .filter_map(|mesh| mesh.skin.as_ref())
+        .flat_map(|skin| skin.joints.iter().copied())
+        .collect();
+    let (mut place_gap, mut turn_gap) = (0.0f32, 0.0f32);
+    for (n, node) in model.nodes.iter().enumerate().skip(1) {
+        let bone = skinned.is_empty() || skinned.contains(&n);
+        if !node.animated || !bone || (bound_a[n].is_none() && bound_b[n].is_none()) {
+            continue;
+        }
+        let rest = (node.translation, node.rotation);
+        for &at in &times {
+            let (place_a, turn_a) = a.local(bound_a[n], rest, scale, at);
+            let (place_b, turn_b) = b.local(bound_b[n], rest, scale, at);
+            let apart = (0..3)
+                .map(|i| (place_a[i] - place_b[i]).powi(2))
+                .sum::<f32>();
+            place_gap = place_gap.max(apart.sqrt());
+            let length = |q: [f32; 4]| q.iter().map(|part| part * part).sum::<f32>().sqrt();
+            let dot = (0..4).map(|i| turn_a[i] * turn_b[i]).sum::<f32>()
+                / (length(turn_a) * length(turn_b)).max(f32::EPSILON);
+            let degrees = 2.0 * dot.abs().min(1.0).acos().to_degrees();
+            turn_gap = turn_gap.max(degrees);
+        }
+    }
+    (place_gap, turn_gap)
+}
+
+/// The most two clips' places may differ, in meters, and their turns, in
+/// degrees, for `same_motion`. Each of K1's Sith trooper's 267 clips,
+/// exported by kjk, opened in Blender and exported again unchanged, stays
+/// within 3.5 mm and 0.72 degrees of the game's clip. Blender keeps its
+/// places in centimeters, with 32-bit numbers.
+const SAME_PLACE: f32 = 0.005;
+const SAME_TURN: f32 = 1.0;
+
+/// The most two clips' lengths may differ for `same_motion`, in seconds:
+/// half a frame at 24 frames a second.
+const SAME_LENGTH: f32 = 1.0 / 48.0;
+
+/// Whether clip `a` moves `model` as clip `b` does: their lengths within
+/// `SAME_LENGTH`, and every node within `SAME_PLACE` and `SAME_TURN` of
+/// the other clip's pose (`motion_gap`).
+pub fn same_motion(model: &ModelIr, a: &AnimationIr, b: &AnimationIr) -> bool {
+    if (a.length - b.length).abs() > SAME_LENGTH {
+        return false;
+    }
+    let (place, turn) = motion_gap(model, a, b);
+    place <= SAME_PLACE && turn <= SAME_TURN
+}
+
 /// `hooks`, each a name and a point of the model as read, as the adjusted
 /// model has them.
 pub fn hooks(hooks: &[(String, [f32; 3])], adjust: &Adjustment) -> Vec<WrittenHook> {
@@ -580,4 +822,203 @@ pub fn hooks(hooks: &[(String, [f32; 3])], adjust: &Adjustment) -> Vec<WrittenHo
             position: adjust.apply(*point),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use asset_odyssey::anim::{AnimationIr, NodeTrack};
+    use asset_odyssey::model::{IDENTITY, NodeIr};
+
+    /// A project turned a quarter about Z and scaled 2 times: the keys of
+    /// a bone under the model's own node are turned, as its rest place and
+    /// turn are. The keys of the bone under it are kept as they are. No key
+    /// is scaled, as the model's animation scale holds the project's scale.
+    /// A key of the model's own node is left out.
+    #[test]
+    fn body_clips_follow_the_adjustment() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let node = |name: &str, parent: Option<usize>| NodeIr {
+            name: name.to_string(),
+            parent,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            world: IDENTITY,
+            animated: true,
+        };
+        let track = |name: &str| NodeTrack {
+            node: name.to_string(),
+            positions: vec![(0.5, [1.0, 0.0, 0.0])],
+            orientations: vec![(0.5, [0.0, 0.0, 0.0, 1.0])],
+        };
+        let model = ModelIr {
+            name: "body".to_string(),
+            supermodel: None,
+            nodes: vec![
+                node("body", None),
+                node("hip", Some(0)),
+                node("knee", Some(1)),
+            ],
+            meshes: Vec::new(),
+            lights: Vec::new(),
+            emitters: Vec::new(),
+            animations: vec![AnimationIr {
+                name: "kick".to_string(),
+                length: 1.0,
+                transition: 0.25,
+                root: None,
+                tracks: vec![track("body"), track("hip"), track("knee")],
+                settings: Vec::new(),
+                events: vec![(0.5, "hit".to_string())],
+            }],
+            animation_scale: 1.0,
+            affected_by_fog: true,
+            refusals: Vec::new(),
+            folded: Vec::new(),
+        };
+        let adjust = Adjustment {
+            origin: [0.0; 3],
+            turn: [0.0, 0.0, half, half],
+            scale: 2.0,
+        };
+        let (clips, _) = body_clips(&model, &adjust, &[]).unwrap();
+        let clip = &clips[0];
+        assert_eq!(
+            (clip.name.as_str(), clip.length, clip.transition),
+            ("kick", 1.0, 0.25)
+        );
+        assert_eq!(clip.events, vec![(0.5, "hit".to_string())]);
+        let nodes: Vec<usize> = clip.tracks.iter().map(|track| track.node).collect();
+        assert_eq!(nodes, [1, 2]);
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-5);
+        let hip = &clip.tracks[0];
+        assert!(
+            near(hip.positions[0].1, [0.0, 1.0, 0.0]),
+            "{:?}",
+            hip.positions
+        );
+        let turn = hip.orientations[0].1;
+        assert!(
+            (turn[2] - half).abs() < 1e-5 && (turn[3] - half).abs() < 1e-5,
+            "{turn:?}"
+        );
+        let knee = &clip.tracks[1];
+        assert!(
+            near(knee.positions[0].1, [1.0, 0.0, 0.0]),
+            "{:?}",
+            knee.positions
+        );
+        assert_eq!(knee.orientations[0].1, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    /// A body with one bone, and clips that lift the bone's place by
+    /// `lift` meters and turn it by `degrees` about Z at 0.5 s.
+    fn one_bone(clips: Vec<AnimationIr>) -> ModelIr {
+        let node = |name: &str, parent: Option<usize>| NodeIr {
+            name: name.to_string(),
+            parent,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            world: IDENTITY,
+            animated: parent.is_some(),
+        };
+        ModelIr {
+            name: "body".to_string(),
+            supermodel: None,
+            nodes: vec![node("body", None), node("hip", Some(0))],
+            meshes: Vec::new(),
+            lights: Vec::new(),
+            emitters: Vec::new(),
+            animations: clips,
+            animation_scale: 1.0,
+            affected_by_fog: true,
+            refusals: Vec::new(),
+            folded: Vec::new(),
+        }
+    }
+
+    fn lifting(name: &str, lift: f32, degrees: f32) -> AnimationIr {
+        let half = degrees.to_radians() / 2.0;
+        AnimationIr {
+            name: name.to_string(),
+            length: 1.0,
+            transition: 0.25,
+            root: None,
+            tracks: vec![NodeTrack {
+                node: "hip".to_string(),
+                positions: vec![(0.0, [0.0; 3]), (0.5, [0.0, 0.0, lift]), (1.0, [0.0; 3])],
+                orientations: vec![
+                    (0.0, [0.0, 0.0, 0.0, 1.0]),
+                    (0.5, [0.0, 0.0, half.sin(), half.cos()]),
+                    (1.0, [0.0, 0.0, 0.0, 1.0]),
+                ],
+            }],
+            settings: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    /// Two clips half a millimeter and a quarter of a degree apart are the
+    /// same motion. One 5 degrees apart, or 1 cm, or a frame longer, is not.
+    #[test]
+    fn same_motion_allows_blenders_rounding() {
+        let model = one_bone(Vec::new());
+        let game = lifting("walk", 0.1, 30.0);
+        assert!(same_motion(&model, &lifting("walk", 0.1005, 30.25), &game));
+        let (place, turn) = motion_gap(&model, &lifting("walk", 0.1005, 30.25), &game);
+        assert!(
+            (place - 0.0005).abs() < 1e-4 && (turn - 0.25).abs() < 0.01,
+            "{place} {turn}"
+        );
+        assert!(!same_motion(&model, &lifting("walk", 0.1, 35.0), &game));
+        assert!(!same_motion(&model, &lifting("walk", 0.11, 30.0), &game));
+        let longer = AnimationIr {
+            length: 1.0 + 1.0 / 24.0,
+            ..lifting("walk", 0.1, 30.0)
+        };
+        assert!(!same_motion(&model, &longer, &game));
+    }
+
+    /// The export leaves out a clip that moves the body as its supermodel's
+    /// does, and writes one that does not. The written clip takes the
+    /// supermodel's events and blend-in time, which FBX does not keep, its
+    /// events stretched to its length. Where a second game's supermodel has
+    /// a walk of its own that differs, the walk is written too, as the body
+    /// may be for that game.
+    #[test]
+    fn body_clips_leave_out_the_supermodels() {
+        let changed = AnimationIr {
+            length: 2.0,
+            ..lifting("attack", 0.1, 60.0)
+        };
+        let model = one_bone(vec![lifting("walk", 0.1, 30.0), changed]);
+        let inherited = vec![
+            std::sync::Arc::new(lifting("walk", 0.1, 30.0)),
+            std::sync::Arc::new(AnimationIr {
+                transition: 0.1,
+                events: vec![(0.5, "hit".to_string())],
+                ..lifting("attack", 0.1, 30.0)
+            }),
+        ];
+        let (clips, said) = body_clips(
+            &model,
+            &Adjustment::default(),
+            std::slice::from_ref(&inherited),
+        )
+        .unwrap();
+        assert_eq!(said.written, ["attack"]);
+        assert_eq!(said.same, ["walk"]);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].transition, 0.1);
+        assert_eq!(clips[0].events, vec![(1.0, "hit".to_string())]);
+        let other_game = vec![std::sync::Arc::new(lifting("walk", 0.1, 45.0))];
+        let (_, said) = body_clips(
+            &model,
+            &Adjustment::default(),
+            &[inherited.clone(), other_game],
+        )
+        .unwrap();
+        assert_eq!(said.written, ["walk", "attack"]);
+        assert!(said.same.is_empty());
+    }
 }

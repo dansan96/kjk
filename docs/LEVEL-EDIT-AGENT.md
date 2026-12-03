@@ -500,10 +500,103 @@ body's clips into the FBX file as animations, one for each clip, and
 `export fbx clips off` leaves them out. Reading a body from FBX reads its
 animations back as clips, named as the animations are (without a
 `Armature|` in front). They head the `clip` entry's `clips` in
-`live.json`, and `clip NAME` plays one. An agent working in Blender
-through Blender's own MCP server exports with `bake_anim=True` and
-`bake_anim_use_all_actions=True`, then opens the file in the viewer, or
-takes it into a project with `blender import`.
+`live.json`, and `clip NAME` plays one. An agent makes a clip in
+Blender through Blender's own MCP server, as "A clip made by an agent in
+Blender" says below.
+**A clip made by an agent in Blender.** kjk has no Blender add-on, as
+kjk is MIT and Blender's add-ons are GPL. An agent drives Blender through
+Blender's own MCP server, and kjk through the agent link. Blender's MCP
+server needs one of two things. Its tools such as `execute_blender_code`
+talk to a Blender that runs with the MCP add-on started (port 9876). Its
+tools that end in `_for_cli`, such as `execute_blender_code_for_cli`, start
+a Blender of their own with no window, and need `BLENDER_PATH` set to
+Blender's program in the server's settings. Each `_for_cli` call is a new
+Blender, so the steps go in one call, or the agent saves the `.blend` file
+at the end of each call and opens it in the next.
+
+1. In kjk, write the body as FBX: `export fbx clips off` and `export fbx
+   FOLDER` for a body of the games, or `export fbx` for a model project.
+   `export fbx clips on` writes the body's clips too, for an agent that
+   changes one of them. kjk's FBX asks for 30 frames a second, as KOTOR
+   keys its clips, and names the body's game and animation scale.
+2. In Blender, run the steps below. They import the body, stand every bone
+   at rest, make an action named as the clip, key it, and export every
+   action baked. A bone the action does not key is written as it stands
+   when the file is exported, so the steps stand every bone at rest with
+   no action first. The keys here raise the right arm out to the side
+   and bend the forearm up, turned about the world's Y axis.
+3. In kjk, open Blender's file (`--models fbx FILE`, or `import FILE` in the picker),
+   play the clip (`clip NAME`), and keep it as a model project (`project
+   create NAME`), or take it into one with `blender import`. Then export
+   it (`export name MODEL TEXTURE`, `export level PROJECT`). The export
+   writes the clip into the model, and gives a new clip's name its rows
+   (`docs/LEVEL-EDIT.md`, "Clips in the game"). A clip of a name the game
+   has, such as `salute` or `bow`, needs no row: everything that plays it
+   plays the body's own.
+
+```python
+import bpy
+from mathutils import Matrix
+
+SOURCE = r"C:/path/to/n_sithsoldier.fbx"   # kjk's FBX of the body
+OUT = r"C:/path/to/out/n_sithsoldier.fbx"  # what kjk reads back
+CLIP = "salute"
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.wm.fbx_import(filepath=SOURCE)
+scene = bpy.context.scene
+armature = next(o for o in scene.objects if o.type == 'ARMATURE')
+
+# Every bone at rest, with no action.
+armature.animation_data_create()
+armature.animation_data.action = None
+for bone in armature.pose.bones:
+    bone.matrix_basis = Matrix()
+    bone.rotation_mode = 'QUATERNION'
+
+# A new action named as the clip.
+action = bpy.data.actions.new(CLIP)
+armature.animation_data.action = action
+if hasattr(action, 'slots'):
+    armature.animation_data.action_slot = action.slots.new('OBJECT', armature.name)
+
+# Turns about the world's axes, made into each bone's own.
+to_world = armature.matrix_world.to_3x3().normalized()
+def world_turn(angle, axis):
+    return to_world.inverted() @ Matrix.Rotation(angle, 3, axis) @ to_world
+def basis(bone, turn, parent_turn=None):
+    rest = bone.bone.matrix_local.to_3x3()
+    if parent_turn is None:
+        return (rest.inverted() @ turn @ rest).to_quaternion()
+    return (rest.inverted() @ parent_turn.inverted() @ turn @ parent_turn @ rest).to_quaternion()
+
+# Keys at 30 frames a second from frame 1: (seconds, arm lift, forearm bend).
+bicep = armature.pose.bones['rbicep_g']
+forearm = armature.pose.bones['rforearm_g']
+for seconds, lift, bend in [(0.0, 0.0, 0.0), (0.4, -1.3, -1.6), (1.2, -1.3, -1.6), (1.6, 0.0, 0.0)]:
+    frame = 1 + seconds * scene.render.fps
+    lift_turn = world_turn(lift, 'Y')
+    bicep.rotation_quaternion = basis(bicep, lift_turn)
+    forearm.rotation_quaternion = basis(forearm, world_turn(bend, 'Y'), lift_turn)
+    bicep.keyframe_insert('rotation_quaternion', frame=frame)
+    forearm.keyframe_insert('rotation_quaternion', frame=frame)
+
+# Back at rest with no action, then every action exported, baked.
+armature.animation_data.action = None
+for bone in armature.pose.bones:
+    bone.matrix_basis = Matrix()
+scene.frame_set(1)
+bpy.ops.export_scene.fbx(filepath=OUT, use_custom_props=True, bake_anim=True,
+                         bake_anim_use_all_actions=True, bake_anim_use_nla_strips=False)
+result = {"actions": sorted(a.name for a in bpy.data.actions)}
+```
+
+A negative turn about Y lifts the right arm, and a positive one the left.
+KOTOR's bones are named as the game's bodies name them: `rbicep_g`,
+`rforearm_g` and `rhand_g` for the right arm, `lbicep_g` and the others for
+the left, `head_g`, `neck_g`, `pelvis_g`, `lthigh_g` and so on. The clip's
+name has 1 to 31 letters, digits or signs, without accents.
+
 `export fbx [FOLDER]` writes the first model as FBX with its textures as
 PNG files, into FOLDER or the default folder (`docs/LEVEL-EDIT.md`,
 "Exporting to FBX"). It works for a game's model of KOTOR 1, KOTOR 2 or

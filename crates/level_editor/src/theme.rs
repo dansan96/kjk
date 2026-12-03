@@ -1,7 +1,7 @@
 //! The editor's look, taken from the kjk launcher: near-black panels, light
-//! grey text, and white as the one accent. The picker, the model viewer,
-//! the Jedi Academy room editor and the level editor all use it
-//! (`kjk-artifacts/ui-pass-plan.md`, theme A).
+//! grey text, and white as the one accent. The picker, the model
+//! workbench's viewer, the Jedi Academy room editor and the level editor
+//! all use it.
 //!
 //! The colors meet WCAG 2.2's contrast ratios on the panels: 4.5 : 1 for
 //! text and 3 : 1 for the edges of controls. Green, amber and red are only

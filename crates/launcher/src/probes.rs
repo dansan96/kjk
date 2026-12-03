@@ -17,6 +17,7 @@
 pub use crate::alignment_look::probes::probes as alignment_looks;
 pub use crate::cast::straighten_probes as straightened;
 pub use crate::dangly::probes as dangly;
+pub use crate::detail_bake::probes as detail_bake;
 pub use crate::fight_rooms::probes::probes as fight_rooms;
 pub use crate::grass::probes as grass;
 pub use crate::kotor1_level_50_probes::probes as kotor1_level_50;
@@ -31,6 +32,7 @@ pub use crate::playthrough::probes as chase;
 pub use crate::real_mods_probes::probes as real_mods;
 pub use crate::rows_by_label_probes::probes as rows_by_label;
 pub use crate::scene::camera_room_probes::probes as camera_rooms;
+pub use crate::script_feat_probes::probes as script_feats;
 pub use crate::shadows::probes::probes as capsule_shadows;
 pub use crate::viewer::kept_probes::probes as kept_companion;
 pub use crate::viewer::undrawn_probes::probes as undrawn_creature;

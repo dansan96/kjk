@@ -1,7 +1,7 @@
 # The level editor's agent link
 
 This guide is for an agent, such as Claude, that helps someone build a level
-in kjk's level editor (`kjk-level-editor`). With the editor's agent link on,
+in KJK-SDK's level editor (`kjk-sdk`). With the editor's agent link on,
 the agent can see what the person has selected and change the level while
 the person watches. The editor writes this guide into the link's folder each
 time the link is turned on, with the full list of the editor's commands
@@ -334,7 +334,7 @@ begins with `if_has_item` shows only what happens without the item.
 ## The picker and the model viewer
 
 The picker (the editor started with no level) and the model viewer
-(`kjk-level-editor --models GAME MODEL`) have the link too. It is on when
+(`kjk-sdk --models GAME MODEL`) have the link too. It is on when
 the program starts with `KJK_EDITOR_LINK` set, or when the person ticks
 **Agent link** in the window. Each uses the same folder, `inbox.txt` and
 `answers` as the level editor. When one of them starts another (the
@@ -695,7 +695,7 @@ its grip at the origin, send `turn z -90`, then `scale match`, then read
 both models' `min` and move the origin so that the boxes meet.
 
 For example, to compare K1's blaster rifle with Jedi Academy's E-11,
-start the viewer with `KJK_EDITOR_LINK=1 kjk-level-editor --models k1
+start the viewer with `KJK_EDITOR_LINK=1 kjk-sdk --models k1
 w_blstrrfl_001`, and send:
 
 ```

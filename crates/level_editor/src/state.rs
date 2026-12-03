@@ -110,7 +110,7 @@ pub struct EditSetup {
 
 /// Why the audit and the bake are not there with a player's build of kjk.
 pub(crate) const NO_TOOLS: &str = "Unavailable: adjacent kjk binary lacks editor tools \
-                                   (bake/audit). Use the level editor package or build from \
+                                   (bake/audit). Use the SDK package or build from \
                                    source.";
 
 /// A room of the install that a new map can place: its model, where its
@@ -182,6 +182,7 @@ fn measure_rooms(scene: &LoadedScene) -> Vec<RoomMeasure> {
         let data = &texture.mips[level];
         let rgba = match texture.encoding {
             Encoding::Rgba8 => data.clone(),
+            Encoding::Rgba16Float => asset_odyssey::lightmap::decode_rgba16f(data, width, height)?,
             Encoding::Bc1 | Encoding::Bc1Holes => {
                 fmt_odyssey::dxt::decode(data, width, height, false)?
             }
@@ -1619,7 +1620,12 @@ fn draw(state: &mut EditorState) -> Result<LoadedScene, String> {
             let floor = level_edit::nav::edited(built.collision.nav_faces(), &boxes);
             let radius = sim::walk::CLEARANCE * collision::UNIT;
             let mut nav = if ja {
-                asset_ja::level_collision::joined_nav(&floor, &built.collision.level, radius)
+                asset_ja::level_collision::joined_nav(
+                    &floor,
+                    &built.collision.level,
+                    radius,
+                    collision::nav::DEFAULT_WALK_RADIUS_M,
+                )
             } else {
                 collision::nav::NavMesh::build(&floor, radius)
             };

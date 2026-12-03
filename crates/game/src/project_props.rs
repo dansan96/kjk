@@ -50,6 +50,14 @@ const FLOOR_ABOVE: f32 = 0.5;
 /// stored at half their level, so their light is doubled (`BAKED_GAIN`).
 /// `None` where no probe with light is near.
 ///
+/// A hybrid probe (`ProbeSample::hybrid`, from a bake with
+/// `light_probes::HYBRID_BIN_FILE`) holds linear light without the direct
+/// light of the lamps and the suns. Its light from above is turned into a
+/// level by the power 1 / 2.2, as `light_probes::particle_light` turns it,
+/// and is taken as it is. The glow then lacks the direct light. It shows
+/// only where the shader finds no probe for the prop (`ROOM_GLOW` in
+/// `odyssey.wgsl`).
+///
 /// A prop with no floor that near, such as a rock on an outcrop with no
 /// walkable top, reads the light of the floor straight under it, however
 /// far down, and else that of the nearest floor round it (`floor_for`). It
@@ -57,11 +65,19 @@ const FLOOR_ABOVE: f32 = 0.5;
 /// beside it.
 fn room_glow(scene: &LoadedScene, at: [f32; 3]) -> Option<[f32; 3]> {
     let (room, sample) = floor_for(scene, at)?;
-    let light = scene
+    let probe = scene
         .probes
         .light_at(&scene.rooms, Some(room), sample)
-        .ok()?
-        .0;
+        .ok()?;
+    let light = probe.light;
+    if probe.hybrid {
+        return Some(
+            light[crate::light_probes::FROM_ABOVE]
+                .clamp(bevy::math::Vec3::ZERO, bevy::math::Vec3::ONE)
+                .powf(1.0 / crate::stored_fill::GAMMA)
+                .to_array(),
+        );
+    }
     use crate::fitted_lights::Mode;
     // A baked lightmap is stored at half its level (`BAKED_GAIN` in
     // `odyssey.wgsl`), and the probes read it as stored.
@@ -153,7 +169,9 @@ const POCKET_SHARE: f32 = 0.35;
 
 /// Lights the prop `made` under a bake that does not hold it, from the
 /// light probes' six sides (`AreaProbes::light_at`, which holds the baked
-/// lightmaps' light). Each corner reads the probes at its own place seen
+/// lightmaps' light). The probes are the ones the game makes from the
+/// lightmaps. A bake's hybrid probes hold other light, and a prop among
+/// them is not lit here (`add`). Each corner reads the probes at its own place seen
 /// from above, at the height of the floor under the prop (`light_near`;
 /// `None` where no probe is near). So a large prop is lit along its length,
 /// and two rocks side by side read the same probes where they meet. A
@@ -344,7 +362,7 @@ pub fn baked_name(prop: &Prop) -> String {
 /// The file beside a bake's lightmaps that lists the props it baked
 /// (`kjk detail-bake`), one line each: the lightmap's name, the prop's
 /// place (three numbers), its yaw, its scale and its model.
-pub const BAKED_PROPS: &str = "props.txt";
+pub const BAKED_PROPS: &str = level_edit::lighting::PROPS;
 
 /// The line of `BAKED_PROPS` for `prop`, whose lightmap is `name`.
 pub fn baked_line(prop: &Prop, name: &str) -> String {
@@ -364,14 +382,17 @@ struct BakedProps {
 /// Each folder of baked lightmaps that lists props, with its list read
 /// once for all the props of a level. The last folder comes first, as the
 /// rooms' lightmaps are taken (`viewer::detail_baked`): a project's bake
-/// wins over an earlier one.
-fn baked_props(game: vfs::Game, module: &str) -> Vec<BakedProps> {
-    (crate::viewer::bake_folders(game, module).into_iter().rev())
-        .filter_map(|folder| {
-            let text = std::fs::read_to_string(folder.join(BAKED_PROPS)).ok()?;
-            Some(BakedProps { folder, text })
-        })
-        .collect()
+/// wins over an earlier one. `area` is the resref of the module's area,
+/// which the lighting download's folders are found by.
+fn baked_props(game: vfs::Game, module: &str, area: &str, lightmaps: bool) -> Vec<BakedProps> {
+    (crate::viewer::used_bake_folders(game, module, area, lightmaps)
+        .into_iter()
+        .rev())
+    .filter_map(|folder| {
+        let text = std::fs::read_to_string(folder.join(BAKED_PROPS)).ok()?;
+        Some(BakedProps { folder, text })
+    })
+    .collect()
 }
 
 /// The lightmap a bake gives `prop`, when a folder of baked lightmaps
@@ -379,6 +400,12 @@ fn baked_props(game: vfs::Game, module: &str) -> Vec<BakedProps> {
 /// matches the prop's line (`baked_line`), and its picture reads. A prop
 /// moved, turned, scaled or given another model since the bake takes none,
 /// and is lit by the probes (`lit_by_probes`).
+///
+/// The picture is `NAME.klm`, which holds linear light, as the baker
+/// writes a room's lightmap (`asset_odyssey::lightmap`). The scene's
+/// material shows it as it shows a room's `.klm` lightmap
+/// (`OdysseyMaterial::linear_lightmap`). A bake made before the baker
+/// wrote `.klm` holds `NAME.png`.
 fn baked_lightmap(prop: &Prop, bakes: &[BakedProps]) -> Option<TextureIr> {
     let name = baked_name(prop);
     let line = baked_line(prop, &name);
@@ -386,7 +413,28 @@ fn baked_lightmap(prop: &Prop, bakes: &[BakedProps]) -> Option<TextureIr> {
         if !text.lines().any(|listed| listed.trim() == line) {
             continue;
         }
+        let linear = folder.join(format!("{name}.klm"));
+        if linear.is_file() {
+            match std::fs::read(&linear)
+                .ok()
+                .and_then(|bytes| asset_odyssey::lightmap::decode_klm(&bytes))
+            {
+                // One level, as the PNG has: a smaller level would mix
+                // the light of triangles that lie side by side on the
+                // lightmap (`lay_out`).
+                Some(mut lightmap) => {
+                    lightmap.mips.truncate(1);
+                    return Some(lightmap);
+                }
+                None => {
+                    bevy::log::warn!("baked lightmap {} does not read", linear.display());
+                }
+            }
+        }
         let path = folder.join(format!("{name}.png"));
+        if !path.is_file() {
+            continue;
+        }
         match image::open(&path) {
             Ok(picture) => {
                 let picture = picture.into_rgba8();
@@ -565,7 +613,9 @@ pub fn add(
         crate::fitted_lights::mode_of_area(scene.baked) == crate::fitted_lights::Mode::Baked;
     // The bakes' lists of props, read once here and not once for each prop.
     let bakes = match scene.game {
-        Some(game) if under_bake && !props.is_empty() => baked_props(game, module),
+        Some(game) if under_bake && !props.is_empty() => {
+            baked_props(game, module, &scene.weather.resref, scene.lightmaps)
+        }
         _ => Vec::new(),
     };
     for prop in props {
@@ -604,6 +654,17 @@ pub fn add(
                 // Under a bake that does not, the probes' light from each
                 // side, which holds the bake's light: at the prop's own
                 // place, and at each corner's (`lit_by_probes`).
+                //
+                // A bake with hybrid probes is the exception
+                // (`ProbeSample::hybrid`). Those probes hold linear light
+                // without the direct light of the lamps and the suns, which
+                // the shader adds live to a model that has no lightmap. A
+                // lightmap made from them was too dark, and it kept the
+                // shader from adding that light. So a prop among hybrid
+                // probes gets no lightmap. It is lit as a placeable that the
+                // bake did not light: by the hybrid probes and the live
+                // lamps and suns. It keeps a glow for where the shader finds
+                // no probe for it (`room_glow`).
                 let floor = (under_bake && from_bake.is_none())
                     .then(|| floor_for(scene, prop.position))
                     .flatten();
@@ -612,7 +673,8 @@ pub fn add(
                         .probes
                         .light_at(&scene.rooms, Some(room), sample)
                         .ok()
-                        .map(|(light, _)| light)
+                        .filter(|probe| !probe.hybrid)
+                        .map(|probe| probe.light)
                 });
                 if let Some(lightmap) = from_bake {
                     let name = baked_name(prop);
@@ -638,11 +700,16 @@ pub fn add(
                         let light_near = |at: bevy::math::Vec3| {
                             let (room, sample) = floor?;
                             let at = bevy::math::Vec3::new(at.x, at.y, sample.z);
+                            // A corner that reads a hybrid probe of a
+                            // room beside this one takes the reading at
+                            // the prop's own place: the two hold light on
+                            // different scales.
                             scene
                                 .probes
                                 .light_at(&scene.rooms, Some(room), at)
                                 .ok()
-                                .map(|(light, _)| light)
+                                .filter(|probe| !probe.hybrid)
+                                .map(|probe| probe.light)
                         };
                         let lightmap = lit_by_probes(&mut made, &light, &light_near, &name);
                         scene.textures.insert(name, lightmap);

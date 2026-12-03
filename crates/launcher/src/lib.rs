@@ -18,6 +18,7 @@ pub mod anim_audit;
 mod cli_host;
 mod cli_join;
 mod cli_play;
+mod cli_profile;
 mod cli_project;
 mod commands_verb;
 mod headless_net;
@@ -75,6 +76,7 @@ probes!(
     ai_verbs,
     balance_verbs,
     bench,
+    boss_verbs,
     brawl_verbs,
     chain,
     check,
@@ -119,6 +121,7 @@ probes!(
     merchant_verbs,
     motion,
     move_verbs,
+    nav_scorecard,
     nav_verbs,
     net_bandwidth_verb,
     net_codec_verb,
@@ -144,6 +147,7 @@ probes!(
     scene_log,
     scene_sweep,
     scenes,
+    script_feat_probes,
     script_verbs,
     security_verbs,
     seated_probes,
@@ -282,6 +286,11 @@ enum Command {
         /// Check one folder for a game instead: `--check k1 <folder>`
         #[arg(long, num_args = 2, value_names = ["GAME", "FOLDER"])]
         check: Option<Vec<String>>,
+    },
+    /// Inspect and verify mod profiles and install purity. Opens no window.
+    Profile {
+        #[command(subcommand)]
+        cmd: cli_profile::ProfileCommand,
     },
     /// Every console command (`docs/CONSOLE.md`): its usage, the other
     /// names it is accepted by and its help. Opens no window.
@@ -875,6 +884,9 @@ fn reads_mods(command: Option<&Command>) -> bool {
 /// Parses the command line and runs what it asks for.
 pub fn run() -> ExitCode {
     launch_times::start();
+    sim::combat::choose::log_choices(
+        std::env::var_os("KJK_CHOICE_LOG").is_some_and(|value| value == "1"),
+    );
     let cli = parse_cli();
     let size = cli.size.unwrap_or(scene::HEADLESS_SIZE);
     if cli.playtest_links {
@@ -922,6 +934,9 @@ pub fn run() -> ExitCode {
         )
     ) {
         installs::warm(&discover());
+    }
+    if cli.command.is_none() {
+        kjk_game::runtime::open_screens_default();
     }
     if let Some(id) = cli.load {
         if cli.command.is_some() || !saves::valid_id(&id) {
@@ -1055,6 +1070,7 @@ pub fn run() -> ExitCode {
         }) => anim_audit::cases::run(&args),
         Some(Command::Games) => games(),
         Some(Command::Installs { json, check }) => installs_report::run(json, check),
+        Some(Command::Profile { cmd }) => cli_profile::run(cmd),
         Some(Command::Modules { game, module }) => {
             modules::run(&discover(), &game, module.as_deref())
         }

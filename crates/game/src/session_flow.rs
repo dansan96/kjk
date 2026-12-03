@@ -234,11 +234,12 @@ impl Plugin for SessionFlowPlugin {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(Launch { receiver, module }) = launch {
-            app.insert_resource(Flow {
-                job: Some(Mutex::new(receiver)),
-                launch: true,
-                ..Flow::default()
-            })
+            app.insert_resource(crate::warmup::WarmupModule(module.clone()))
+                .insert_resource(Flow {
+                    job: Some(Mutex::new(receiver)),
+                    launch: true,
+                    ..Flow::default()
+                })
             .insert_resource(console::Hold(true))
             .add_systems(Startup, move |mut ui: ResMut<Ui>| {
                 show_loading(&mut ui, module.as_ref().map(|module| format!("load_{module}")));
@@ -292,6 +293,7 @@ fn solo_options(stage: &str) -> Result<play::Options<'_>, String> {
         inexact: None,
         story: None,
         made: None,
+        profile: None,
     })
 }
 
@@ -419,6 +421,7 @@ fn prepare(intent: SessionIntent, player: bool) -> Receiver<Progress> {
                             trace: None,
                             remember: player,
                             status: &status,
+                            profile: None,
                         },
                     )
                 })
@@ -491,6 +494,7 @@ pub(crate) fn host_from_lobby(
                     steam: true,
                     status: &status,
                     lobby: Some(net),
+                    profile: None,
                 },
             )
         });

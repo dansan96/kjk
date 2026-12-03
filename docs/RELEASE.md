@@ -45,22 +45,23 @@ the save editor is built from. `THIRD-PARTY-LICENSES.html` lists `kjk`'s.
 own: a Windows package is made on Windows, a macOS one on a Mac (both
 architectures need a build each), a Linux one on Linux.
 
-### The level editor's package
+### The SDK's package
 
-The level editor (`docs/LEVEL-EDIT.md`) is not in the player's package. It
+KJK-SDK, with its level editor (`docs/LEVEL-EDIT.md`), is not in the
+player's package. It
 has a package of its own, so the player's package is the same with or
 without the editor, and a player who does not edit levels downloads none
 of it.
 
 ```bash
-cargo xtask dist --level-editor               # build and pack the level editor
-cargo xtask dist --level-editor --skip-build  # pack the last build again
+cargo xtask dist --sdk               # build and pack KJK-SDK
+cargo xtask dist --sdk --skip-build  # pack the last build again
 ```
 
-The package is `kjk-level-editor-<version>-<os>-<arch>`, a zip on Windows
+The package is `kjk-sdk-<version>-<os>-<arch>`, a zip on Windows
 and a `.tar.gz` on macOS and Linux, in `target/packages/` too. It holds:
 
-- `kjk-level-editor` (`kjk Level Editor.app` on macOS).
+- `kjk-sdk` (`KJK-SDK.app` on macOS).
 - A `kjk` for the editor to start (`kjk.app` on macOS). The editor runs
   the `kjk` that lies beside it for Play and for its Audit, Bake and Try
   buttons. This `kjk` is built as the player's is, with one feature
@@ -69,18 +70,18 @@ and a `.tar.gz` on macOS and Linux, in `target/packages/` too. It holds:
   `try-conversation`. The player's `kjk` has none of them.
 - `data/lights`, the light rule data the editor's bake reads.
 - `README.txt`, `LICENSE.txt`, `NOTICE.txt`, `THIRD-PARTY-LICENSES.html`
-  for its `kjk` and `THIRD-PARTY-LICENSES-level-editor.html` for the editor.
+  for its `kjk` and `THIRD-PARTY-LICENSES-sdk.html` for the editor.
 
-Both programs are built in `target/level-editor`, the editor first and its
+Both programs are built in `target/sdk`, the editor first and its
 `kjk` after it. Each links all of Bevy with fat LTO, and two such builds at
 once need more memory than a CI runner has. The second build takes the
-crates both programs share as the first one built them. `--level-editor`
+crates both programs share as the first one built them. `--sdk`
 takes neither `--dlss` nor `--pgo`.
 
 The package is unpacked into a folder of its own. Unpacked over the
 player's package, its `kjk` would take the place of the player's.
 
-The launcher does not install the level editor yet. It can later offer
+The launcher does not install KJK-SDK yet. It can later offer
 this package as a separate choice beside the game.
 
 ### DLSS in a Windows or Linux package
@@ -108,14 +109,17 @@ crates of the feature (`dlss_wgpu`, `ash`, ...). NVIDIA's library must keep
 its own signature: nothing re-signs or strips it (`dist` signs only the
 macOS app, which has no DLSS). The macOS package is as before.
 
-What a DLSS build changes for every player, card or not: Bevy makes the
-renderer through a Vulkan instance alone (so it can add NVIDIA's
-extensions), where wgpu would otherwise pick among Vulkan and DX12 (on
-Windows, Vulkan first when the driver has it). When no Vulkan instance
-can be made (no Vulkan driver), it falls back to wgpu's own choice, DX12
-on Windows; `WGPU_BACKEND` is then read as before. Without an RTX card, or
-a driver without DLSS, the DLSS choices are hidden and a saved one plays as
-TAA (`temporal::choose`).
+What a DLSS build changes for every player, card or not: enabling the `dlss`
+feature turns on Bevy's `raw_vulkan_init`, so Bevy makes the renderer through a
+Vulkan instance alone (to add NVIDIA's extensions) and ignores `WGPU_BACKEND`
+while a Vulkan driver loads. Non-DLSS builds do not enable `raw_vulkan_init`, so
+wgpu picks among Vulkan and DX12 and honours `WGPU_BACKEND` (including DX12
+fallback when Vulkan has no usable adapter). In a DLSS build, when no Vulkan
+instance can be made at all (no Vulkan driver), Bevy falls back to wgpu's own
+choice; if a Vulkan driver loads but exposes no usable adapter, a DLSS build
+stops with "GPU not found" rather than falling back to DX12. Without an RTX
+card, or a driver without DLSS, the DLSS choices are hidden and a saved one
+plays as TAA (`temporal::choose`).
 
 NVIDIA's licence, as it bears on kjk (the NVIDIA RTX SDKs licence and its
 supplement, v. 14 March 2024, in the SDK's `LICENSE.txt`): the SDK's
@@ -219,13 +223,13 @@ release → Run workflow) it makes the packages as the run's artifacts and
 no Release. Each package is built on its own runner: macOS on Apple
 silicon, Windows and Linux on x86-64 (Ubuntu 22.04's glibc).
 
-The level editor's package ("The level editor's package" above) is built
+The SDK's package ("The SDK's package" above) is built
 in a job of its own on each OS, beside the player's package. The workflow
 checks that it holds its readme, its licence texts and `data/lights`, that
 the editor and its `kjk` start with `--help`, and that this `kjk` has
 `detail-bake`, `collision audit`, `try-script` and `try-conversation`.
 The draft takes each package that
-built. It names an OS whose level editor package is missing.
+built. It names an OS whose SDK package is missing.
 
 The sim determinism test runs on each OS in a job of its own, beside the
 package's build. The draft leaves out the packages of an OS whose test did

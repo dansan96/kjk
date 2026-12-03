@@ -1,9 +1,9 @@
 //! The two checking verbs the level editor runs (`docs/LEVEL-EDIT.md`):
 //! `kjk detail-bake`, which its Bake buttons run, and `kjk collision
 //! audit`, which its Audit button runs. They are built with the
-//! `editor_tools` feature. A release builds the `kjk` of the level editor's
+//! `editor_tools` feature. A release builds the `kjk` of the SDK's
 //! package with it, so that the editor of a release bakes and audits as a
-//! build from source does (`xtask dist --level-editor`). The player's
+//! build from source does (`xtask dist --sdk`). The player's
 //! `kjk` is built without it. The `probes` feature, which builds every
 //! checking verb, takes them in too, and then `verbs` lists them among the
 //! others.
@@ -155,6 +155,10 @@ pub(crate) struct DetailBakeArgs {
     /// the lamps' set. It implies --placeables
     #[arg(long)]
     pub(crate) placeable_light: bool,
+    /// Minimum linear radiance floor in deep crevices for set `b` `.klm`
+    /// lightmaps (0.0 leaves areas dark where 3-bounce GI reaches zero)
+    #[arg(long, default_value_t = 0.0)]
+    pub(crate) ambient_floor: f32,
     /// Bake nothing. Print the fingerprint of each of the module's
     /// areas in the game files as they are now: the format, and the
     /// digests of the rooms and of the placeables. The game compares it
@@ -195,6 +199,7 @@ pub(crate) fn detail_bake(args: DetailBakeArgs) -> ExitCode {
         skylights,
         placeables,
         placeable_light,
+        ambient_floor,
         fingerprint,
         stamp,
         out,
@@ -263,6 +268,7 @@ pub(crate) fn detail_bake(args: DetailBakeArgs) -> ExitCode {
             .collect(),
         placeables: placeables || placeable_light,
         placeable_light,
+        ambient_floor,
     };
     detail_bake::run(&discover(), &module, game.as_deref(), &lights, &options, &out)
 }

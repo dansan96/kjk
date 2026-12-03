@@ -44,8 +44,30 @@ impl Step<'_> {
         };
         if !start.bark && (busy(start.owner) || listeners.into_iter().any(busy)) {
             // A trigger's call that a guest's body set off asks again next
-            // step, until both sides are free (`View::guest_call`).
-            if self.view.guest_call(start.cue) {
+            // step, until both sides are free (`View::guest_call`), unless
+            // that same trigger or conversation is already playing or queued.
+            let same_call = |owner: ObjectId, dialog: &str, cue: Option<crate::script::Cue>| {
+                (owner == start.owner && dialog.eq_ignore_ascii_case(&start.dialog))
+                    || cue
+                        .zip(start.cue)
+                        .is_some_and(|(a, b)| a.trigger == b.trigger)
+            };
+            let already_playing = self
+                .state
+                .talk
+                .conversations
+                .iter()
+                .any(|c| Some(c.id) != start.after_talk && same_call(c.owner, &c.dialog, None))
+                || self
+                    .state
+                    .talk
+                    .asked
+                    .iter()
+                    .any(|a| same_call(a.owner, &a.dialog, a.cue));
+            let waiting_on_parent = start
+                .after_talk
+                .is_some_and(|id| self.state.talk.conversations.iter().any(|c| c.id == id));
+            if (self.view.guest_call(start.cue) || waiting_on_parent) && !already_playing {
                 self.state.talk.asked.push(start);
                 return;
             }
@@ -129,7 +151,7 @@ impl Step<'_> {
             });
             self.state.talk.barks.push(Bark {
                 who: speaker,
-                until_ms: now + bark_ms(library, &text),
+                until_ms: now + bark_ms_with_rules(library, &text, self.book),
                 text,
             });
             // A conversation of one line runs its scripts as a longer one
@@ -193,6 +215,8 @@ impl Step<'_> {
             listener,
             party,
             locked: party || story_abort(library, dlg),
+            lock_turn: self.state.lock_turn.iter().copied().map(ObjectId).collect(),
+            lock_head: self.state.lock_head.iter().copied().map(ObjectId).collect(),
             ..Conversation::default()
         });
         if let Some(who) = gathers {
@@ -228,7 +252,7 @@ impl Step<'_> {
         let near = |body: ObjectId| {
             view.thing(body).is_some_and(|thing| {
                 let apart = crate::math::length(crate::math::sub(thing.position, centre));
-                apart <= crate::world::coop_talk::GATHER_BEYOND_M
+                apart <= self.book.dialogue.coop.gather_beyond_m
                     && (view.sees)(thing.position, centre)
             })
         };

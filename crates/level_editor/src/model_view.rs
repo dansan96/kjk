@@ -1,4 +1,4 @@
-//! The model viewer (`kjk-level-editor --models GAME MODEL`): one model of
+//! The model viewer (`kjk-sdk --models GAME MODEL`): one model of
 //! KOTOR 1, KOTOR 2 or Jedi Academy, or a model made in another program
 //! (`--models fbx PATH`, read by `model_edit::import`), drawn above a grid
 //! in meters, with its size, its triangles and its textures in a panel
@@ -5863,8 +5863,8 @@ fn back_to_picker(mut view: ResMut<ModelView>, mut exit: MessageWriter<AppExit>)
         return;
     }
     if view.headless {
-        info!(target: "editor", "would start kjk-level-editor");
-        view.message = Some("would start kjk-level-editor".to_string());
+        info!(target: "editor", "would start kjk-sdk");
+        view.message = Some("would start kjk-sdk".to_string());
         return;
     }
     let started = std::env::current_exe().and_then(|me| {

@@ -1,4 +1,4 @@
-//! What `kjk-level-editor` shows when it is started with no module: the
+//! What `kjk-sdk` shows when it is started with no module: the
 //! projects made so far, and every module of each KOTOR game installed,
 //! with its entry area's name, to pick one to edit. When Jedi Academy is
 //! installed, its levels are listed too, to cut into rooms (`ja_rooms`).
@@ -396,7 +396,7 @@ fn start(
     what: &str,
 ) -> Result<Option<String>, String> {
     if picker.headless {
-        let message = format!("would start kjk-level-editor {}", args.join(" "));
+        let message = format!("would start kjk-sdk {}", args.join(" "));
         info!(target: "editor", "{message}");
         return Ok(Some(message));
     }
@@ -812,7 +812,7 @@ fn top_bar(root: &mut egui::Ui, picker: &mut Picker, quit: &mut bool) {
         .frame(theme::bar_frame())
         .show(root, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.label(egui::RichText::new("kjk level editor").strong());
+                ui.label(egui::RichText::new(crate::NAME).strong());
                 ui.add_space(16.0);
                 if theme::tab(ui, !picker.showing_models, "Levels").clicked() {
                     picker.showing_models = false;

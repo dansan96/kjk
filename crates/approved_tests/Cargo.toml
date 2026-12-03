@@ -25,6 +25,10 @@ fmt_odyssey.workspace = true
 level_edit.workspace = true
 # FBX import (`model_import_fbx`), on the box in `models/`.
 model_edit.workspace = true
+# The rig's neck seam checked on points (`model_rig_fits`).
+glam.workspace = true
+# A body's clips written as FBX read back (`model_fbx_writer`).
+ufbx = "0.11.5"
 # The exported PNG textures read back (`model_export_files`).
 image.workspace = true
 # A model mod's file digests checked (`model_export_files`).

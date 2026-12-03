@@ -654,8 +654,20 @@ fn run_export(
             (true, false) => Err(problems.join("; ")),
         }
     };
-    let (files, clips) = model_edit::export::files_with_inherited(project, settings, &inherited)?;
-    let clips = clips_said(&clips);
+    let (mut files, clips) =
+        model_edit::export::files_with_inherited(project, settings, &inherited)?;
+    // The folder the files go into, where a table of an earlier export may
+    // be already.
+    let target = match to {
+        ExportTo::Mod(folder) => std::path::PathBuf::from(folder).join("override"),
+        ExportTo::Level(name) => level_edit::folder_of(name, |var| std::env::var(var).ok())?,
+    };
+    let rows = clip_tables(&clips, &target)?;
+    if let Some(rows) = &rows {
+        files.push(("animations.2da".to_string(), rows.animations.clone()));
+        files.push(("dialoganimations.2da".to_string(), rows.dialog.clone()));
+    }
+    let clips = clips_said(&clips) + &rows_said(rows.as_ref());
     match to {
         ExportTo::Mod(folder) => {
             let folder = std::path::PathBuf::from(folder);
@@ -713,6 +725,77 @@ fn run_export(
             ))
         }
     }
+}
+
+/// The game's animation tables with a row for each clip of the body's own
+/// that the game has no clip of that name for (`model_edit::export::clip_rows`):
+/// a new clip, such as `wave`, so a script or a conversation line can play it
+/// by number. The tables are the ones `target` has from an earlier export,
+/// else the game's, of the game the body is for (K1 where nothing says). None
+/// for a body with no new clip.
+fn clip_tables(
+    clips: &model_edit::export::ClipsWritten,
+    target: &std::path::Path,
+) -> Result<Option<model_edit::export::ClipRows>, String> {
+    use asset_odyssey::module::Source;
+    use fmt_odyssey::twoda::TwoDa;
+    if clips.written.is_empty() {
+        return Ok(None);
+    }
+    let game = match clips.game.as_deref().and_then(Game::from_key) {
+        Some(game @ Game::Kotor2) => game,
+        _ => Game::Kotor1,
+    };
+    let discovery = kjk_game::discover();
+    let resolver = kjk_game::viewer::resolver(&discovery, game, None)?;
+    let source = kjk_game::viewer::ResolverSource(&resolver);
+    let table = |name: &str| -> Result<TwoDa, String> {
+        let file = target.join(format!("{name}.2da"));
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(_) => source
+                .read(name, fmt_odyssey::ResType::TWO_DA)
+                .ok_or(format!("{} has no {name}.2da", game.key()))?,
+        };
+        TwoDa::parse(&bytes).map_err(|error| format!("{name}.2da: {error}"))
+    };
+    // The game's own names, the ones a clip of the body's own replaces.
+    let own = (source.read("animations", fmt_odyssey::ResType::TWO_DA))
+        .and_then(|bytes| TwoDa::parse(&bytes).ok())
+        .ok_or(format!("{} has no animations.2da", game.key()))?;
+    let column = own.column("name");
+    let new: Vec<String> = (clips.written.iter())
+        .filter(|name| {
+            !(0..own.cells.len()).any(|row| {
+                column
+                    .and_then(|column| own.named(row, column))
+                    .is_some_and(|known| known.eq_ignore_ascii_case(name))
+            })
+        })
+        .cloned()
+        .collect();
+    if new.is_empty() {
+        return Ok(None);
+    }
+    model_edit::export::clip_rows((&table("animations")?, &table("dialoganimations")?), &new)
+        .map(Some)
+}
+
+/// What an export says of the rows its new clips have, with the numbers a
+/// script and a conversation line play each one by.
+fn rows_said(rows: Option<&model_edit::export::ClipRows>) -> String {
+    let Some(rows) = rows else {
+        return String::new();
+    };
+    let each: Vec<String> = (rows.rows.iter())
+        .map(|(name, script, line)| {
+            format!("{name} (a script plays it as {script}, a conversation line as {line})")
+        })
+        .collect();
+    format!(
+        " It gave the new clips rows in animations.2da and dialoganimations.2da: {}.",
+        each.join(", ")
+    )
 }
 
 /// What an export says of a body's own clips: how many it wrote, and how

@@ -245,6 +245,11 @@ pub struct UiState {
     /// The conversation window's line text takes the keys on the next
     /// frame: a line was just added, to be written.
     dialog_focus: bool,
+    /// The animations a conversation line can give its speaker
+    /// (`level_edit::dialog::animations`), read when the list is first
+    /// opened and again each time it opens, so a body exported since shows
+    /// its new clips.
+    dialog_animations: Vec<(u16, String, bool)>,
     /// A free move of the move tool's gizmo: how far the selection is from
     /// the camera, as a share of how far it was when the drag began. The
     /// mouse wheel changes it.
@@ -340,6 +345,7 @@ impl Default for UiState {
             read_round: 0,
             keys_window: crate::keys::Window::default(),
             dialog_focus: false,
+            dialog_animations: Vec::new(),
             free_move: None,
         }
     }
@@ -3600,6 +3606,30 @@ fn blocks_panel(ui: &mut egui::Ui, state: &mut EditorState, target: Target, even
         .small(),
     );
     let globals = state.setup.globals.clone();
+    // The animations a "Play animation" block offers, kept by egui while
+    // the panel shows, and read again each time the list is opened, so a
+    // body exported since shows its new clips.
+    let animations_id = egui::Id::new("script animations");
+    let plays = (list.iter()).any(|block| {
+        (level_edit::blocks::KINDS.iter())
+            .find(|kind| kind.key == block.key)
+            .is_some_and(|kind| {
+                kind.params
+                    .iter()
+                    .any(|(_, param)| *param == Param::Animation)
+            })
+    });
+    let mut animations: Vec<(i32, String, bool)> = match plays {
+        true => ui
+            .data(|data| data.get_temp(animations_id))
+            .unwrap_or_else(Vec::new),
+        false => Vec::new(),
+    };
+    if plays && animations.is_empty() {
+        animations = script_animations(state);
+        ui.data_mut(|data| data.insert_temp(animations_id, animations.clone()));
+    }
+    let mut reread = false;
     let mut changed = false;
     let mut moved: Option<(usize, i32)> = None;
     let mut removed: Option<usize> = None;
@@ -3660,6 +3690,38 @@ fn blocks_panel(ui: &mut egui::Ui, state: &mut EditorState, target: Target, even
                                         }
                                     });
                             }
+                            Param::Animation => {
+                                let now = value.trim().parse::<i32>().ok();
+                                let shown = now.map_or_else(
+                                    || "Select…".to_string(),
+                                    |number| {
+                                        (animations.iter())
+                                            .find(|(known, ..)| *known == number)
+                                            .map_or_else(
+                                                || format!("Animation {number}"),
+                                                |(_, named, new)| animation_label(named, *new),
+                                            )
+                                    },
+                                );
+                                let combo = egui::ComboBox::from_id_salt(("animation", at, n))
+                                    .selected_text(shown)
+                                    .height(320.0)
+                                    .show_ui(ui, |ui| {
+                                        for (number, named, new) in animations.iter() {
+                                            let label = animation_label(named, *new);
+                                            if ui
+                                                .selectable_label(now == Some(*number), label)
+                                                .clicked()
+                                            {
+                                                *value = number.to_string();
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                if combo.response.clicked() {
+                                    reread = true;
+                                }
+                            }
                             Param::Truth => {
                                 let mut on = matches!(value.as_str(), "1" | "true" | "TRUE");
                                 if ui.checkbox(&mut on, "true").changed() {
@@ -3678,6 +3740,10 @@ fn blocks_panel(ui: &mut egui::Ui, state: &mut EditorState, target: Target, even
                     }
                 });
         });
+    }
+    if reread {
+        let fresh = script_animations(state);
+        ui.data_mut(|data| data.insert_temp(animations_id, fresh));
     }
     if let Some(at) = removed {
         list.remove(at);
@@ -4333,6 +4399,49 @@ fn typed_edit(
     }
 }
 
+/// The animations a conversation line can give its speaker: the level
+/// project's own `dialoganimations.2da`, where a body's export put new
+/// clips' rows, else the game's (`level_edit::dialog::animations`).
+fn dialog_animations(state: &EditorState) -> Vec<(u16, String, bool)> {
+    let own = std::fs::read(state.editor.project.folder.join("dialoganimations.2da")).ok();
+    let bytes = own.or_else(|| {
+        state
+            .setup
+            .resolver
+            .read("dialoganimations", ResType::TWO_DA)
+    });
+    (bytes.and_then(|bytes| fmt_odyssey::twoda::TwoDa::parse(&bytes).ok()))
+        .map_or_else(Vec::new, |table| level_edit::dialog::animations(&table))
+}
+
+/// The animations a "Play animation" block can play: the new clips' rows of
+/// the level project's own `animations.2da`, else the game's, and the
+/// scripts' animation constants of the game's `nwscript.nss`
+/// (`level_edit::blocks::animations`).
+fn script_animations(state: &EditorState) -> Vec<(i32, String, bool)> {
+    let own = std::fs::read(state.editor.project.folder.join("animations.2da")).ok();
+    let table = (own.or_else(|| state.setup.resolver.read("animations", ResType::TWO_DA)))
+        .and_then(|bytes| fmt_odyssey::twoda::TwoDa::parse(&bytes).ok());
+    let catalog = (state.setup.resolver.read("nwscript", ResType::NSS))
+        .map(|bytes| {
+            bytes
+                .iter()
+                .map(|&byte| char::from(byte))
+                .collect::<String>()
+        })
+        .and_then(|text| script_ncs::Catalog::parse(&text).ok())
+        .unwrap_or_else(script_ncs::Catalog::default);
+    level_edit::blocks::animations(&catalog, table.as_ref())
+}
+
+/// An animation's name as the list shows it: a new clip marked as one.
+fn animation_label(name: &str, new: bool) -> String {
+    match new {
+        true => format!("{name} (new clip)"),
+        false => name.replace('_', " "),
+    }
+}
+
 /// `typed_edit` for a search-and-pick field (`choose`): a pick from its
 /// list is an edit of its own.
 fn picked_edit(
@@ -4814,6 +4923,34 @@ fn conversation_window(ctx: &egui::Context, state: &mut EditorState, ui_state: &
                         picked_edit(state, ui_state, &format!("{name} quest {side:?} {index}"), &a, change.clone());
                         typed_edit(state, ui_state, &format!("{name} quest entry {side:?} {index}"), &b, change);
                     });
+                    ui.end_row();
+                    // The speaker's animation while the line shows: an entry's
+                    // speaker (the owner when it names none), the player for a
+                    // reply.
+                    let participant = if side == Side::Entry { node.speaker.clone() } else { "PLAYER".to_string() };
+                    let now = (node.anims.iter()).find(|(tag, _)| fmt_odyssey::dlg::same_participant(tag, &participant)).map(|(_, value)| *value);
+                    ui.label("Animation").on_hover_text("What the speaker plays while the line shows. A new clip a body brought from Blender is listed first.");
+                    let shown = match now {
+                        None => "None".to_string(),
+                        Some(value) => (ui_state.dialog_animations.iter()).find(|(number, ..)| *number == value).map_or_else(|| format!("Animation {value}"), |(_, named, new)| animation_label(named, *new)),
+                    };
+                    let mut picked = None;
+                    let combo = egui::ComboBox::from_id_salt(("talk animation", side, index)).selected_text(shown).width(180.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(now.is_none(), "None").clicked() {
+                            picked = Some(None);
+                        }
+                        for (number, named, new) in &ui_state.dialog_animations {
+                            if ui.selectable_label(now == Some(*number), animation_label(named, *new)).clicked() {
+                                picked = Some(Some(*number));
+                            }
+                        }
+                    });
+                    if combo.response.clicked() || ui_state.dialog_animations.is_empty() {
+                        ui_state.dialog_animations = dialog_animations(state);
+                    }
+                    if let Some(animation) = picked {
+                        state.apply(Edit::Conversation(name.clone(), Talk::Animation(side, index, participant, animation)));
+                    }
                     ui.end_row();
                 });
                 ui.separator();

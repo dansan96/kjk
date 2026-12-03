@@ -23,6 +23,10 @@ pub enum Param {
     GlobalBoolean,
     /// True or false.
     Truth,
+    /// An animation a creature plays, by its number (`animations`): a
+    /// script's `ANIMATION_…` constant, or 10000 and the `animations.2da`
+    /// row of a body's new clip.
+    Animation,
 }
 
 /// One kind of block: its key in the header, its name, its values and the
@@ -197,6 +201,25 @@ pub const KINDS: &[Kind] = &[
         code: |v| format!("DestroyObject(GetObjectByTag(\"{}\"));", v[0]),
     },
     Kind {
+        key: "play_animation",
+        title: "Play animation",
+        params: &[
+            ("Creature tag (empty = self)", Param::Tag),
+            ("animation", Param::Animation),
+            ("Seconds (looping ones)", Param::Number),
+        ],
+        code: |v| {
+            let who = if v[0].is_empty() {
+                "OBJECT_SELF".to_string()
+            } else {
+                format!("GetObjectByTag(\"{}\")", v[0])
+            };
+            let animation = v[1].trim().parse::<i32>().unwrap_or(0);
+            let seconds = v[2].trim().parse::<f32>().unwrap_or(0.0).max(0.0);
+            format!("AssignCommand({who}, ActionPlayAnimation({animation}, 1.0, {seconds:.2}));")
+        },
+    },
+    Kind {
         key: "travel",
         title: "Load module",
         params: &[
@@ -206,6 +229,56 @@ pub const KINDS: &[Kind] = &[
         code: |v| format!("StartNewModule(\"{}\", \"{}\");", v[0], v[1]),
     },
 ];
+
+/// The animations a "Play animation" block can play (`Param::Animation`):
+/// each one's number, its name as the editor shows it, and whether it is a
+/// body's new clip. The new clips come first: the `animations.2da` rows a
+/// kjk mod added (labelled `asset_odyssey::creature::CLIP_ROW`), played as
+/// 10000 and the row. Then each `ANIMATION_LOOPING_…` and
+/// `ANIMATION_FIREFORGET_…` constant of `catalog` (the game's
+/// `nwscript.nss`), named without its prefix, such as "Looping pause" or
+/// "Bow".
+pub fn animations(
+    catalog: &script_ncs::Catalog,
+    table: Option<&fmt_odyssey::twoda::TwoDa>,
+) -> Vec<(i32, String, bool)> {
+    let mut found = Vec::new();
+    if let Some(table) = table
+        && let Some(column) = table.column("name")
+    {
+        for row in 0..table.cells.len() {
+            let added = (table.row_labels.get(row)).is_some_and(|label| {
+                label.starts_with(asset_odyssey::creature::CLIP_ROW.as_bytes())
+            });
+            if let (true, Some(name)) = (added, table.named(row, column)) {
+                found.push((10_000 + row as i32, name, true));
+            }
+        }
+    }
+    for constant in &catalog.constants {
+        let script_ncs::catalog::Value::Int(value) = constant.value else {
+            continue;
+        };
+        let named = [
+            ("ANIMATION_LOOPING_", "Looping "),
+            ("ANIMATION_FIREFORGET_", ""),
+        ]
+        .into_iter()
+        .find_map(|(prefix, kind)| {
+            let rest = constant.name.strip_prefix(prefix)?;
+            let words = rest.to_ascii_lowercase().replace('_', " ");
+            let mut shown = format!("{kind}{words}");
+            if let Some(first) = shown.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            Some(shown)
+        });
+        if let Some(named) = named {
+            found.push((value, named, false));
+        }
+    }
+    found
+}
 
 fn truth(value: &str) -> &'static str {
     if matches!(value.trim(), "1" | "true" | "TRUE" | "yes") {
@@ -347,7 +420,9 @@ pub fn problems(blocks: &[Block]) -> Vec<String> {
             let empty_ok = matches!(param, Param::Tag) && label.contains("empty");
             if value.is_empty() && !empty_ok {
                 found.push(format!("{}: missing {label}", kind.title));
-            } else if matches!(param, Param::Number) && value.parse::<i32>().is_err() {
+            } else if matches!(param, Param::Number | Param::Animation)
+                && value.parse::<i32>().is_err()
+            {
                 found.push(format!("{}: {value:?} must be an integer", kind.title));
             }
         }
@@ -380,7 +455,9 @@ pub fn write(blocks: &[Block]) -> String {
             .map(|(n, (_, param))| {
                 let value = block.values.get(n).map_or("", |value| value.trim());
                 match param {
-                    Param::Number if value.parse::<i32>().is_err() => "0".to_string(),
+                    Param::Number | Param::Animation if value.parse::<i32>().is_err() => {
+                        "0".to_string()
+                    }
                     _ => escaped(value),
                 }
             })

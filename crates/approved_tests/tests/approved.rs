@@ -11300,7 +11300,8 @@ fn level_edit_logic_blocks() {
          // 19\nint GetLocalBoolean(object oObject, int nIndex);\n\
          // 20\nvoid SetLocalBoolean(object oObject, int nIndex, int nValue);\n\
          // 21\nint GetIsObjectValid(object oObject);\n\
-         // 22\nobject GetItemPossessedBy(object oCreature, string sItemTag);\n",
+         // 22\nobject GetItemPossessedBy(object oCreature, string sItemTag);\n\
+         // 23\nvoid ActionPlayAnimation(int nAnimation, float fSpeed = 1.0, float fDurationSeconds = 0.0);\n",
     )
     .expect("the test's catalog reads");
     let every: Vec<Block> = KINDS
@@ -15690,4 +15691,1180 @@ fn model_export_files() {
         blake3::hash(variant("w_box_002.mdl")).to_hex().to_string()
     );
     remove_test_folder(&root);
+}
+
+/// The FBX writer's details: a Jedi Academy model's empty bones, turns as
+/// degrees, and a body's clips as FBX animations read back by ufbx and by
+/// kjk's import (`model_edit::fbx`).
+mod model_fbx_writer {
+    use asset_odyssey::model::ModelIr;
+    use model_edit::fbx::*;
+    use std::collections::BTreeMap;
+
+    /// A Jedi Academy model written as FBX keeps its root and its mesh, not
+    /// the bones that hold no place in the base pose, and its texture
+    /// places are counted up from the bottom row: JA's (0.25, 0) is FBX's
+    /// (0.25, 1), which kjk's import reads as (0.25, 0) again.
+    #[test]
+    fn ja_models_lose_their_empty_bones() {
+        use asset_odyssey::model::{IDENTITY, MeshIr, NodeIr};
+        let node = |name: &str, parent: Option<usize>| NodeIr {
+            name: name.to_string(),
+            parent,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            world: IDENTITY,
+            animated: parent.is_some(),
+        };
+        let model = ModelIr {
+            name: "models/weapons2/test/test_w.glm".to_string(),
+            supermodel: None,
+            nodes: vec![
+                node("test_w", None),
+                node("model_root", Some(0)),
+                node("bone", Some(1)),
+            ],
+            meshes: vec![MeshIr {
+                node: 0,
+                positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                uv1: vec![[0.25, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                uv2: Vec::new(),
+                indices: vec![0, 1, 2],
+                texture: None,
+                lightmap: None,
+                transparency_hint: 0,
+                skinned: true,
+                shadow: false,
+                self_illum: [0.0; 3],
+                alpha: 1.0,
+                ambient: [1.0; 3],
+                diffuse: [1.0; 3],
+                uv_scroll: None,
+                skin: None,
+                dangly: None,
+                referenced: false,
+            }],
+            lights: Vec::new(),
+            emitters: Vec::new(),
+            animations: Vec::new(),
+            animation_scale: 1.0,
+            affected_by_fog: false,
+            refusals: Vec::new(),
+            folded: Vec::new(),
+        };
+        let files = ja_files(&model, &BTreeMap::new()).unwrap();
+        assert_eq!(files[0].0, "test_w.fbx");
+        let fbx = &files[0].1;
+        let has = |name: &str| {
+            fbx.windows(name.len())
+                .any(|bytes| bytes == name.as_bytes())
+        };
+        assert!(has("test_w\u{0}\u{1}Model"));
+        assert!(!has("bone\u{0}\u{1}Model"), "the empty bone is left out");
+        let folder = std::env::temp_dir().join(format!("kjk-fbx-ja-{}", std::process::id()));
+        model_edit::export::write(&folder, &files).unwrap();
+        let read = model_edit::import(&folder.join("test_w.fbx")).unwrap();
+        let mesh = &read.model.meshes[0];
+        let corner = (mesh.positions.iter().zip(&mesh.uv1))
+            .find(|(point, _)| point[0] < 0.5 && point[1] < 0.5)
+            .map(|(_, uv)| *uv);
+        assert_eq!(corner, Some([0.25, 0.0]));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn turns_become_degrees() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4);
+        assert!(near(euler_degrees([0.0, 0.0, 0.0, 1.0]), [0.0; 3]));
+        assert!(near(
+            euler_degrees([0.0, 0.0, half, half]),
+            [0.0, 0.0, 90.0]
+        ));
+        assert!(near(
+            euler_degrees([half, 0.0, 0.0, half]),
+            [90.0, 0.0, 0.0]
+        ));
+        assert!(near(
+            euler_degrees([0.0, half, 0.0, half]),
+            [0.0, 90.0, 0.0]
+        ));
+    }
+
+    /// A take written into an FBX file reads back as an animation stack of
+    /// its name and length, and moves its node as its keys say. A bone 1 m
+    /// up under the root is keyed at 0 s at rest, and at 1 s 0.5 m higher and
+    /// turned a quarter about Z. Read back with ufbx at 0.5 s, it stands
+    /// halfway, at 1.25 m, turned an eighth (45°) about Z.
+    #[test]
+    fn takes_read_back_as_animation() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let node = |name: &str, parent: Option<usize>, translation: [f32; 3]| Node {
+            name: name.to_string(),
+            parent,
+            translation,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            mesh: None,
+            custom: Vec::new(),
+            bone: parent.is_some(),
+        };
+        let scene = Scene {
+            nodes: vec![
+                node("root", None, [0.0; 3]),
+                node("bone", Some(0), [0.0, 0.0, 1.0]),
+            ],
+            materials: Vec::new(),
+            takes: vec![Take {
+                name: "lift".to_string(),
+                length: 1.0,
+                tracks: vec![TakeTrack {
+                    node: "bone".to_string(),
+                    places: vec![(0.0, [0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.5])],
+                    turns: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, half, half])],
+                }],
+            }],
+        };
+        let bytes = scene.fbx();
+        let read = ufbx::load_memory(&bytes, ufbx::LoadOpts::default()).expect("the file reads");
+        assert_eq!(read.anim_stacks.len(), 1);
+        let stack = &read.anim_stacks[0];
+        assert_eq!(stack.element.name.as_ref(), "lift");
+        assert!((stack.time_end - stack.time_begin - 1.0).abs() < 1e-4);
+        let bone = read.find_node("bone").expect("the bone is there");
+        let at = ufbx::evaluate_transform(&stack.anim, bone, 0.5);
+        assert!(
+            (at.translation.z - 1.25).abs() < 1e-3,
+            "{}",
+            at.translation.z
+        );
+        let turn = 2.0 * at.rotation.z.atan2(at.rotation.w);
+        assert!(
+            (turn.to_degrees() - 45.0).abs() < 0.5,
+            "{}",
+            turn.to_degrees()
+        );
+    }
+
+    /// A take read back by kjk's own import (`model_edit::import`) is a clip of
+    /// the bone it moves. The take is `takes_read_back_as_animation`'s, under
+    /// a bone `hip` turned a quarter about X at rest, so a wrong space
+    /// shows. At 1 s the bone's place is 0.5 m off its rest place along its
+    /// parent's Z, and its turn is a quarter about Z. The take comes twice,
+    /// as Blender writes an action: once for the triangle's object, which
+    /// moves no bone, and once for the armature. The armature's is read,
+    /// with no note. A third take, `Lift`, differs only in its capital, and
+    /// reads as the same clip with a note that says so.
+    #[test]
+    fn takes_read_back_as_clips() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let node =
+            |name: &str, parent: Option<usize>, translation: [f32; 3], rotation: [f32; 4]| Node {
+                name: name.to_string(),
+                parent,
+                translation,
+                rotation,
+                mesh: None,
+                custom: Vec::new(),
+                bone: parent.is_some(),
+            };
+        let scene = Scene {
+            nodes: vec![
+                node("root", None, [0.0; 3], [0.0, 0.0, 0.0, 1.0]),
+                node("hip", Some(0), [0.0, 0.0, 1.0], [half, 0.0, 0.0, half]),
+                node("bone", Some(1), [0.0, 0.0, 0.5], [0.0, 0.0, 0.0, 1.0]),
+                // A triangle the bone moves, so the file is a body.
+                Node {
+                    mesh: Some(Mesh {
+                        positions: vec![[0.0, 0.0, 1.5], [0.1, 0.0, 1.5], [0.0, 0.1, 1.5]],
+                        normals: vec![[0.0, 0.0, 1.0]; 3],
+                        uv: vec![[0.0, 0.0]; 3],
+                        uv2: Vec::new(),
+                        triangles: vec![[0, 1, 2]],
+                        material: 0,
+                        skin: vec![(2, vec![(0, 1.0), (1, 1.0), (2, 1.0)])],
+                    }),
+                    ..node("skin", Some(0), [0.0; 3], [0.0, 0.0, 0.0, 1.0])
+                },
+            ],
+            materials: vec![Material {
+                name: "skin".to_string(),
+                color: [1.0; 3],
+                maps: Vec::new(),
+            }],
+            takes: vec![
+                Take {
+                    name: "skin|lift".to_string(),
+                    length: 1.0,
+                    tracks: vec![TakeTrack {
+                        node: "skin".to_string(),
+                        places: vec![(0.0, [0.0; 3]), (1.0, [0.0; 3])],
+                        turns: Vec::new(),
+                    }],
+                },
+                Take {
+                    name: "Armature|lift".to_string(),
+                    length: 1.0,
+                    tracks: vec![TakeTrack {
+                        node: "bone".to_string(),
+                        places: vec![(0.0, [0.0, 0.0, 0.5]), (1.0, [0.0, 0.0, 1.0])],
+                        turns: vec![(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, half, half])],
+                    }],
+                },
+                Take {
+                    name: "Armature|Lift".to_string(),
+                    length: 1.0,
+                    tracks: vec![TakeTrack {
+                        node: "skin".to_string(),
+                        places: vec![(0.0, [0.0; 3]), (1.0, [0.0; 3])],
+                        turns: Vec::new(),
+                    }],
+                },
+            ],
+        };
+        let path = std::env::temp_dir().join(format!("kjk-takes-{}.fbx", std::process::id()));
+        std::fs::write(&path, scene.fbx()).unwrap();
+        let imported = model_edit::import(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let names: Vec<&str> = (imported.model.animations.iter())
+            .map(|clip| clip.name.as_str())
+            .collect();
+        assert_eq!(names, ["lift"]);
+        assert_eq!(
+            imported.source.notes.len(),
+            1,
+            "{:?}",
+            imported.source.notes
+        );
+        assert!(imported.source.notes[0].contains("lift and Lift"));
+        let clip = &imported.model.animations[0];
+        assert!((clip.length - 1.0).abs() < 1e-3);
+        let track = (clip.tracks.iter())
+            .find(|track| track.node == "bone")
+            .expect("the bone is keyed");
+        let (at, place) = *track.positions.last().unwrap();
+        assert!((at - 1.0).abs() < 1e-3);
+        assert!(
+            place[0].abs() < 1e-3 && place[1].abs() < 1e-3 && (place[2] - 0.5).abs() < 1e-3,
+            "{place:?}"
+        );
+        let (_, turn) = *track.orientations.last().unwrap();
+        assert!(
+            (turn[2] - half).abs() < 1e-3 && (turn[3] - half).abs() < 1e-3,
+            "{turn:?}"
+        );
+    }
+}
+
+/// A body's own clips in its exported model: adjusted as the body is, left
+/// out where they move it as its supermodel's do, and new ones given rows in
+/// the animation tables (`model_edit::export`).
+mod model_body_clips {
+    use asset_odyssey::anim::{AnimationIr, NodeTrack};
+    use asset_odyssey::model::ModelIr;
+    use asset_odyssey::model::{IDENTITY, NodeIr};
+    use model_edit::export::*;
+    use model_edit::project::Adjustment;
+
+    /// A project turned a quarter about Z and scaled 2 times: the keys of
+    /// a bone under the model's own node are turned, as its rest place and
+    /// turn are. The keys of the bone under it are kept as they are. No key
+    /// is scaled, as the model's animation scale holds the project's scale.
+    /// A key of the model's own node is left out.
+    #[test]
+    fn body_clips_follow_the_adjustment() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let node = |name: &str, parent: Option<usize>| NodeIr {
+            name: name.to_string(),
+            parent,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            world: IDENTITY,
+            animated: true,
+        };
+        let track = |name: &str| NodeTrack {
+            node: name.to_string(),
+            positions: vec![(0.5, [1.0, 0.0, 0.0])],
+            orientations: vec![(0.5, [0.0, 0.0, 0.0, 1.0])],
+        };
+        let model = ModelIr {
+            name: "body".to_string(),
+            supermodel: None,
+            nodes: vec![
+                node("body", None),
+                node("hip", Some(0)),
+                node("knee", Some(1)),
+            ],
+            meshes: Vec::new(),
+            lights: Vec::new(),
+            emitters: Vec::new(),
+            animations: vec![AnimationIr {
+                name: "kick".to_string(),
+                length: 1.0,
+                transition: 0.25,
+                root: None,
+                tracks: vec![track("body"), track("hip"), track("knee")],
+                settings: Vec::new(),
+                events: vec![(0.5, "hit".to_string())],
+            }],
+            animation_scale: 1.0,
+            affected_by_fog: true,
+            refusals: Vec::new(),
+            folded: Vec::new(),
+        };
+        let adjust = Adjustment {
+            origin: [0.0; 3],
+            turn: [0.0, 0.0, half, half],
+            scale: 2.0,
+        };
+        let (clips, _) = body_clips(&model, &adjust, &[]).unwrap();
+        let clip = &clips[0];
+        assert_eq!(
+            (clip.name.as_str(), clip.length, clip.transition),
+            ("kick", 1.0, 0.25)
+        );
+        assert_eq!(clip.events, vec![(0.5, "hit".to_string())]);
+        let nodes: Vec<usize> = clip.tracks.iter().map(|track| track.node).collect();
+        assert_eq!(nodes, [1, 2]);
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-5);
+        let hip = &clip.tracks[0];
+        assert!(
+            near(hip.positions[0].1, [0.0, 1.0, 0.0]),
+            "{:?}",
+            hip.positions
+        );
+        let turn = hip.orientations[0].1;
+        assert!(
+            (turn[2] - half).abs() < 1e-5 && (turn[3] - half).abs() < 1e-5,
+            "{turn:?}"
+        );
+        let knee = &clip.tracks[1];
+        assert!(
+            near(knee.positions[0].1, [1.0, 0.0, 0.0]),
+            "{:?}",
+            knee.positions
+        );
+        assert_eq!(knee.orientations[0].1, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    /// A body with one bone, and clips that lift the bone's place by
+    /// `lift` meters and turn it by `degrees` about Z at 0.5 s.
+    fn one_bone(clips: Vec<AnimationIr>) -> ModelIr {
+        let node = |name: &str, parent: Option<usize>| NodeIr {
+            name: name.to_string(),
+            parent,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            world: IDENTITY,
+            animated: parent.is_some(),
+        };
+        ModelIr {
+            name: "body".to_string(),
+            supermodel: None,
+            nodes: vec![node("body", None), node("hip", Some(0))],
+            meshes: Vec::new(),
+            lights: Vec::new(),
+            emitters: Vec::new(),
+            animations: clips,
+            animation_scale: 1.0,
+            affected_by_fog: true,
+            refusals: Vec::new(),
+            folded: Vec::new(),
+        }
+    }
+
+    fn lifting(name: &str, lift: f32, degrees: f32) -> AnimationIr {
+        let half = degrees.to_radians() / 2.0;
+        AnimationIr {
+            name: name.to_string(),
+            length: 1.0,
+            transition: 0.25,
+            root: None,
+            tracks: vec![NodeTrack {
+                node: "hip".to_string(),
+                positions: vec![(0.0, [0.0; 3]), (0.5, [0.0, 0.0, lift]), (1.0, [0.0; 3])],
+                orientations: vec![
+                    (0.0, [0.0, 0.0, 0.0, 1.0]),
+                    (0.5, [0.0, 0.0, half.sin(), half.cos()]),
+                    (1.0, [0.0, 0.0, 0.0, 1.0]),
+                ],
+            }],
+            settings: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    /// Two clips half a millimeter and a quarter of a degree apart are the
+    /// same motion. One 5 degrees apart, or 1 cm, or a frame longer, is not.
+    #[test]
+    fn same_motion_allows_blenders_rounding() {
+        let model = one_bone(Vec::new());
+        let game = lifting("walk", 0.1, 30.0);
+        assert!(same_motion(&model, &lifting("walk", 0.1005, 30.25), &game));
+        let (place, turn) = motion_gap(&model, &lifting("walk", 0.1005, 30.25), &game);
+        assert!(
+            (place - 0.0005).abs() < 1e-4 && (turn - 0.25).abs() < 0.01,
+            "{place} {turn}"
+        );
+        assert!(!same_motion(&model, &lifting("walk", 0.1, 35.0), &game));
+        assert!(!same_motion(&model, &lifting("walk", 0.11, 30.0), &game));
+        let longer = AnimationIr {
+            length: 1.0 + 1.0 / 24.0,
+            ..lifting("walk", 0.1, 30.0)
+        };
+        assert!(!same_motion(&model, &longer, &game));
+    }
+
+    /// The export leaves out a clip that moves the body as its supermodel's
+    /// does, and writes one that does not. The written clip takes the
+    /// supermodel's events and blend-in time, which FBX does not keep, its
+    /// events stretched to its length. Where a second game's supermodel has
+    /// a walk of its own that differs, the walk is written too, as the body
+    /// may be for that game.
+    #[test]
+    fn body_clips_leave_out_the_supermodels() {
+        let changed = AnimationIr {
+            length: 2.0,
+            ..lifting("attack", 0.1, 60.0)
+        };
+        let model = one_bone(vec![lifting("walk", 0.1, 30.0), changed]);
+        let inherited = vec![
+            std::sync::Arc::new(lifting("walk", 0.1, 30.0)),
+            std::sync::Arc::new(AnimationIr {
+                transition: 0.1,
+                events: vec![(0.5, "hit".to_string())],
+                ..lifting("attack", 0.1, 30.0)
+            }),
+        ];
+        let (clips, said) = body_clips(
+            &model,
+            &Adjustment::default(),
+            std::slice::from_ref(&inherited),
+        )
+        .unwrap();
+        assert_eq!(said.written, ["attack"]);
+        assert_eq!(said.same, ["walk"]);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].transition, 0.1);
+        assert_eq!(clips[0].events, vec![(1.0, "hit".to_string())]);
+        let other_game = vec![std::sync::Arc::new(lifting("walk", 0.1, 45.0))];
+        let (_, said) = body_clips(
+            &model,
+            &Adjustment::default(),
+            &[inherited.clone(), other_game],
+        )
+        .unwrap();
+        assert_eq!(said.written, ["walk", "attack"]);
+        assert!(said.same.is_empty());
+    }
+
+    /// A table with a `name` column and each of `names` as a row.
+    fn table(names: &[&str]) -> fmt_odyssey::twoda::TwoDa {
+        fmt_odyssey::twoda::TwoDa {
+            columns: vec![
+                b"name".to_vec(),
+                b"looping".to_vec(),
+                b"fireforget".to_vec(),
+            ],
+            row_labels: (0..names.len())
+                .map(|row| row.to_string().into_bytes())
+                .collect(),
+            cells: (names.iter())
+                .map(|name| vec![name.as_bytes().to_vec(), b"0".to_vec(), b"1".to_vec()])
+                .collect(),
+            column_separator: b'\t',
+            row_separator: b'\t',
+        }
+    }
+
+    /// A new clip gets a row labelled `kjk_` and its name at the end of
+    /// each table, numbered 10000 and the row for a script and for a
+    /// conversation line. Made again from the tables it wrote, it keeps the
+    /// same rows and adds none.
+    #[test]
+    fn new_clips_get_rows() {
+        let animations = table(&["pause1", "bow"]);
+        let dialog = table(&["Talk_Normal"]);
+        let made = clip_rows((&animations, &dialog), &["wave".to_string()]).unwrap();
+        assert_eq!(made.rows, vec![("wave".to_string(), 10_002, 10_001)]);
+        let animations = fmt_odyssey::twoda::TwoDa::parse(&made.animations).unwrap();
+        let dialog = fmt_odyssey::twoda::TwoDa::parse(&made.dialog).unwrap();
+        assert_eq!(animations.row_labels[2], b"kjk_wave");
+        assert_eq!(animations.resref(2, "name").as_deref(), Some("wave"));
+        assert_eq!(animations.int(2, "fireforget"), Some(1));
+        assert_eq!(dialog.row_labels[1], b"kjk_wave");
+        let again = clip_rows((&animations, &dialog), &["wave".to_string()]).unwrap();
+        assert_eq!(again.rows, made.rows);
+        assert_eq!(again.animations, made.animations);
+    }
+}
+
+/// A model project keeps each source it replaces in its history
+/// (`model_edit::project`).
+mod model_project_history {
+    use model_edit::project::*;
+    use std::path::Path;
+
+    /// A new source from another program: the old one moves into
+    /// `source/history/1`, the project names the new file, its adjustment
+    /// starts again from none and it takes the hooks given. A second new
+    /// source goes to `source/history/2`.
+    #[test]
+    fn a_new_source_keeps_the_old_one() {
+        let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("../approved_tests/models");
+        let root = std::env::temp_dir().join(format!("kjk-model-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut project = ModelProject::create(&root, "box", &models.join("box.fbx"), &[]).unwrap();
+        project.adjust.scale = 2.0;
+        project.save().unwrap();
+        let changed = root.join("changed.fbx");
+        std::fs::copy(models.join("box.fbx"), &changed).unwrap();
+
+        let history = project
+            .take_new_source(
+                &changed,
+                &[],
+                vec![("bullethook".to_string(), [1.0, 0.0, 0.0])],
+            )
+            .unwrap();
+        assert_eq!(history, "source/history/1");
+        assert!(project.folder.join("source/history/1/box.fbx").is_file());
+        assert!(!project.folder.join("source/box.fbx").exists());
+        assert_eq!(project.source, "source/changed.fbx");
+        assert_eq!(project.adjust, Adjustment::default());
+        let read = ModelProject::open(&project.folder).unwrap();
+        assert_eq!(read.source, "source/changed.fbx");
+        assert_eq!(
+            read.hooks,
+            vec![("bullethook".to_string(), [1.0, 0.0, 0.0])]
+        );
+
+        let again = project.take_new_source(&changed, &[], Vec::new()).unwrap();
+        assert_eq!(again, "source/history/2");
+        assert!(
+            project
+                .folder
+                .join("source/history/2/changed.fbx")
+                .is_file()
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// The rig's joint fits and its neck seam: joints fitted by hand, kept
+/// places, and the collar bent and bridged onto a game head's neck
+/// (`model_edit::rig`).
+mod model_rig_fits {
+    use glam::{Mat4, Quat, Vec3};
+    use model_edit::fbx::RigMesh;
+    use model_edit::rig::*;
+
+    /// A joint fitted by hand carries the joints under it, and leaves the
+    /// joints above it and beside it where they are. A fit of a joint below
+    /// it is made where the first fit put that joint.
+    #[test]
+    fn a_fitted_joint_carries_the_joints_under_it() {
+        use asset_odyssey::model::{IDENTITY, NodeIr};
+        let node = |name: &str, parent: Option<usize>| NodeIr {
+            name: name.to_string(),
+            parent,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            world: IDENTITY,
+            animated: true,
+        };
+        let nodes = vec![
+            node("root", None),
+            node("arm", Some(0)),
+            node("hand", Some(1)),
+            node("other", Some(0)),
+        ];
+        let worlds = vec![
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
+        ];
+        let quarter = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let fits = vec![
+            model_edit::project::JointFit {
+                offset: [0.0, 0.0, 0.5],
+                turn: quarter.to_array(),
+                ..model_edit::project::JointFit::new("arm")
+            },
+            model_edit::project::JointFit {
+                scale: 2.0,
+                ..model_edit::project::JointFit::new("hand")
+            },
+        ];
+        let fitted = fitted_worlds(&nodes, &worlds, &fits);
+        let at = |index: usize| fitted[index].w_axis.truncate();
+        assert!(at(0).distance(Vec3::ZERO) < 1e-5);
+        assert!(at(1).distance(Vec3::new(1.0, 0.0, 0.5)) < 1e-5, "{}", at(1));
+        // The hand, 1 m along X from the arm, is turned a quarter about Z
+        // with it: 1 m along Y from the arm's new place.
+        assert!(at(2).distance(Vec3::new(1.0, 1.0, 0.5)) < 1e-5, "{}", at(2));
+        assert!(at(3).distance(Vec3::new(0.0, 1.0, 0.0)) < 1e-5);
+        // The hand's own scale is about its own place, so it stays there.
+        let (scale, _, _) = fitted[2].to_scale_rotation_translation();
+        assert!((scale - Vec3::splat(2.0)).length() < 1e-5, "{scale}");
+    }
+
+    /// The places a rig keeps (`kept_places`). Each joint stands where the
+    /// fits put it, turned as the rest skeleton turns it, with no scale. A fit
+    /// that lengthens the forearm by half moves the hand 0.5 m further out,
+    /// and the turn of the hand stays the rest's.
+    #[test]
+    fn kept_places_move_joints_and_keep_their_turns() {
+        use asset_odyssey::model::{IDENTITY, NodeIr};
+        let node = |name: &str, parent: Option<usize>| NodeIr {
+            name: name.to_string(),
+            parent,
+            translation: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+            world: IDENTITY,
+            animated: true,
+        };
+        let nodes = vec![
+            node("root", None),
+            node("forearm", Some(0)),
+            node("hand", Some(1)),
+        ];
+        let turned = Quat::from_rotation_x(0.3);
+        let rest = vec![
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0)),
+            Mat4::from_rotation_translation(turned, Vec3::new(2.0, 0.0, 0.0)),
+        ];
+        let fits = vec![model_edit::project::JointFit {
+            scale: 1.5,
+            turn: Quat::from_rotation_z(0.2).to_array(),
+            ..model_edit::project::JointFit::new("forearm")
+        }];
+        let kept = kept_places(&nodes, &rest, &fits);
+        let fitted = fitted_worlds(&nodes, &rest, &fits);
+        let (scale, turn, place) = kept[2].to_scale_rotation_translation();
+        assert!((scale - Vec3::ONE).length() < 1e-5, "{scale}");
+        assert!(turn.angle_between(turned) < 1e-5);
+        assert!(place.distance(fitted[2].w_axis.truncate()) < 1e-5);
+        assert!((place.distance(Vec3::new(1.0, 0.0, 0.0)) - 1.5).abs() < 1e-5);
+    }
+
+    /// The bridge at the neck (`bridge_neck`): a short tube 0.1 m wide,
+    /// open at its top at the plane, is joined to a ring of 8 points 0.07 m
+    /// wide. The band is 3 cm wide, so it is split into 3 rows: 48 triangles
+    /// between the rows of 12 points, and 12 + 8 = 20 to the ring. With no
+    /// texture, each triangle's three corners take one point's texture
+    /// place. The ring's corners follow the neck alone, and the rows' corners
+    /// follow it partly. Every triangle faces outward and up.
+    #[test]
+    fn the_bridge_joins_the_cut_to_the_ring() {
+        let sides = 12u32;
+        let mut positions = Vec::new();
+        for z in [-0.1_f32, 0.0] {
+            for side in 0..sides {
+                let angle = side as f32 / sides as f32 * std::f32::consts::TAU;
+                positions.push([0.1 * angle.cos(), 0.1 * angle.sin(), z]);
+            }
+        }
+        let mut triangles = Vec::new();
+        for side in 0..sides {
+            let (a, b) = (side, (side + 1) % sides);
+            triangles.push([a, b, b + sides]);
+            triangles.push([a, b + sides, a + sides]);
+        }
+        let count = positions.len();
+        let mut mesh = RigMesh {
+            positions,
+            normals: vec![[1.0, 0.0, 0.0]; count],
+            // Every point of the tube follows the chest (node 2).
+            skin: vec![(2, (0..count as u32).map(|at| (at, 1.0)).collect())],
+            triangles: Some(triangles),
+            added: Vec::new(),
+        };
+        let ring: Vec<Vec3> = (0..8)
+            .map(|at| {
+                let angle = at as f32 / 8.0 * std::f32::consts::TAU + 0.1;
+                Vec3::new(0.07 * angle.cos(), 0.07 * angle.sin(), 0.0)
+            })
+            .collect();
+        let neck = 5;
+        let made = bridge_neck(&mut mesh, (Vec3::ZERO, Vec3::Z, &ring), (0.07, neck), None);
+        // The band is 3 cm wide, so it has 3 rows: 2 rows of quads of 12
+        // edge points, 48 triangles, and 12 + 8 = 20 to the ring.
+        assert_eq!(made, 2 * 2 * 12 + 20);
+        // The ring's 8 points, the 2 inner rows' 24, then 3 corners of its
+        // own for each triangle.
+        assert_eq!(mesh.positions.len(), count + 8 + 24 + 3 * made);
+        assert_eq!(mesh.added.len(), 8 + 24 + 3 * made);
+        // Each corner on the ring follows the neck alone, and each corner
+        // of an inner row follows it partly.
+        let follows = &mesh.skin.iter().find(|(bone, _)| *bone == neck).unwrap().1;
+        for &(at, weight) in follows {
+            let reach = Vec3::from_array(mesh.positions[at as usize])
+                .truncate()
+                .length();
+            if (reach - 0.07).abs() < 1e-4 {
+                assert!((weight - 1.0).abs() < 1e-5, "{weight}");
+            } else {
+                assert!(weight > 0.0 && weight < 1.0, "{reach} {weight}");
+            }
+        }
+        // Each triangle's three corners take one texture place, a point of
+        // the edge's.
+        let band = &mesh.added[8 + 24..];
+        for three in band.chunks(3) {
+            assert!(three.iter().all(|place| *place == three[0]), "{three:?}");
+            assert!((three[0].0 as usize) < count, "{three:?}");
+        }
+        let triangles = mesh.triangles.as_ref().unwrap();
+        for corners in &triangles[triangles.len() - made..] {
+            let [a, b, c] = corners.map(|at| Vec3::from_array(mesh.positions[at as usize]));
+            let middle = (a + b + c) / 3.0;
+            let out = Vec3::new(middle.x, middle.y, 0.0).normalize() + Vec3::Z;
+            assert!((b - a).cross(c - a).dot(out) > 0.0, "{corners:?}");
+        }
+    }
+
+    /// The bend at the neck (`conform_neck`). A tube 0.1 m wide, open at
+    /// its top at the cut, with rings of 16 points every 2 cm down to 0.3 m,
+    /// meets a ring 0.07 m wide. Its top closes in to the ring's reach times
+    /// `NECK_ROOM`, 3 cm in. The rings below close in less and less, smoothly
+    /// (each no more than the one above it), and the rings from
+    /// `CONFORM_DEPTH` down do not move.
+    #[test]
+    fn the_bend_closes_the_collar_on_the_neck() {
+        let (sides, rows) = (16u32, 16u32);
+        let mut positions = Vec::new();
+        for row in 0..rows {
+            for side in 0..sides {
+                let angle = side as f32 / sides as f32 * std::f32::consts::TAU;
+                positions.push(Vec3::new(
+                    0.1 * angle.cos(),
+                    0.1 * angle.sin(),
+                    -0.02 * row as f32,
+                ));
+            }
+        }
+        let mut triangles = Vec::new();
+        for row in 0..rows - 1 {
+            for side in 0..sides {
+                let (a, b) = (row * sides + side, row * sides + (side + 1) % sides);
+                triangles.push([a, b, b + sides]);
+                triangles.push([a, b + sides, a + sides]);
+            }
+        }
+        let ring: Vec<Vec3> = (0..24)
+            .map(|at| {
+                let angle = at as f32 / 24.0 * std::f32::consts::TAU;
+                Vec3::new(0.07 * angle.cos(), 0.07 * angle.sin(), 0.0)
+            })
+            .collect();
+        conform_neck(
+            &mut positions,
+            &triangles,
+            (Vec3::ZERO, Vec3::Z, &ring),
+            (0.07, NECK_ROOM),
+        );
+        let reach_of = |row: u32| {
+            (0..sides)
+                .map(|side| positions[(row * sides + side) as usize].truncate().length())
+                .fold(0.0_f32, f32::max)
+        };
+        assert!(
+            (reach_of(0) - 0.07 * NECK_ROOM).abs() < 2e-3,
+            "the top reaches {}",
+            reach_of(0)
+        );
+        for row in 1..rows {
+            assert!(reach_of(row) >= reach_of(row - 1) - 1e-5, "row {row}");
+            if -0.02 * row as f32 <= -CONFORM_DEPTH {
+                assert!((reach_of(row) - 0.1).abs() < 1e-5, "row {row} moved");
+            }
+        }
+    }
+
+    /// The band joins a collar's outer face alone (`bridge_neck`). A collar
+    /// 5 mm thick is two tubes cut at the plane, 0.1 m and 0.095 m wide, each
+    /// with an open top edge of 12 points. The band's corners stand on the
+    /// outer tube's edge or on the ring, never on the inner tube's edge, so
+    /// the collar's rim does not stand out past the band.
+    #[test]
+    fn the_bridge_joins_the_outer_face_of_a_collar() {
+        let sides = 12u32;
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        for radius in [0.1_f32, 0.095] {
+            let at = positions.len() as u32;
+            for z in [-0.1_f32, 0.0] {
+                for side in 0..sides {
+                    let angle = side as f32 / sides as f32 * std::f32::consts::TAU;
+                    positions.push([radius * angle.cos(), radius * angle.sin(), z]);
+                }
+            }
+            for side in 0..sides {
+                let (a, b) = (at + side, at + (side + 1) % sides);
+                triangles.push([a, b, b + sides]);
+                triangles.push([a, b + sides, a + sides]);
+            }
+        }
+        let count = positions.len();
+        let mut mesh = RigMesh {
+            positions,
+            normals: vec![[1.0, 0.0, 0.0]; count],
+            skin: Vec::new(),
+            triangles: Some(triangles),
+            added: Vec::new(),
+        };
+        let ring: Vec<Vec3> = (0..8)
+            .map(|at| {
+                let angle = at as f32 / 8.0 * std::f32::consts::TAU + 0.1;
+                Vec3::new(0.07 * angle.cos(), 0.07 * angle.sin(), 0.0)
+            })
+            .collect();
+        let made = bridge_neck(&mut mesh, (Vec3::ZERO, Vec3::Z, &ring), (0.07, 5), None);
+        assert_eq!(made, 2 * 2 * 12 + 20);
+        let band =
+            &mesh.triangles.as_ref().unwrap()[mesh.triangles.as_ref().unwrap().len() - made..];
+        for corners in band {
+            for at in corners {
+                let point = Vec3::from_array(mesh.positions[*at as usize]);
+                let reach = point.truncate().length();
+                // The outer tube's edge, the ring, or a row between them.
+                assert!(
+                    (0.07 - 1e-4..=0.1 + 1e-4).contains(&reach) && !(reach - 0.095).abs().lt(&1e-4),
+                    "a corner stands {reach} m out"
+                );
+            }
+        }
+    }
+
+    /// The band's texture (`bridge_neck` with a texture). The tube's 12 top
+    /// points take texture places along one row: the first 6 close
+    /// together, the other 6 far off, on another piece of the texture. Each
+    /// edge corner of a triangle within one piece takes its own point's
+    /// place, and so does each corner of a row below that point. Each ring
+    /// corner takes the place of one of its triangle's edge points. No
+    /// triangle mixes places of the two pieces, and most of the band does
+    /// not take one place for all three corners.
+    #[test]
+    fn the_bridge_continues_the_texture_of_the_edge() {
+        let sides = 12u32;
+        let mut positions = Vec::new();
+        for z in [-0.1_f32, 0.0] {
+            for side in 0..sides {
+                let angle = side as f32 / sides as f32 * std::f32::consts::TAU;
+                positions.push([0.1 * angle.cos(), 0.1 * angle.sin(), z]);
+            }
+        }
+        let mut triangles = Vec::new();
+        for side in 0..sides {
+            let (a, b) = (side, (side + 1) % sides);
+            triangles.push([a, b, b + sides]);
+            triangles.push([a, b + sides, a + sides]);
+        }
+        let count = positions.len();
+        let mut mesh = RigMesh {
+            positions,
+            normals: vec![[1.0, 0.0, 0.0]; count],
+            skin: Vec::new(),
+            triangles: Some(triangles),
+            added: Vec::new(),
+        };
+        let ring: Vec<Vec3> = (0..8)
+            .map(|at| {
+                let angle = at as f32 / 8.0 * std::f32::consts::TAU + 0.1;
+                Vec3::new(0.07 * angle.cos(), 0.07 * angle.sin(), 0.0)
+            })
+            .collect();
+        let mut uv1 = vec![[0.0, 0.0]; count];
+        for side in 0..sides as usize {
+            let u = if side < 6 {
+                0.1 + 0.01 * side as f32
+            } else {
+                0.8 + 0.01 * side as f32
+            };
+            uv1[sides as usize + side] = [u, 0.5];
+        }
+        let pixels = vec![128u8; 4 * 4];
+        let made = bridge_neck(
+            &mut mesh,
+            (Vec3::ZERO, Vec3::Z, &ring),
+            (0.07, 5),
+            Some((&uv1, (2, 2, &pixels))),
+        );
+        assert_eq!(made, 2 * 2 * 12 + 20);
+        let band =
+            &mesh.triangles.as_ref().unwrap()[mesh.triangles.as_ref().unwrap().len() - made..];
+        let uv = |place: u32| uv1[place as usize];
+        let (mut textured, mut torn) = (0, 0);
+        for corners in band {
+            let places = corners.map(|at| mesh.added[at as usize - count].0);
+            // Each corner takes the place of an edge point.
+            assert!(
+                places
+                    .iter()
+                    .all(|place| (sides..2 * sides).contains(place)),
+                "{places:?}"
+            );
+            // A triangle's places lie on one piece of the texture.
+            for a in places {
+                for b in places {
+                    assert!((uv(a)[0] - uv(b)[0]).abs() <= TEXTURE_JUMP, "{places:?}");
+                }
+            }
+            if places.iter().all(|place| *place == places[0]) {
+                torn += 1;
+            } else {
+                textured += 1;
+            }
+        }
+        // Most of the band continues the texture, and the triangles where
+        // the two pieces meet take one place.
+        assert!(textured > torn, "{textured} textured, {torn} of one place");
+    }
+}
+
+/// A model's own clips written into its MDL and read back as the games read
+/// them, and the clips the writer refuses (`fmt_odyssey::mdl`).
+mod model_clips_written {
+    use fmt_odyssey::mdl::*;
+
+    /// A model with a clip reads back as `Model::parse` reads a game's: the
+    /// clip's name, length, transition and events, and in its copy of the
+    /// node tree, the keys of the one bone it moves, a place controller of
+    /// 3 columns and a turn controller of 4. The other nodes have none.
+    #[test]
+    fn clips_read_back() {
+        let half = std::f32::consts::FRAC_1_SQRT_2;
+        let node = |name: &str, parent: Option<usize>, position: [f32; 3]| WrittenNode {
+            name: name.to_string(),
+            parent,
+            position,
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            ..WrittenNode::default()
+        };
+        let nodes = vec![
+            node("c_test", None, [0.0; 3]),
+            node("hip", Some(0), [0.0, 0.0, 1.0]),
+            node("arm", Some(1), [0.2, 0.0, 0.5]),
+        ];
+        let clip = WrittenClip {
+            name: "wave".to_string(),
+            length: 2.0,
+            transition: 0.25,
+            events: vec![(1.0, "snd_footstep".to_string())],
+            tracks: vec![WrittenTrack {
+                node: 2,
+                positions: vec![(0.0, [0.0; 3]), (2.0, [0.0, 0.0, 0.1])],
+                orientations: vec![
+                    (0.0, [0.0, 0.0, 0.0, 1.0]),
+                    (1.0, [half, 0.0, 0.0, half]),
+                    (2.0, [0.0, 0.0, 0.0, 1.0]),
+                ],
+            }],
+        };
+        let (mdl, mdx) =
+            written_tree_with_clips("c_test", "s_test", &nodes, Some(1), (1.06, &[clip]))
+                .expect("the model is written");
+        let model = Model::parse(&mdl, &mdx).expect("the model is read");
+        assert_eq!(model.animations.len(), 1);
+        assert_eq!(model.animation_scale, 1.06);
+        let read = &model.animations[0];
+        assert_eq!(read.name, "wave");
+        assert_eq!((read.length, read.transition), (2.0, 0.25));
+        assert_eq!(read.events, vec![(1.0, "snd_footstep".to_string())]);
+        assert_eq!(read.root.name, "c_test");
+        let hip = &read.root.children[0];
+        assert_eq!(hip.name, "hip");
+        assert!(hip.controllers.is_empty());
+        let arm = &hip.children[0];
+        assert_eq!(arm.name, "arm");
+        let place = (arm.controllers.iter())
+            .find(|controller| controller.kind == CONTROLLER_POSITION)
+            .expect("the place keys");
+        assert_eq!(place.columns, 3);
+        assert_eq!(place.times, vec![0.0, 2.0]);
+        assert_eq!(place.values, vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.1]);
+        let turn = (arm.controllers.iter())
+            .find(|controller| controller.kind == CONTROLLER_ORIENTATION)
+            .expect("the turn keys");
+        assert_eq!(turn.columns, 4);
+        assert_eq!(turn.times, vec![0.0, 1.0, 2.0]);
+        assert!((turn.values[4] - half).abs() < 1e-6 && (turn.values[7] - half).abs() < 1e-6);
+        // The model's own tree is as `written_tree` writes it.
+        assert_eq!(model.root.children[0].children[0].name, "arm");
+    }
+
+    /// A clip with two tracks on one node is refused, as they would read
+    /// back as one controller's keys out of time order.
+    #[test]
+    fn two_tracks_on_one_node_are_refused() {
+        let nodes = vec![
+            WrittenNode {
+                name: "c_test".to_string(),
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                ..WrittenNode::default()
+            },
+            WrittenNode {
+                name: "hip".to_string(),
+                parent: Some(0),
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                ..WrittenNode::default()
+            },
+        ];
+        let track = |at: f32| WrittenTrack {
+            node: 1,
+            positions: vec![(at, [0.0; 3])],
+            orientations: Vec::new(),
+        };
+        let clip = WrittenClip {
+            name: "walk".to_string(),
+            length: 1.0,
+            tracks: vec![track(0.0), track(0.5)],
+            ..WrittenClip::default()
+        };
+        assert!(written_tree_with_clips("c_test", "null", &nodes, None, (1.0, &[clip])).is_err());
+    }
+
+    /// A clip's name of 32 characters does not fit and is refused.
+    #[test]
+    fn long_clip_names_are_refused() {
+        let nodes = vec![WrittenNode {
+            name: "c_test".to_string(),
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            ..WrittenNode::default()
+        }];
+        let clip = WrittenClip {
+            name: "a".repeat(32),
+            ..WrittenClip::default()
+        };
+        assert!(written_tree_with_clips("c_test", "null", &nodes, None, (1.0, &[clip])).is_err());
+    }
+}
+
+/// The Play animation block and the animations it lists
+/// (`level_edit::blocks`).
+mod level_edit_play_animation {
+    use level_edit::blocks::*;
+
+    /// A "Play animation" block writes `ActionPlayAnimation` for the
+    /// creature it names, or the object running the script, with the
+    /// animation's number and its seconds.
+    #[test]
+    fn play_animation_writes_its_action() {
+        let block = |values: &[&str]| Block {
+            key: "play_animation".to_string(),
+            values: values.iter().map(|value| value.to_string()).collect(),
+        };
+        let script = write(&[block(&["guard", "10394", "0"])]);
+        assert!(
+            script.contains(
+                "AssignCommand(GetObjectByTag(\"guard\"), ActionPlayAnimation(10394, 1.0, 0.00));"
+            ),
+            "{script}"
+        );
+        let script = write(&[block(&["", "6", "3"])]);
+        assert!(
+            script.contains("AssignCommand(OBJECT_SELF, ActionPlayAnimation(6, 1.0, 3.00));"),
+            "{script}"
+        );
+        assert_eq!(problems(&[block(&["guard", "", "0"])]).len(), 1);
+        assert_eq!(problems(&[block(&["guard", "wave", "0"])]).len(), 1);
+        assert!(problems(&[block(&["", "6", "0"])]).is_empty());
+    }
+
+    /// The animations a block offers: a body's new clip first, from the
+    /// `animations.2da` row a kjk mod added, then the scripts' constants
+    /// named without their prefix. The game's own rows and other constants
+    /// are not offered.
+    #[test]
+    fn animations_list_new_clips_then_constants() {
+        let catalog = script_ncs::Catalog::parse(
+            "int ANIMATION_LOOPING_PAUSE = 0;\n\
+             int ANIMATION_FIREFORGET_BOW = 107;\n\
+             int OBJECT_TYPE_CREATURE = 1;\n",
+        )
+        .unwrap();
+        let table = fmt_odyssey::twoda::TwoDa {
+            columns: vec![b"name".to_vec()],
+            row_labels: vec![b"0".to_vec(), b"kjk_wave".to_vec()],
+            cells: vec![vec![b"pause1".to_vec()], vec![b"wave".to_vec()]],
+            column_separator: b'\t',
+            row_separator: b'\t',
+        };
+        let found = animations(&catalog, Some(&table));
+        assert_eq!(
+            found,
+            vec![
+                (10_001, "wave".to_string(), true),
+                (0, "Looping pause".to_string(), false),
+                (107, "Bow".to_string(), false),
+            ]
+        );
+    }
+}
+
+/// A conversation line's animation and the animations it lists
+/// (`level_edit::dialog`).
+mod level_edit_line_animation {
+    use fmt_odyssey::gff::Gff;
+    use level_edit::dialog::*;
+
+    /// A table of `dialoganimations.2da` rows: the game's `Talk_Normal`, a
+    /// row with no name, and the `wave` a kjk mod added.
+    fn table() -> fmt_odyssey::twoda::TwoDa {
+        fmt_odyssey::twoda::TwoDa {
+            columns: vec![b"name".to_vec()],
+            row_labels: vec![b"0".to_vec(), b"1".to_vec(), b"kjk_wave".to_vec()],
+            cells: vec![
+                vec![b"Talk_Normal".to_vec()],
+                vec![b"****".to_vec()],
+                vec![b"wave".to_vec()],
+            ],
+            column_separator: b'\t',
+            row_separator: b'\t',
+        }
+    }
+
+    /// The new clip comes first, then the game's named rows; a row with no
+    /// name is left out. Each is numbered as a line's animation list names
+    /// it, 10000 and the row.
+    #[test]
+    fn animations_list_new_clips_first() {
+        assert_eq!(
+            animations(&table()),
+            vec![
+                (10_002, "wave".to_string(), true),
+                (10_000, "Talk_Normal".to_string(), false),
+            ]
+        );
+    }
+
+    /// A participant's animation is set on a line, replaced by a new one,
+    /// and taken away with none. Another participant's stays. The reader
+    /// gives tags in lowercase.
+    #[test]
+    fn a_line_takes_one_animation_for_each_participant() {
+        let mut gff = empty();
+        apply(&mut gff, &Edit::Add { under: None }).unwrap();
+        let set = |gff: &mut Gff, tag: &str, animation: Option<u16>| {
+            apply(
+                gff,
+                &Edit::Animation(Side::Entry, 0, tag.to_string(), animation),
+            )
+            .unwrap();
+        };
+        set(&mut gff, "", Some(10_002));
+        set(&mut gff, "PLAYER", Some(10_000));
+        set(&mut gff, "", Some(10_005));
+        let anims = |gff: &Gff| read(gff).entries[0].anims.clone();
+        assert_eq!(
+            anims(&gff),
+            vec![("player".to_string(), 10_000), (String::new(), 10_005)]
+        );
+        set(&mut gff, "", None);
+        assert_eq!(anims(&gff), vec![("player".to_string(), 10_000)]);
+    }
 }

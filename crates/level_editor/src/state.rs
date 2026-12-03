@@ -5208,6 +5208,22 @@ fn conversation_command(
                 .map_err(|_| format!("{entry:?} is not an entry's number"))?;
             Talk::Quest(side, n, quest.to_string(), entry)
         }
+        ["animation", side, n, participant, animation] => {
+            let (side, n) = node_at(side, n)?;
+            let participant = match *participant {
+                "-" => String::new(),
+                tag => tag.to_string(),
+            };
+            let animation = match *animation {
+                "-" => None,
+                number => Some(
+                    number
+                        .parse::<u16>()
+                        .map_err(|_| format!("{number:?} is not an animation's number"))?,
+                ),
+            };
+            Talk::Animation(side, n, participant, animation)
+        }
         ["condition", link @ ..] => {
             let (at, used) = link_at(link)?;
             let script = link

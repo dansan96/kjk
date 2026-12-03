@@ -225,7 +225,7 @@ fn neck_plane(head: &ModelIr, hook: Mat4) -> (Vec3, Vec3, Vec<Vec3>) {
 
 /// How far below the cut the body is bent to meet the game head's neck
 /// (meters, `conform_neck`).
-const CONFORM_DEPTH: f32 = 0.15;
+pub const CONFORM_DEPTH: f32 = 0.15;
 /// The farthest the body's edge at the cut is moved in toward the game
 /// head's neck ring (meters, `conform_neck`). A wider gap, as a deep
 /// V-neck leaves, is closed by the band (`bridge_neck`).
@@ -250,7 +250,7 @@ const CONFORM_ROUNDS: usize = 400;
 /// where they are. Points at one place move as one. So the collar closes
 /// in on the neck with its own texture, and its triangles keep their
 /// shapes as well as a smooth bend allows.
-fn conform_neck(
+pub fn conform_neck(
     positions: &mut [Vec3],
     triangles: &[[u32; 3]],
     (centre, up, ring): (Vec3, Vec3, &[Vec3]),
@@ -370,7 +370,7 @@ fn conform_neck(
 const NECK_NEAR: f32 = 1.6;
 /// How far outside the game head's neck ring the body's neck closes in to,
 /// as a share of the ring's radius, so it does not poke through the head.
-const NECK_ROOM: f32 = 1.03;
+pub const NECK_ROOM: f32 = 1.03;
 
 /// The height of a model's own open neck, where a model whose head was
 /// taken off (by an earlier rig with a separate head, or by its maker)
@@ -485,7 +485,7 @@ fn open_rings(parts: &[(Vec<Vec3>, Vec<[u32; 3]>)]) -> Vec<Vec<Vec3>> {
 
 /// Two texture places farther apart than this (a share of the texture's
 /// width) lie on different pieces of a texture (`bridge_neck`).
-const TEXTURE_JUMP: f32 = 0.05;
+pub const TEXTURE_JUMP: f32 = 0.05;
 
 /// A mesh's texture places (`uv1` of the source mesh) and its color
 /// texture (width, height and RGBA texels, rows from the top), for the
@@ -582,7 +582,7 @@ fn cut_edge(mesh: &RigMesh, (centre, up): (Vec3, Vec3), reach: f32) -> Vec<(u32,
 /// points, and the last row is joined to the ring with triangles matched by
 /// their angle about the neck. The band's triangles face outward and up.
 /// How many triangles it made.
-fn bridge_neck(
+pub fn bridge_neck(
     mesh: &mut RigMesh,
     (centre, up, ring): (Vec3, Vec3, &[Vec3]),
     (reach, neck): (f32, usize),
@@ -2568,375 +2568,5 @@ pub fn take_head(
             project.save()?;
             Ok(format!("The head is the new model project {name}."))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A joint fitted by hand carries the joints under it, and leaves the
-    /// joints above it and beside it where they are. A fit of a joint below
-    /// it is made where the first fit put that joint.
-    #[test]
-    fn a_fitted_joint_carries_the_joints_under_it() {
-        use asset_odyssey::model::{IDENTITY, NodeIr};
-        let node = |name: &str, parent: Option<usize>| NodeIr {
-            name: name.to_string(),
-            parent,
-            translation: [0.0; 3],
-            rotation: [0.0, 0.0, 0.0, 1.0],
-            world: IDENTITY,
-            animated: true,
-        };
-        let nodes = vec![
-            node("root", None),
-            node("arm", Some(0)),
-            node("hand", Some(1)),
-            node("other", Some(0)),
-        ];
-        let worlds = vec![
-            Mat4::IDENTITY,
-            Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0)),
-            Mat4::from_translation(Vec3::new(2.0, 0.0, 0.0)),
-            Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)),
-        ];
-        let quarter = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
-        let fits = vec![
-            crate::project::JointFit {
-                offset: [0.0, 0.0, 0.5],
-                turn: quarter.to_array(),
-                ..crate::project::JointFit::new("arm")
-            },
-            crate::project::JointFit {
-                scale: 2.0,
-                ..crate::project::JointFit::new("hand")
-            },
-        ];
-        let fitted = fitted_worlds(&nodes, &worlds, &fits);
-        let at = |index: usize| fitted[index].w_axis.truncate();
-        assert!(at(0).distance(Vec3::ZERO) < 1e-5);
-        assert!(at(1).distance(Vec3::new(1.0, 0.0, 0.5)) < 1e-5, "{}", at(1));
-        // The hand, 1 m along X from the arm, is turned a quarter about Z
-        // with it: 1 m along Y from the arm's new place.
-        assert!(at(2).distance(Vec3::new(1.0, 1.0, 0.5)) < 1e-5, "{}", at(2));
-        assert!(at(3).distance(Vec3::new(0.0, 1.0, 0.0)) < 1e-5);
-        // The hand's own scale is about its own place, so it stays there.
-        let (scale, _, _) = fitted[2].to_scale_rotation_translation();
-        assert!((scale - Vec3::splat(2.0)).length() < 1e-5, "{scale}");
-    }
-
-    /// The places a rig keeps (`kept_places`). Each joint stands where the
-    /// fits put it, turned as the rest skeleton turns it, with no scale. A fit
-    /// that lengthens the forearm by half moves the hand 0.5 m further out,
-    /// and the turn of the hand stays the rest's.
-    #[test]
-    fn kept_places_move_joints_and_keep_their_turns() {
-        use asset_odyssey::model::{IDENTITY, NodeIr};
-        let node = |name: &str, parent: Option<usize>| NodeIr {
-            name: name.to_string(),
-            parent,
-            translation: [0.0; 3],
-            rotation: [0.0, 0.0, 0.0, 1.0],
-            world: IDENTITY,
-            animated: true,
-        };
-        let nodes = vec![
-            node("root", None),
-            node("forearm", Some(0)),
-            node("hand", Some(1)),
-        ];
-        let turned = Quat::from_rotation_x(0.3);
-        let rest = vec![
-            Mat4::IDENTITY,
-            Mat4::from_translation(Vec3::new(1.0, 0.0, 0.0)),
-            Mat4::from_rotation_translation(turned, Vec3::new(2.0, 0.0, 0.0)),
-        ];
-        let fits = vec![crate::project::JointFit {
-            scale: 1.5,
-            turn: Quat::from_rotation_z(0.2).to_array(),
-            ..crate::project::JointFit::new("forearm")
-        }];
-        let kept = kept_places(&nodes, &rest, &fits);
-        let fitted = fitted_worlds(&nodes, &rest, &fits);
-        let (scale, turn, place) = kept[2].to_scale_rotation_translation();
-        assert!((scale - Vec3::ONE).length() < 1e-5, "{scale}");
-        assert!(turn.angle_between(turned) < 1e-5);
-        assert!(place.distance(fitted[2].w_axis.truncate()) < 1e-5);
-        assert!((place.distance(Vec3::new(1.0, 0.0, 0.0)) - 1.5).abs() < 1e-5);
-    }
-
-    /// The bridge at the neck (`bridge_neck`): a short tube 0.1 m wide,
-    /// open at its top at the plane, is joined to a ring of 8 points 0.07 m
-    /// wide. The band is 3 cm wide, so it is split into 3 rows: 48 triangles
-    /// between the rows of 12 points, and 12 + 8 = 20 to the ring. With no
-    /// texture, each triangle's three corners take one point's texture
-    /// place. The ring's corners follow the neck alone, and the rows' corners
-    /// follow it partly. Every triangle faces outward and up.
-    #[test]
-    fn the_bridge_joins_the_cut_to_the_ring() {
-        let sides = 12u32;
-        let mut positions = Vec::new();
-        for z in [-0.1_f32, 0.0] {
-            for side in 0..sides {
-                let angle = side as f32 / sides as f32 * std::f32::consts::TAU;
-                positions.push([0.1 * angle.cos(), 0.1 * angle.sin(), z]);
-            }
-        }
-        let mut triangles = Vec::new();
-        for side in 0..sides {
-            let (a, b) = (side, (side + 1) % sides);
-            triangles.push([a, b, b + sides]);
-            triangles.push([a, b + sides, a + sides]);
-        }
-        let count = positions.len();
-        let mut mesh = RigMesh {
-            positions,
-            normals: vec![[1.0, 0.0, 0.0]; count],
-            // Every point of the tube follows the chest (node 2).
-            skin: vec![(2, (0..count as u32).map(|at| (at, 1.0)).collect())],
-            triangles: Some(triangles),
-            added: Vec::new(),
-        };
-        let ring: Vec<Vec3> = (0..8)
-            .map(|at| {
-                let angle = at as f32 / 8.0 * std::f32::consts::TAU + 0.1;
-                Vec3::new(0.07 * angle.cos(), 0.07 * angle.sin(), 0.0)
-            })
-            .collect();
-        let neck = 5;
-        let made = bridge_neck(&mut mesh, (Vec3::ZERO, Vec3::Z, &ring), (0.07, neck), None);
-        // The band is 3 cm wide, so it has 3 rows: 2 rows of quads of 12
-        // edge points, 48 triangles, and 12 + 8 = 20 to the ring.
-        assert_eq!(made, 2 * 2 * 12 + 20);
-        // The ring's 8 points, the 2 inner rows' 24, then 3 corners of its
-        // own for each triangle.
-        assert_eq!(mesh.positions.len(), count + 8 + 24 + 3 * made);
-        assert_eq!(mesh.added.len(), 8 + 24 + 3 * made);
-        // Each corner on the ring follows the neck alone, and each corner
-        // of an inner row follows it partly.
-        let follows = &mesh.skin.iter().find(|(bone, _)| *bone == neck).unwrap().1;
-        for &(at, weight) in follows {
-            let reach = Vec3::from_array(mesh.positions[at as usize])
-                .truncate()
-                .length();
-            if (reach - 0.07).abs() < 1e-4 {
-                assert!((weight - 1.0).abs() < 1e-5, "{weight}");
-            } else {
-                assert!(weight > 0.0 && weight < 1.0, "{reach} {weight}");
-            }
-        }
-        // Each triangle's three corners take one texture place, a point of
-        // the edge's.
-        let band = &mesh.added[8 + 24..];
-        for three in band.chunks(3) {
-            assert!(three.iter().all(|place| *place == three[0]), "{three:?}");
-            assert!((three[0].0 as usize) < count, "{three:?}");
-        }
-        let triangles = mesh.triangles.as_ref().unwrap();
-        for corners in &triangles[triangles.len() - made..] {
-            let [a, b, c] = corners.map(|at| Vec3::from_array(mesh.positions[at as usize]));
-            let middle = (a + b + c) / 3.0;
-            let out = Vec3::new(middle.x, middle.y, 0.0).normalize() + Vec3::Z;
-            assert!((b - a).cross(c - a).dot(out) > 0.0, "{corners:?}");
-        }
-    }
-
-    /// The bend at the neck (`conform_neck`). A tube 0.1 m wide, open at
-    /// its top at the cut, with rings of 16 points every 2 cm down to 0.3 m,
-    /// meets a ring 0.07 m wide. Its top closes in to the ring's reach times
-    /// `NECK_ROOM`, 3 cm in. The rings below close in less and less, smoothly
-    /// (each no more than the one above it), and the rings from
-    /// `CONFORM_DEPTH` down do not move.
-    #[test]
-    fn the_bend_closes_the_collar_on_the_neck() {
-        let (sides, rows) = (16u32, 16u32);
-        let mut positions = Vec::new();
-        for row in 0..rows {
-            for side in 0..sides {
-                let angle = side as f32 / sides as f32 * std::f32::consts::TAU;
-                positions.push(Vec3::new(
-                    0.1 * angle.cos(),
-                    0.1 * angle.sin(),
-                    -0.02 * row as f32,
-                ));
-            }
-        }
-        let mut triangles = Vec::new();
-        for row in 0..rows - 1 {
-            for side in 0..sides {
-                let (a, b) = (row * sides + side, row * sides + (side + 1) % sides);
-                triangles.push([a, b, b + sides]);
-                triangles.push([a, b + sides, a + sides]);
-            }
-        }
-        let ring: Vec<Vec3> = (0..24)
-            .map(|at| {
-                let angle = at as f32 / 24.0 * std::f32::consts::TAU;
-                Vec3::new(0.07 * angle.cos(), 0.07 * angle.sin(), 0.0)
-            })
-            .collect();
-        conform_neck(
-            &mut positions,
-            &triangles,
-            (Vec3::ZERO, Vec3::Z, &ring),
-            (0.07, NECK_ROOM),
-        );
-        let reach_of = |row: u32| {
-            (0..sides)
-                .map(|side| positions[(row * sides + side) as usize].truncate().length())
-                .fold(0.0_f32, f32::max)
-        };
-        assert!(
-            (reach_of(0) - 0.07 * NECK_ROOM).abs() < 2e-3,
-            "the top reaches {}",
-            reach_of(0)
-        );
-        for row in 1..rows {
-            assert!(reach_of(row) >= reach_of(row - 1) - 1e-5, "row {row}");
-            if -0.02 * row as f32 <= -CONFORM_DEPTH {
-                assert!((reach_of(row) - 0.1).abs() < 1e-5, "row {row} moved");
-            }
-        }
-    }
-
-    /// The band joins a collar's outer face alone (`bridge_neck`). A collar
-    /// 5 mm thick is two tubes cut at the plane, 0.1 m and 0.095 m wide, each
-    /// with an open top edge of 12 points. The band's corners stand on the
-    /// outer tube's edge or on the ring, never on the inner tube's edge, so
-    /// the collar's rim does not stand out past the band.
-    #[test]
-    fn the_bridge_joins_the_outer_face_of_a_collar() {
-        let sides = 12u32;
-        let mut positions = Vec::new();
-        let mut triangles = Vec::new();
-        for radius in [0.1_f32, 0.095] {
-            let at = positions.len() as u32;
-            for z in [-0.1_f32, 0.0] {
-                for side in 0..sides {
-                    let angle = side as f32 / sides as f32 * std::f32::consts::TAU;
-                    positions.push([radius * angle.cos(), radius * angle.sin(), z]);
-                }
-            }
-            for side in 0..sides {
-                let (a, b) = (at + side, at + (side + 1) % sides);
-                triangles.push([a, b, b + sides]);
-                triangles.push([a, b + sides, a + sides]);
-            }
-        }
-        let count = positions.len();
-        let mut mesh = RigMesh {
-            positions,
-            normals: vec![[1.0, 0.0, 0.0]; count],
-            skin: Vec::new(),
-            triangles: Some(triangles),
-            added: Vec::new(),
-        };
-        let ring: Vec<Vec3> = (0..8)
-            .map(|at| {
-                let angle = at as f32 / 8.0 * std::f32::consts::TAU + 0.1;
-                Vec3::new(0.07 * angle.cos(), 0.07 * angle.sin(), 0.0)
-            })
-            .collect();
-        let made = bridge_neck(&mut mesh, (Vec3::ZERO, Vec3::Z, &ring), (0.07, 5), None);
-        assert_eq!(made, 2 * 2 * 12 + 20);
-        let band =
-            &mesh.triangles.as_ref().unwrap()[mesh.triangles.as_ref().unwrap().len() - made..];
-        for corners in band {
-            for at in corners {
-                let point = Vec3::from_array(mesh.positions[*at as usize]);
-                let reach = point.truncate().length();
-                // The outer tube's edge, the ring, or a row between them.
-                assert!(
-                    (0.07 - 1e-4..=0.1 + 1e-4).contains(&reach) && !(reach - 0.095).abs().lt(&1e-4),
-                    "a corner stands {reach} m out"
-                );
-            }
-        }
-    }
-
-    /// The band's texture (`bridge_neck` with a texture). The tube's 12 top
-    /// points take texture places along one row: the first 6 close
-    /// together, the other 6 far off, on another piece of the texture. Each
-    /// edge corner of a triangle within one piece takes its own point's
-    /// place, and so does each corner of a row below that point. Each ring
-    /// corner takes the place of one of its triangle's edge points. No
-    /// triangle mixes places of the two pieces, and most of the band does
-    /// not take one place for all three corners.
-    #[test]
-    fn the_bridge_continues_the_texture_of_the_edge() {
-        let sides = 12u32;
-        let mut positions = Vec::new();
-        for z in [-0.1_f32, 0.0] {
-            for side in 0..sides {
-                let angle = side as f32 / sides as f32 * std::f32::consts::TAU;
-                positions.push([0.1 * angle.cos(), 0.1 * angle.sin(), z]);
-            }
-        }
-        let mut triangles = Vec::new();
-        for side in 0..sides {
-            let (a, b) = (side, (side + 1) % sides);
-            triangles.push([a, b, b + sides]);
-            triangles.push([a, b + sides, a + sides]);
-        }
-        let count = positions.len();
-        let mut mesh = RigMesh {
-            positions,
-            normals: vec![[1.0, 0.0, 0.0]; count],
-            skin: Vec::new(),
-            triangles: Some(triangles),
-            added: Vec::new(),
-        };
-        let ring: Vec<Vec3> = (0..8)
-            .map(|at| {
-                let angle = at as f32 / 8.0 * std::f32::consts::TAU + 0.1;
-                Vec3::new(0.07 * angle.cos(), 0.07 * angle.sin(), 0.0)
-            })
-            .collect();
-        let mut uv1 = vec![[0.0, 0.0]; count];
-        for side in 0..sides as usize {
-            let u = if side < 6 {
-                0.1 + 0.01 * side as f32
-            } else {
-                0.8 + 0.01 * side as f32
-            };
-            uv1[sides as usize + side] = [u, 0.5];
-        }
-        let pixels = vec![128u8; 4 * 4];
-        let made = bridge_neck(
-            &mut mesh,
-            (Vec3::ZERO, Vec3::Z, &ring),
-            (0.07, 5),
-            Some((&uv1, (2, 2, &pixels))),
-        );
-        assert_eq!(made, 2 * 2 * 12 + 20);
-        let band =
-            &mesh.triangles.as_ref().unwrap()[mesh.triangles.as_ref().unwrap().len() - made..];
-        let uv = |place: u32| uv1[place as usize];
-        let (mut textured, mut torn) = (0, 0);
-        for corners in band {
-            let places = corners.map(|at| mesh.added[at as usize - count].0);
-            // Each corner takes the place of an edge point.
-            assert!(
-                places
-                    .iter()
-                    .all(|place| (sides..2 * sides).contains(place)),
-                "{places:?}"
-            );
-            // A triangle's places lie on one piece of the texture.
-            for a in places {
-                for b in places {
-                    assert!((uv(a)[0] - uv(b)[0]).abs() <= TEXTURE_JUMP, "{places:?}");
-                }
-            }
-            if places.iter().all(|place| *place == places[0]) {
-                torn += 1;
-            } else {
-                textured += 1;
-            }
-        }
-        // Most of the band continues the texture, and the triangles where
-        // the two pieces meet take one place.
-        assert!(textured > torn, "{textured} textured, {torn} of one place");
     }
 }

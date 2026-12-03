@@ -805,6 +805,38 @@ pub fn animation_rows(source: &dyn Source) -> Vec<(String, bool)> {
         .collect()
 }
 
+/// The label before a clip's name that marks an `animations.2da` or
+/// `dialoganimations.2da` row as one a kjk mod added for a body's new clip
+/// (`kjk_wave`), as the model workbench's export writes it.
+pub const CLIP_ROW: &str = "kjk_";
+
+/// `animation_rows`, with only the rows a kjk mod added for a body's new
+/// clips (labelled `CLIP_ROW`) named, and every other row blank.
+pub fn clip_rows(source: &dyn Source) -> Vec<(String, bool)> {
+    let Some(table) = source
+        .read("animations", ResType::TWO_DA)
+        .and_then(|bytes| TwoDa::parse(&bytes).ok())
+    else {
+        return Vec::new();
+    };
+    (0..table.cells.len())
+        .map(|row| {
+            let ours = (table.row_labels.get(row))
+                .is_some_and(|label| label.starts_with(CLIP_ROW.as_bytes()));
+            match ours {
+                true => (
+                    table
+                        .resref(row, "name")
+                        .unwrap_or_else(String::new)
+                        .to_ascii_lowercase(),
+                    table.int(row, "looping") == Some(1),
+                ),
+                false => (String::new(), false),
+            }
+        })
+        .collect()
+}
+
 /// The clips of `rows` (`animation_rows`) by their numbers
 /// (`row_animation`): what TSL's scripts play as 10 000 and a row, where
 /// the row has a name.

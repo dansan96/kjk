@@ -107,6 +107,12 @@ pub enum Edit {
     Condition(LinkAt, String),
     /// A node's journal entry: the quest's tag and the entry's number.
     Quest(Side, usize, String, u32),
+    /// The animation a participant plays while a node shows (its
+    /// `AnimList`): the participant's tag (empty for the conversation's
+    /// owner, `PLAYER` for the player), and the animation's number, a
+    /// `dialoganimations.2da` row and 10000, or none to play nothing. A
+    /// participant has one animation in a node, so a new one replaces it.
+    Animation(Side, usize, String, Option<u16>),
     /// A link to a node shown elsewhere (`IsChild`), added under the node
     /// `from` (or the start for `None`), to the other side's `to`.
     LinkTo {
@@ -351,6 +357,26 @@ pub fn apply(gff: &mut Gff, edit: &Edit) -> Result<Option<(Side, usize)>, String
             set(node, "Quest", GffValue::String(quest.as_bytes().to_vec()));
             set(node, "QuestEntry", GffValue::Dword(*entry));
         }
+        Edit::Animation(side, index, participant, animation) => {
+            let node = node_mut(gff, *side, *index)?;
+            let list = list_mut(node, "AnimList");
+            list.retain(|entry| {
+                !(entry.resref("Participant").unwrap_or_else(String::new))
+                    .eq_ignore_ascii_case(participant)
+            });
+            if let Some(animation) = animation {
+                list.push(GffStruct {
+                    id: 0,
+                    fields: vec![
+                        field(
+                            "Participant",
+                            GffValue::String(participant.as_bytes().to_vec()),
+                        ),
+                        field("Animation", GffValue::Word(*animation)),
+                    ],
+                });
+            }
+        }
         Edit::LinkTo { from, to } => {
             let side = from.map_or(Side::Entry, |(side, _)| side.other());
             let count = gff.root.list(side.list()).len();
@@ -487,5 +513,36 @@ pub fn problems(gff: &Gff) -> Vec<String> {
             }
         }
     }
+    found
+}
+
+/// The animations a conversation line can give a participant, from
+/// `dialoganimations.2da` (`table`): each row's number in a line's
+/// animation list (the row and 10000), its name, and whether it is a new
+/// clip a kjk mod added for a body (a row labelled
+/// `asset_odyssey::creature::CLIP_ROW`, such as `kjk_wave`). The new clips
+/// come first, then the game's own rows by their order. A row with no name
+/// is left out.
+pub fn animations(table: &fmt_odyssey::twoda::TwoDa) -> Vec<(u16, String, bool)> {
+    let Some(column) = table.column("name") else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u16, String, bool)> = (0..table.cells.len())
+        .filter_map(|row| {
+            // As written, so the game's own names keep their capitals.
+            let name = String::from_utf8_lossy(table.get(row, column)?)
+                .trim()
+                .to_string();
+            if name.is_empty() || name == "****" {
+                return None;
+            }
+            let number = u16::try_from(row).ok()?.checked_add(10_000)?;
+            let new = (table.row_labels.get(row)).is_some_and(|label| {
+                label.starts_with(asset_odyssey::creature::CLIP_ROW.as_bytes())
+            });
+            Some((number, name, new))
+        })
+        .collect();
+    found.sort_by_key(|(number, _, new)| (!*new, *number));
     found
 }

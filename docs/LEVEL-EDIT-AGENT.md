@@ -474,7 +474,15 @@ under) set the export. A body's own clips, read from its FBX file, are
 written into the exported model, where the game plays each one instead of
 the supermodel's clip of the same name. A clip that moves the body as the
 supermodel's clip of its name does is left out, and the export's message
-says how many clips it wrote and how many it left out. `export also variants` fills in the games' models
+says how many clips it wrote and how many it left out. A clip of a new
+name, such as `wave`, gets a row labelled `kjk_wave` in `animations.2da`
+and in `dialoganimations.2da`, written with the model, and the message
+gives the numbers a script and a conversation line play it by. In a level
+project, `edit blocks EVENT add play_animation TAG NUMBER SECONDS` makes
+the creature tagged TAG play animation NUMBER on the event (`ScriptHeartbeat`
+on a creature), and `edit conversation NAME animation line N TAG NUMBER`
+gives a line's participant its animation (`docs/LEVEL-EDIT.md`, "Clips in
+the game"). `export also variants` fills in the games' models
 of the same name with other digits at its end, and says which. It needs
 the games' model lists, which take about 20 seconds to read after the
 viewer opens. `export also none` clears the names. `export suggest

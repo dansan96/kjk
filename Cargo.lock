@@ -261,6 +261,7 @@ dependencies = [
  "fmt_ja",
  "fmt_odyssey",
  "game",
+ "glam 0.32.1",
  "image",
  "launcher",
  "level_edit",
@@ -275,6 +276,7 @@ dependencies = [
  "session",
  "sim",
  "store",
+ "ufbx",
  "ui",
  "vfs",
 ]

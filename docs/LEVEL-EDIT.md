@@ -571,6 +571,8 @@ such a body by its bones' names, as it poses the game's own bodies. Exported as
 `n_sithsoldier`, a body rigged on K1's Sith trooper replaces every Sith
 trooper of K1.
 
+#### Clips in the game
+
 A body's own clips, the ones its FBX file brings ("The model viewer"),
 are written into the exported model as well. The game looks for a clip in
 the body first and in its supermodel second. So a clip of the body's own
@@ -604,11 +606,36 @@ says, the supermodel is read from each of KOTOR 1 and KOTOR 2 that has it,
 and a clip is left out only when it matches in each of them. Where no game
 can be read, or none has the supermodel, every clip of the body's own is
 written, and the message says why. The
-keys are adjusted as the body is: a scale scales every bone's place keys,
-and a turn turns the keys of the bones directly under the body's own node.
-A clip's name must have 1 to 31 letters, digits or signs, without accents.
+keys are adjusted as the body is. A turn turns the keys of the bones
+directly under the body's own node. A scale goes into the model's
+animation scale, which the game multiplies every place key by, the
+supermodel's clips' included. The exported model's animation scale is the
+source body's (1.06 for K1's Sith trooper) times the project's scale. A
+clip's name must have 1 to 31 letters, digits or signs, without accents.
 The export refuses a body whose clip has a longer name, so the action must
 be renamed in Blender.
+
+**A new clip in scripts and conversations.** Scripts and conversation
+lines name an animation by its number, and a clip of a new name, such as
+`wave`, has none in the game. So the export gives each new clip a row in
+`animations.2da` and one in `dialoganimations.2da`, labelled `kjk_` and the
+clip's name (`kjk_wave`), and writes both tables with the model. A script
+plays the new clip as 10000 and its `animations.2da` row
+(`ActionPlayAnimation(10394, 1.0, 0.0)` for the first row added to K1's
+table). A conversation line plays it as 10000 and its
+`dialoganimations.2da` row. The export's message gives both numbers, and
+the level editor's **Play animation** block and a conversation line's
+**Animation** list the new clips by name, so the numbers need not be
+typed. TSL plays every `animations.2da` row by number, as its own
+executable does. K1's executable plays none, so kjk plays only the rows
+labelled `kjk_` by number in K1, and K1's own scripts and conversations
+play as before. A clip that replaces one of the game's, such as a changed
+`bow`, needs no row: everything that plays `bow` plays the body's own.
+The tables come from the export's folder when an earlier export put them
+there, else from the game's own, of the game the body is for. Two mods
+that each bring the tables cannot both be used, as the second's tables
+replace the first's. Export the bodies of one adventure into one level
+project or one mod folder, so their rows share the same tables.
 
 The files are the model (`MODEL.mdl` and `MODEL.mdx`) with its hooks, the
 color texture as a PNG (`TEXTURE.png`), and the material's normal,
@@ -1966,13 +1993,21 @@ in order from the top: open, close, lock or unlock a door, start a
 conversation, tell the player something, set a global number or boolean,
 give the player an item, credits or experience, add a journal entry,
 turn a creature hostile, remove an object, take the party to a module,
-and guards that stop the rest: only the first time, only if a global
+make a creature play an animation, and guards that stop the rest: only the first time, only if a global
 number or boolean is a value, only if the party carries an item of a
 tag. A door that a key opens is made with the last one: the door is
 locked and takes a key (`Locked` and `KeyRequired` set to 1), and its
 `OnFailToOpen` event has three blocks: `if_has_item` with the key's tag,
 `unlock` with the door's tag, and `open_door` with the door's tag. A global is selected from `globalcat.2da`'s:
 a global the table does not declare is not kept by the games or by kjk.
+
+**Play animation** makes the creature of a tag (or the object running the
+script, left empty) play an animation, as a script's
+`ActionPlayAnimation`. The animation is picked from a list: a body's new
+clips first, such as a wave made in Blender ("Clips in the game"), then
+each of the scripts' animations, such as Bow or Looping talk normal. The
+seconds are how long a looping animation plays, in whole seconds. An
+animation that plays once plays to its end.
 
 The blocks are written as a script of the project (`kjb_N.nss`) whose
 header lists them, compiled when the project is saved and tried as any
@@ -2531,6 +2566,15 @@ A line clicked in the tree is changed on the right:
   the reply offered, where it is reached from here. **Edit** opens it,
   or creates a new `StartingConditional` that answers `TRUE`;
 - the journal entry it adds: a quest's tag and the entry's number;
+- its **Animation**: what the line's speaker plays while the line shows.
+  That is a line's speaker (the conversation's owner when it names
+  none), or the player for a reply. The list holds the rows of
+  `dialoganimations.2da`, such as Talk Normal, Victory or Bow. A body's new
+  clip, such as a wave made in Blender, comes first, marked as a new
+  clip. The list comes from the level project's own table, where the
+  model workbench's export put the new clip's row ("Clips in the game"),
+  else from the game's. It is read again each time it is opened. **None**
+  plays nothing;
 - **Add reply** under a line, or **Add line** under a reply; **Go on
   at** links it to a line or reply shown elsewhere; **Up** and **Down**
   move it among its siblings (the order replies are offered in); **Remove
@@ -2951,6 +2995,7 @@ about 20 frames (`wait 20f`) before a screenshot of the result.
 | `edit conversation NAME lead line TO from N N ...` | leads each of those replies to line TO, shown elsewhere |
 | `edit conversation NAME speaker line N TAG`, `listener line N TAG` | sets a line's speaker or listener; `-` for the owner or the player |
 | `edit conversation NAME script line\|reply N SCRIPT`, `quest line\|reply N TAG ENTRY` | sets the script a node runs (`-` for none), or the journal entry it adds |
+| `edit conversation NAME animation line\|reply N TAG NUMBER` | sets the animation the participant tagged TAG plays while the node shows: `-` for the owner, `PLAYER` for the player. NUMBER is the `dialoganimations.2da` row and 10000, or `-` for none |
 | `edit conversation NAME condition start I SCRIPT`, `condition line\|reply N I SCRIPT` | sets the condition of the starting list's link I, or of node N's link I; `-` for none |
 | `edit conversation NAME check start I SKILL SCORE [COST]`, `check line\|reply N I SKILL SCORE [COST]`, `check ... none` | sets a skill check on the link (`computer`, `repair`, `security`, `persuade`, `awareness`, `demolitions`, `stealth`, `treat`): offered only from that score, spending COST spikes or parts when used; `none` removes it |
 | `edit conversation NAME link start TO`, `link line\|reply N TO` | links to a line or reply shown elsewhere |

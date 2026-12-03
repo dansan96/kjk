@@ -711,6 +711,9 @@ pub struct Library {
     dialog_animations: Vec<Option<u16>>,
     /// TSL's `animations.2da` rows as animations (`with_animation_rows`).
     animation_rows: Vec<u16>,
+    /// The `animations.2da` rows a kjk mod added for a body's new clips, as
+    /// animations (`with_clip_rows`): the rows K1 plays by number too.
+    clip_rows: Vec<u16>,
     /// Each `appearance.2da` row's `head_arc_h` (degrees): a player's body
     /// reads its head arc here by its persona's appearance (a creature's
     /// rides its template, `module::Body`).
@@ -929,6 +932,7 @@ impl Library {
             rounds: crate::combat::rounds::Table::default(),
             dialog_animations: Vec::new(),
             animation_rows: Vec::new(),
+            clip_rows: Vec::new(),
             head_arcs: Vec::new(),
             move_rates: MoveRates::default(),
             drive_walks: Vec::new(),
@@ -1163,6 +1167,28 @@ impl Library {
         self
     }
 
+    /// The animation each `animations.2da` row a kjk mod added plays as
+    /// (`asset_odyssey::creature::clip_rows`: a row labelled `kjk_` and the
+    /// clip's name, for a body's new clip), `u16::MAX` for every other row,
+    /// in the digest when there are any. K1's scripts play these rows by
+    /// number, as TSL's play every row (`script_animation`). K1's own
+    /// executable plays no row by number, and K1's own scripts and
+    /// conversations name none of these rows, so they play as before.
+    pub fn with_clip_rows(mut self, rows: Vec<u16>) -> Library {
+        if rows.iter().all(|row| *row == u16::MAX) {
+            return self;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.digest);
+        hasher.update(b"clip rows");
+        for row in &rows {
+            hasher.update(&row.to_le_bytes());
+        }
+        self.clip_rows = rows;
+        self.digest = *hasher.finalize().as_bytes();
+        self
+    }
+
     /// When the bolts of attack `animation` (an `animations.2da` row) leave
     /// the gun of a body of
     /// `appearance.2da` row `appearance`: its own row's (a droid's, HK-47's),
@@ -1180,10 +1206,17 @@ impl Library {
     /// constants does not reach (K1's from 10 000, TSL's 10 000 itself, a
     /// negative one) plays that table's default, `ANIMATION_LOOPING_PAUSE`;
     /// TSL's from 10 001 are `animations.2da` rows, 10 000 and the row
-    /// (`with_animation_rows`; a row past the table, nothing).
+    /// (`with_animation_rows`; a row past the table, nothing). K1's from
+    /// 10 001 are a row a kjk mod added for a body's new clip
+    /// (`with_clip_rows`), and any other is the pause, as K1 plays it.
     pub fn script_animation(&self, value: i32, tsl: bool) -> u16 {
         match value {
-            v if v < 0 || v == SCRIPT_ROWS || (!tsl && v > SCRIPT_ROWS) => 0,
+            v if !tsl && v > SCRIPT_ROWS => usize::try_from(v - SCRIPT_ROWS)
+                .ok()
+                .and_then(|row| self.clip_rows.get(row).copied())
+                .filter(|animation| *animation != u16::MAX)
+                .unwrap_or(0),
+            v if v < 0 || v == SCRIPT_ROWS => 0,
             v if v > SCRIPT_ROWS => usize::try_from(v - SCRIPT_ROWS)
                 .ok()
                 .and_then(|row| self.animation_rows.get(row).copied())

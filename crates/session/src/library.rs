@@ -241,14 +241,19 @@ pub(crate) fn script_library(
         }
     }
     let clips = camera_clips(source, &gathered.dialogues);
-    let gestures = dialog_animations(source, &catalog);
     // TSL's scripts play `animations.2da`'s rows by number
-    // (`Library::script_animation`); K1's do not.
+    // (`Library::script_animation`); K1's do not, but for the rows a kjk mod
+    // added for a body's new clips (`creature::clip_rows`).
     let tsl = sim::combat::passive::Game::named(&data.game) == sim::combat::passive::Game::Tsl;
+    // A K1 install with no such row keeps no rows, as before.
+    let added: Vec<(String, bool)> = Some(asset_odyssey::creature::clip_rows(source))
+        .filter(|rows| rows.iter().any(|(name, _)| !name.is_empty()))
+        .unwrap_or_else(Vec::new);
     let rows = match tsl {
         true => asset_odyssey::creature::animation_rows(source),
-        false => Vec::new(),
+        false => added.clone(),
     };
+    let gestures = dialog_animations(source, &catalog, &rows);
     // The lent scripts speak canonical row numbers, the rest install rows
     // (`rules::rows`).
     let row_maps = crate::rows::row_maps(source);
@@ -276,7 +281,11 @@ pub(crate) fn script_library(
         .with_dialog_animations(gestures)
         .with_discharges(discharges(source))
         .with_rounds(rounds(source))
-        .with_animation_rows(played_rows(&rows))
+        .with_animation_rows(played_rows(match tsl {
+            true => &rows,
+            false => &[],
+        }))
+        .with_clip_rows(played_rows(&added))
         .with_alien_voices(aliens)
         .with_head_arcs(head_arcs(source))
         .with_move_rates(move_rates(source))
@@ -316,7 +325,11 @@ const DIALOG_ALIASES: &[(&str, &str)] = &[
 /// `Bow` `ANIMATION_FIREFORGET_BOW`), else the one `DIALOG_ALIASES` gives
 /// it, else TSL's engine clip for the row (`creature::DIALOG_CLIPS`); none
 /// where the row is empty or none of them names an animation.
-fn dialog_animations(source: &dyn Source, catalog: &script_ncs::Catalog) -> Vec<Option<u16>> {
+fn dialog_animations(
+    source: &dyn Source,
+    catalog: &script_ncs::Catalog,
+    rows: &[(String, bool)],
+) -> Vec<Option<u16>> {
     let Some(table) = source
         .read("dialoganimations", ResType::TWO_DA)
         .and_then(|bytes| fmt_odyssey::twoda::TwoDa::parse(&bytes).ok())
@@ -331,6 +344,19 @@ fn dialog_animations(source: &dyn Source, catalog: &script_ncs::Catalog) -> Vec<
             let name = std::str::from_utf8(table.get(row, column)?).ok()?.trim();
             if name.is_empty() || name == "****" {
                 return None;
+            }
+            // A row a kjk mod added for a body's new clip plays the
+            // `animations.2da` row of the clip's name (`rows`), by its
+            // number.
+            let added = (table.row_labels.get(row)).is_some_and(|label| {
+                label.starts_with(asset_odyssey::creature::CLIP_ROW.as_bytes())
+            });
+            if added {
+                return (rows.iter().zip(0u16..))
+                    .find(|((known, _), _)| known.eq_ignore_ascii_case(name))
+                    .map(|((_, looping), at)| {
+                        asset_odyssey::creature::row_animation(at, *looping)
+                    });
             }
             let name = name.to_ascii_uppercase();
             let alias = DIALOG_ALIASES
@@ -981,7 +1007,13 @@ fn gesture_rows(source: &dyn Source) -> Vec<Option<u16>> {
         .read("nwscript", ResType::NSS)
         .map(|bytes| bytes.iter().map(|&byte| char::from(byte)).collect());
     text.and_then(|text| script_ncs::Catalog::parse(&text).ok())
-        .map_or_else(Vec::new, |catalog| dialog_animations(source, &catalog))
+        .map_or_else(Vec::new, |catalog| {
+            dialog_animations(
+                source,
+                &catalog,
+                &asset_odyssey::creature::animation_rows(source),
+            )
+        })
 }
 
 /// The scripts' clip names and the conversations' gestures on the games'

@@ -304,6 +304,7 @@ pub fn files_with_inherited(
             };
             let (clips, mut said) = body_clips(&imported.model, &project.adjust, &chains)?;
             said.unread = unread;
+            said.game = project.game.clone().or(imported.game.clone());
             (clips, said)
         }
         false => (Vec::new(), ClipsWritten::default()),
@@ -732,6 +733,122 @@ pub struct ClipsWritten {
     /// Why the supermodel's clips could not be read, where they could not.
     /// Every clip of the body's own is written then.
     pub unread: Option<String>,
+    /// The game the body is for, by its key (`k1` or `tsl`), where the
+    /// project or its file names one: the game whose tables the new clips
+    /// get their rows in (`clip_rows`).
+    pub game: Option<String>,
+}
+
+/// The label of a row kjk adds to `animations.2da` and to
+/// `dialoganimations.2da` for a body's new clip, before the clip's name
+/// (`kjk_wave`). The game plays such a row's clip by its number in both
+/// games: 10000 and the row in a script's `ActionPlayAnimation`, and
+/// 10000 and its `dialoganimations.2da` row in a conversation line's
+/// animation list (`sim::script::Library::script_animation`). K1's own
+/// executable plays no row by number, and K1 plays no other row so.
+pub const CLIP_ROW: &str = "kjk_";
+
+/// The tables `clip_rows` makes, written as files: `animations.2da` and
+/// `dialoganimations.2da`, and each clip's name with the number a script
+/// plays it by (10000 and its row) and the number a conversation line
+/// plays it by (10000 and its `dialoganimations.2da` row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipRows {
+    pub animations: Vec<u8>,
+    pub dialog: Vec<u8>,
+    pub rows: Vec<(String, u16, u16)>,
+}
+
+/// `animations` and `dialog` (a game's `animations.2da` and
+/// `dialoganimations.2da`, or the ones a mod or a level project has
+/// already) with a row for each of `names` (a body's new clips, such as
+/// `wave`) that a table does not name yet. Each new row is labelled
+/// `CLIP_ROW` and the clip's name, names the clip, plays once
+/// (`fireforget`), and leaves every other column blank. A clip a table
+/// names already, as one an earlier export added, keeps its row. The
+/// tables are made even when no row is new, so an export that brought them
+/// before still brings them. Refused when a table has no `name` column, or
+/// a row's number would pass what an animation number holds.
+pub fn clip_rows(
+    (animations, dialog): (&fmt_odyssey::twoda::TwoDa, &fmt_odyssey::twoda::TwoDa),
+    names: &[String],
+) -> Result<ClipRows, String> {
+    use fmt_odyssey::twoda::TwoDa;
+    let named = |table: &TwoDa, name: &str| {
+        let column = table.column("name")?;
+        (0..table.cells.len()).find(|&row| {
+            table
+                .named(row, column)
+                .is_some_and(|known| known.eq_ignore_ascii_case(name))
+        })
+    };
+    for (table, file) in [
+        (animations, "animations.2da"),
+        (dialog, "dialoganimations.2da"),
+    ] {
+        if table.column("name").is_none() {
+            return Err(format!("{file} has no name column."));
+        }
+    }
+    let row_of = |table: &TwoDa, name: &str, cells: &[(&str, &str)]| -> Vec<Vec<u8>> {
+        (table.columns.iter())
+            .map(|column| {
+                let column = String::from_utf8_lossy(column);
+                let value = if column.eq_ignore_ascii_case("name") {
+                    name
+                } else {
+                    (cells.iter())
+                        .find(|(known, _)| column.eq_ignore_ascii_case(known))
+                        .map_or("****", |(_, value)| value)
+                };
+                value.as_bytes().to_vec()
+            })
+            .collect()
+    };
+    let (mut animations, mut dialog) = (animations.clone(), dialog.clone());
+    let mut rows = Vec::new();
+    for name in names {
+        let label = format!("{CLIP_ROW}{name}").into_bytes();
+        let row = match named(&animations, name) {
+            Some(row) => row,
+            None => {
+                animations.cells.push(row_of(
+                    &animations,
+                    name,
+                    &[("looping", "0"), ("fireforget", "1"), ("stationary", "1")],
+                ));
+                animations.row_labels.push(label.clone());
+                animations.cells.len() - 1
+            }
+        };
+        let line = match named(&dialog, name) {
+            Some(line) => line,
+            None => {
+                dialog.cells.push(row_of(
+                    &dialog,
+                    name,
+                    &[("looping", "0"), ("fireforget", "1"), ("dialog", "1")],
+                ));
+                dialog.row_labels.push(label);
+                dialog.cells.len() - 1
+            }
+        };
+        let number = |row: usize| {
+            u16::try_from(row)
+                .ok()
+                .and_then(|row| row.checked_add(10_000))
+                .filter(|number| *number < 20_000)
+                .ok_or(format!(
+                    "{name}: its row {row} is past what an animation number holds."
+                ))
+        };
+        rows.push((name.clone(), number(row)?, number(line)?));
+    }
+    Ok(ClipRows {
+        animations: animations.write(),
+        dialog: dialog.write(),
+        rows,
+    })
 }
 
 /// How far apart two clips pose `model` (`AnimationIr::local`), at every
@@ -822,203 +939,4 @@ pub fn hooks(hooks: &[(String, [f32; 3])], adjust: &Adjustment) -> Vec<WrittenHo
             position: adjust.apply(*point),
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use asset_odyssey::anim::{AnimationIr, NodeTrack};
-    use asset_odyssey::model::{IDENTITY, NodeIr};
-
-    /// A project turned a quarter about Z and scaled 2 times: the keys of
-    /// a bone under the model's own node are turned, as its rest place and
-    /// turn are. The keys of the bone under it are kept as they are. No key
-    /// is scaled, as the model's animation scale holds the project's scale.
-    /// A key of the model's own node is left out.
-    #[test]
-    fn body_clips_follow_the_adjustment() {
-        let half = std::f32::consts::FRAC_1_SQRT_2;
-        let node = |name: &str, parent: Option<usize>| NodeIr {
-            name: name.to_string(),
-            parent,
-            translation: [0.0; 3],
-            rotation: [0.0, 0.0, 0.0, 1.0],
-            world: IDENTITY,
-            animated: true,
-        };
-        let track = |name: &str| NodeTrack {
-            node: name.to_string(),
-            positions: vec![(0.5, [1.0, 0.0, 0.0])],
-            orientations: vec![(0.5, [0.0, 0.0, 0.0, 1.0])],
-        };
-        let model = ModelIr {
-            name: "body".to_string(),
-            supermodel: None,
-            nodes: vec![
-                node("body", None),
-                node("hip", Some(0)),
-                node("knee", Some(1)),
-            ],
-            meshes: Vec::new(),
-            lights: Vec::new(),
-            emitters: Vec::new(),
-            animations: vec![AnimationIr {
-                name: "kick".to_string(),
-                length: 1.0,
-                transition: 0.25,
-                root: None,
-                tracks: vec![track("body"), track("hip"), track("knee")],
-                settings: Vec::new(),
-                events: vec![(0.5, "hit".to_string())],
-            }],
-            animation_scale: 1.0,
-            affected_by_fog: true,
-            refusals: Vec::new(),
-            folded: Vec::new(),
-        };
-        let adjust = Adjustment {
-            origin: [0.0; 3],
-            turn: [0.0, 0.0, half, half],
-            scale: 2.0,
-        };
-        let (clips, _) = body_clips(&model, &adjust, &[]).unwrap();
-        let clip = &clips[0];
-        assert_eq!(
-            (clip.name.as_str(), clip.length, clip.transition),
-            ("kick", 1.0, 0.25)
-        );
-        assert_eq!(clip.events, vec![(0.5, "hit".to_string())]);
-        let nodes: Vec<usize> = clip.tracks.iter().map(|track| track.node).collect();
-        assert_eq!(nodes, [1, 2]);
-        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-5);
-        let hip = &clip.tracks[0];
-        assert!(
-            near(hip.positions[0].1, [0.0, 1.0, 0.0]),
-            "{:?}",
-            hip.positions
-        );
-        let turn = hip.orientations[0].1;
-        assert!(
-            (turn[2] - half).abs() < 1e-5 && (turn[3] - half).abs() < 1e-5,
-            "{turn:?}"
-        );
-        let knee = &clip.tracks[1];
-        assert!(
-            near(knee.positions[0].1, [1.0, 0.0, 0.0]),
-            "{:?}",
-            knee.positions
-        );
-        assert_eq!(knee.orientations[0].1, [0.0, 0.0, 0.0, 1.0]);
-    }
-
-    /// A body with one bone, and clips that lift the bone's place by
-    /// `lift` meters and turn it by `degrees` about Z at 0.5 s.
-    fn one_bone(clips: Vec<AnimationIr>) -> ModelIr {
-        let node = |name: &str, parent: Option<usize>| NodeIr {
-            name: name.to_string(),
-            parent,
-            translation: [0.0; 3],
-            rotation: [0.0, 0.0, 0.0, 1.0],
-            world: IDENTITY,
-            animated: parent.is_some(),
-        };
-        ModelIr {
-            name: "body".to_string(),
-            supermodel: None,
-            nodes: vec![node("body", None), node("hip", Some(0))],
-            meshes: Vec::new(),
-            lights: Vec::new(),
-            emitters: Vec::new(),
-            animations: clips,
-            animation_scale: 1.0,
-            affected_by_fog: true,
-            refusals: Vec::new(),
-            folded: Vec::new(),
-        }
-    }
-
-    fn lifting(name: &str, lift: f32, degrees: f32) -> AnimationIr {
-        let half = degrees.to_radians() / 2.0;
-        AnimationIr {
-            name: name.to_string(),
-            length: 1.0,
-            transition: 0.25,
-            root: None,
-            tracks: vec![NodeTrack {
-                node: "hip".to_string(),
-                positions: vec![(0.0, [0.0; 3]), (0.5, [0.0, 0.0, lift]), (1.0, [0.0; 3])],
-                orientations: vec![
-                    (0.0, [0.0, 0.0, 0.0, 1.0]),
-                    (0.5, [0.0, 0.0, half.sin(), half.cos()]),
-                    (1.0, [0.0, 0.0, 0.0, 1.0]),
-                ],
-            }],
-            settings: Vec::new(),
-            events: Vec::new(),
-        }
-    }
-
-    /// Two clips half a millimeter and a quarter of a degree apart are the
-    /// same motion. One 5 degrees apart, or 1 cm, or a frame longer, is not.
-    #[test]
-    fn same_motion_allows_blenders_rounding() {
-        let model = one_bone(Vec::new());
-        let game = lifting("walk", 0.1, 30.0);
-        assert!(same_motion(&model, &lifting("walk", 0.1005, 30.25), &game));
-        let (place, turn) = motion_gap(&model, &lifting("walk", 0.1005, 30.25), &game);
-        assert!(
-            (place - 0.0005).abs() < 1e-4 && (turn - 0.25).abs() < 0.01,
-            "{place} {turn}"
-        );
-        assert!(!same_motion(&model, &lifting("walk", 0.1, 35.0), &game));
-        assert!(!same_motion(&model, &lifting("walk", 0.11, 30.0), &game));
-        let longer = AnimationIr {
-            length: 1.0 + 1.0 / 24.0,
-            ..lifting("walk", 0.1, 30.0)
-        };
-        assert!(!same_motion(&model, &longer, &game));
-    }
-
-    /// The export leaves out a clip that moves the body as its supermodel's
-    /// does, and writes one that does not. The written clip takes the
-    /// supermodel's events and blend-in time, which FBX does not keep, its
-    /// events stretched to its length. Where a second game's supermodel has
-    /// a walk of its own that differs, the walk is written too, as the body
-    /// may be for that game.
-    #[test]
-    fn body_clips_leave_out_the_supermodels() {
-        let changed = AnimationIr {
-            length: 2.0,
-            ..lifting("attack", 0.1, 60.0)
-        };
-        let model = one_bone(vec![lifting("walk", 0.1, 30.0), changed]);
-        let inherited = vec![
-            std::sync::Arc::new(lifting("walk", 0.1, 30.0)),
-            std::sync::Arc::new(AnimationIr {
-                transition: 0.1,
-                events: vec![(0.5, "hit".to_string())],
-                ..lifting("attack", 0.1, 30.0)
-            }),
-        ];
-        let (clips, said) = body_clips(
-            &model,
-            &Adjustment::default(),
-            std::slice::from_ref(&inherited),
-        )
-        .unwrap();
-        assert_eq!(said.written, ["attack"]);
-        assert_eq!(said.same, ["walk"]);
-        assert_eq!(clips.len(), 1);
-        assert_eq!(clips[0].transition, 0.1);
-        assert_eq!(clips[0].events, vec![(1.0, "hit".to_string())]);
-        let other_game = vec![std::sync::Arc::new(lifting("walk", 0.1, 45.0))];
-        let (_, said) = body_clips(
-            &model,
-            &Adjustment::default(),
-            &[inherited.clone(), other_game],
-        )
-        .unwrap();
-        assert_eq!(said.written, ["walk", "attack"]);
-        assert!(said.same.is_empty());
-    }
 }
